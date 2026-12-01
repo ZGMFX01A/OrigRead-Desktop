@@ -15,6 +15,7 @@
   </p>
   <p>
     <a href="https://github.com/ZGMFX01A/OrigRead-Desktop/releases/latest"><strong>下载桌面版</strong></a> ·
+    <a href="https://zgmfx01a.github.io/OrigRead-Desktop/">产品主页</a> ·
     <a href="USER_GUIDE-zh-CN.md">操作手册</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead">Android 版</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead-Desktop/issues">反馈问题</a>

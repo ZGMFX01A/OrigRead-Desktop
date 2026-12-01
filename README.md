@@ -15,6 +15,7 @@
   </p>
   <p>
     <a href="https://github.com/ZGMFX01A/OrigRead-Desktop/releases/latest"><strong>Download for desktop</strong></a> ·
+    <a href="https://zgmfx01a.github.io/OrigRead-Desktop/en/">Product website</a> ·
     <a href="USER_GUIDE.md">User guide</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead">Android app</a> ·
     <a href="https://github.com/ZGMFX01A/OrigRead-Desktop/issues">Report an issue</a>
