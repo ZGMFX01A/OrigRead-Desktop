@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process'
 import { stat } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { Client } from '@modelcontextprotocol/client'
@@ -10,7 +11,7 @@ import type {
   McpProtocolEra,
   McpServerIdentity
 } from '../../shared/mcp'
-import type { McpLocalRepository } from './mcp-local-repository'
+import { isBlockedMcpEnvironmentName, type McpLocalRepository } from './mcp-local-repository'
 import { redactErrorForBoundary, redactSensitiveText } from '../security/sensitive-text'
 
 const HEALTH_REQUEST_TIMEOUT_MS = 10_000
@@ -42,9 +43,28 @@ interface ActiveConnection {
   snapshot: McpConnectionSnapshot
 }
 
+interface PendingLocalConnection {
+  generation: number
+  fingerprint: string
+  connector: McpLocalConnector
+  promise: Promise<McpConnectionSnapshot>
+}
+
 export class McpLocalClientManager {
   private readonly active = new Map<string, ActiveConnection>()
+  private readonly pending = new Map<string, PendingLocalConnection>()
+  private readonly generations = new Map<string, number>()
   private readonly states = new Map<string, McpConnectionSnapshot>()
+
+  private nextGeneration(serverId: string): number {
+    const next = (this.generations.get(serverId) ?? 0) + 1
+    this.generations.set(serverId, next)
+    return next
+  }
+
+  private currentGeneration(serverId: string): number {
+    return this.generations.get(serverId) ?? 0
+  }
 
   constructor(
     private readonly repository: McpLocalRepository,
@@ -62,37 +82,107 @@ export class McpLocalClientManager {
 
   async connect(serverId: string): Promise<McpConnectionSnapshot> {
     const server = this.repository.requireConfiguredServer(serverId)
-    await assertWorkingDirectory(server)
     const fingerprint = catalogFingerprint(this.repository, server.id)
-    const existing = this.active.get(server.id)
-    if (existing?.fingerprint === fingerprint && existing.snapshot.status === 'CONNECTED') return existing.snapshot
-    if (existing) await this.disconnect(server.id)
 
+    // 1. 若当前已有活跃且配置完全相同的已连接连接，直接复用
+    const existing = this.active.get(server.id)
+    if (existing?.fingerprint === fingerprint && existing.snapshot.status === 'CONNECTED') {
+      return existing.snapshot
+    }
+
+    // 2. 若当前已有相同 server ID 且相同配置的连接请求正在进行中，合并请求
+    const ongoing = this.pending.get(server.id)
+    if (ongoing && ongoing.fingerprint === fingerprint) {
+      return ongoing.promise
+    }
+
+    // 3. 若配置已变更或需要重连，断开旧 active 或清理旧 pending
+    const oldExisting = existing
+    const oldOngoing = ongoing
+    if (oldExisting) {
+      this.active.delete(server.id)
+    }
+    if (oldOngoing) {
+      this.pending.delete(server.id)
+    }
+
+    const gen = this.nextGeneration(server.id)
     this.setState({ ...disconnectedState(server.id), status: 'CONNECTING', updatedAt: Date.now() })
     const connector = this.connectorFactory(server, { requestTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-    try {
-      const info = await connector.connect(AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS))
-      const snapshot = connectedState(server.id, info)
-      this.active.set(server.id, { fingerprint, connector, snapshot })
-      this.setState(snapshot)
-      return snapshot
-    } catch (error) {
-      await safeClose(connector)
-      this.setErrorState(server.id, error)
-      throw redactErrorForBoundary(error)
-    }
+
+    const connectionPromise = (async () => {
+      try {
+        if (oldExisting) {
+          await safeClose(oldExisting.connector)
+        }
+        if (oldOngoing) {
+          await safeClose(oldOngoing.connector)
+        }
+        if (this.currentGeneration(server.id) !== gen) {
+          return this.state(server.id)
+        }
+        await assertWorkingDirectory(server)
+        if (this.currentGeneration(server.id) !== gen) {
+          return this.state(server.id)
+        }
+        const info = await connector.connect(AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS))
+        if (this.currentGeneration(server.id) !== gen) {
+          await safeClose(connector)
+          return this.state(server.id)
+        }
+        const snapshot = connectedState(server.id, info)
+        this.active.set(server.id, { fingerprint, connector, snapshot })
+        this.setState(snapshot)
+        return snapshot
+      } catch (error) {
+        await safeClose(connector)
+        if (this.currentGeneration(server.id) === gen) {
+          this.setErrorState(server.id, error)
+          throw redactErrorForBoundary(error)
+        }
+        return this.state(server.id)
+      } finally {
+        const cur = this.pending.get(server.id)
+        if (cur?.generation === gen) {
+          this.pending.delete(server.id)
+        }
+      }
+    })()
+
+    this.pending.set(server.id, {
+      generation: gen,
+      fingerprint,
+      connector,
+      promise: connectionPromise
+    })
+
+    return connectionPromise
   }
 
   async disconnect(serverId: string): Promise<void> {
     const id = serverId.trim()
+    const gen = this.nextGeneration(id)
+    const pending = this.pending.get(id)
+    this.pending.delete(id)
     const existing = this.active.get(id)
     this.active.delete(id)
-    if (existing) await safeClose(existing.connector)
-    this.setState(disconnectedState(id))
+
+    await Promise.allSettled([
+      existing ? safeClose(existing.connector) : Promise.resolve(),
+      pending ? safeClose(pending.connector) : Promise.resolve()
+    ])
+    if (this.currentGeneration(id) === gen) {
+      this.setState(disconnectedState(id))
+    }
   }
 
   async disconnectAll(): Promise<void> {
-    await Promise.allSettled([...this.active.keys()].map((id) => this.disconnect(id)))
+    const allIds = new Set([
+      ...this.active.keys(),
+      ...this.pending.keys(),
+      ...this.repository.current().servers.map((server) => server.id)
+    ])
+    await Promise.allSettled([...allIds].map((id) => this.disconnect(id)))
   }
 
   async invalidate(serverId: string): Promise<void> {
@@ -104,7 +194,7 @@ export class McpLocalClientManager {
     try {
       return await connection.connector.listTools(signal)
     } catch (error) {
-      await this.markConnectionError(serverId, error)
+      if (!signal?.aborted) await this.markConnectionError(serverId, connection.connector, error)
       throw redactErrorForBoundary(error)
     }
   }
@@ -119,7 +209,7 @@ export class McpLocalClientManager {
     try {
       return await connection.connector.callTool(name, argumentsValue, signal)
     } catch (error) {
-      await this.markConnectionError(serverId, error)
+      if (!signal?.aborted) await this.markConnectionError(serverId, connection.connector, error)
       throw redactErrorForBoundary(error)
     }
   }
@@ -160,12 +250,18 @@ export class McpLocalClientManager {
     return connected
   }
 
-  private async markConnectionError(serverId: string, error: unknown): Promise<void> {
+  private async markConnectionError(serverId: string, targetConnector: McpLocalConnector, error: unknown): Promise<void> {
+    if (!isLocalConnectionFailure(error)) return
     const id = serverId.trim()
     const existing = this.active.get(id)
-    this.active.delete(id)
-    if (existing) await safeClose(existing.connector)
-    this.setErrorState(id, error)
+    if (existing?.connector === targetConnector) {
+      const errorGen = this.nextGeneration(id)
+      this.active.delete(id)
+      await safeClose(existing.connector)
+      if (this.currentGeneration(id) === errorGen && !this.active.has(id)) {
+        this.setErrorState(id, error)
+      }
+    }
   }
 
   private setErrorState(serverId: string, error: unknown): void {
@@ -193,39 +289,52 @@ export function createSdkMcpLocalConnectorFactory(
     let client: Client | null = null
     let transport: StdioClientTransport | null = null
     let stderrTail = ''
+    let removeProcessListeners: (() => void) | undefined
 
     const closeCurrent = async (): Promise<void> => {
       const closingClient = client
       const closingTransport = transport
       client = null
       transport = null
+      const removeListeners = removeProcessListeners
+      removeProcessListeners = undefined
       if (closingClient) {
         try { await closingClient.close() } catch { /* best effort */ }
       } else if (closingTransport) {
         try { await closingTransport.close() } catch { /* best effort */ }
       }
+      removeListeners?.()
     }
 
     const connect = async (signal?: AbortSignal): Promise<McpLocalConnectorInfo> => {
       await closeCurrent()
       stderrTail = ''
-      const environment = {
-        ...getDefaultEnvironment(),
-        ...repository.runtimeEnvironment(server.id)
-      }
-      const childElectronRunAsNode = environment.ELECTRON_RUN_AS_NODE ?? ''
+      const environment = buildGuardianLaunchEnvironment(getDefaultEnvironment(), repository.runtimeEnvironment(server.id))
       const nextTransport = new StdioClientTransport({
         command: process.execPath,
         args: [MCP_STDIO_GUARDIAN_PATH, String(process.pid), server.command, ...server.args],
         ...(server.cwd ? { cwd: server.cwd } : {}),
-        env: {
-          ...environment,
-          ELECTRON_RUN_AS_NODE: '1',
-          ORIGREAD_MCP_CHILD_ELECTRON_RUN_AS_NODE: childElectronRunAsNode
-        },
+        env: environment,
         stderr: 'pipe',
         maxBufferSize: MAX_STDIO_BUFFER_BYTES
       })
+      const pipeFailure = new AbortController()
+      const onPipeError = (error: Error): void => {
+        if (transport !== nextTransport) return
+        pipeFailure.abort(error)
+        void closeCurrent().catch(closeError => console.warn('MCP pipe teardown failed', closeError))
+      }
+      const processStreams = [process.stdin, process.stdout, process.stderr]
+      for (const stream of processStreams) stream.on('error', onPipeError)
+      const onParentEnd = (): void => onPipeError(new Error('MCP parent stdin ended'))
+      process.stdin.once('end', onParentEnd)
+      process.stdin.once('close', onParentEnd)
+      removeProcessListeners = () => {
+        for (const stream of processStreams) stream.removeListener('error', onPipeError)
+        process.stdin.removeListener('end', onParentEnd)
+        process.stdin.removeListener('close', onParentEnd)
+      }
+      guardStdioTransport(nextTransport, onPipeError, options.requestTimeoutMs)
       nextTransport.stderr?.on('data', (chunk: unknown) => {
         const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
         stderrTail = tail(`${stderrTail}${text}`, MAX_STDERR_TAIL_CHARS)
@@ -237,7 +346,7 @@ export function createSdkMcpLocalConnectorFactory(
       client = nextClient
       transport = nextTransport
       try {
-        await withAbort(nextClient.connect(nextTransport), signal, options.requestTimeoutMs)
+        await withAbort(nextClient.connect(nextTransport), signal ? AbortSignal.any([signal, pipeFailure.signal]) : pipeFailure.signal, options.requestTimeoutMs)
         return connectorInfo(nextClient)
       } catch (error) {
         const detail = stderrTail.trim()
@@ -278,14 +387,60 @@ function requestOptions(signal: AbortSignal | undefined, timeoutMs: number): { r
   return { requestSignal: signal ? AbortSignal.any([signal, timeout]) : timeout }
 }
 
-async function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, timeoutMs: number): Promise<T> {
-  const timeout = AbortSignal.timeout(timeoutMs)
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
-  if (combined.aborted) throw combined.reason
-  return Promise.race([
-    promise,
-    new Promise<T>((_resolve, reject) => combined.addEventListener('abort', () => reject(combined.reason), { once: true }))
-  ])
+export async function withAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let abort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new DOMException('MCP connect timed out', 'TimeoutError')), timeoutMs)
+        abort = () => reject(signal?.reason ?? new DOMException('MCP connect cancelled', 'AbortError'))
+        if (signal?.aborted) abort()
+        else signal?.addEventListener('abort', abort, { once: true })
+      }),
+      promise
+    ])
+  } finally {
+    clearTimeout(timer)
+    if (abort) signal?.removeEventListener('abort', abort)
+  }
+}
+
+/** SDK 2 exposes stderr but leaves the raw stderr pipe without an error listener. */
+export function guardStdioTransport(transport: StdioClientTransport, onError: (error: Error) => void, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): void {
+  const start = transport.start.bind(transport)
+  transport.stderr?.on('error', onError)
+  transport.start = async () => {
+    const starting = start()
+    // start() spawns synchronously before yielding its Promise. Guard every raw pipe
+    // before spawn/error events can run, including errors during a pending handshake.
+    const child = (transport as unknown as { _process?: ChildProcess })._process
+    for (const stream of [child?.stdin, child?.stdout, child?.stderr]) stream?.on('error', onError)
+    await starting
+  }
+  const send = transport.send.bind(transport)
+  transport.send = message => {
+    const stdin = (transport as unknown as { _process?: ChildProcess })._process?.stdin
+    if (!stdin) return send(message)
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => failed(new Error('MCP stdin drain timed out')), timeoutMs)
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        stdin.removeListener('drain', drained)
+        stdin.removeListener('error', failed)
+        stdin.removeListener('close', closed)
+      }
+      const drained = (): void => { cleanup(); resolve() }
+      const failed = (error: Error): void => { cleanup(); reject(error) }
+      const closed = (): void => failed(new Error('MCP stdin closed before drain'))
+      stdin.once('error', failed)
+      stdin.once('close', closed)
+      stdin.once('drain', drained)
+      try { if (stdin.write(`${JSON.stringify(message)}\n`)) drained() }
+      catch (error) { failed(error instanceof Error ? error : new Error(String(error))) }
+    })
+  }
+
 }
 
 function connectorInfo(client: Client): McpLocalConnectorInfo {
@@ -345,4 +500,26 @@ function tail(value: string, maxChars: number): string {
 
 function errorMessage(error: unknown): string {
   return redactSensitiveText(error instanceof Error ? error.message : String(error))
+}
+
+
+export function buildGuardianLaunchEnvironment(baseEnv: Record<string, string>, userEnv: Record<string, string>): Record<string, string> {
+  const sanitizedUserEnv: Record<string, string> = Object.create(null)
+  for (const [name, value] of Object.entries(userEnv)) {
+    if (isBlockedMcpEnvironmentName(name)) throw new Error(`不允许覆盖高危环境变量：${name}`)
+    sanitizedUserEnv[name] = value
+  }
+  // PATH/系统目录只能来自 SDK 的默认环境，用户配置不进入 Guardian 运行环境。
+  const environment = Object.fromEntries(Object.entries(baseEnv).filter(([name]) =>
+    !isBlockedMcpEnvironmentName(name) || ['PATH', 'SYSTEMROOT', 'WINDIR'].includes(name.toUpperCase())
+  ))
+  return { ...environment, ELECTRON_RUN_AS_NODE: '1', ORIGREAD_MCP_CHILD_ENV_JSON: JSON.stringify(sanitizedUserEnv) }
+}
+
+
+function isLocalConnectionFailure(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name === 'AbortError') return false
+  const detail = error as Error & { code?: string | number }
+  return ['NOT_CONNECTED', 'CONNECTION_CLOSED', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ENOTFOUND', 'UND_ERR_SOCKET'].includes(String(detail.code))
+    || (error.cause !== undefined && isLocalConnectionFailure(error.cause))
 }

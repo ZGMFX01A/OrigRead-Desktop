@@ -1,5 +1,5 @@
-import type { WebsiteParseCandidate, WebsiteRule } from '../../../shared/website'
-import { configDocument, type ConfigDocument } from '../config-document'
+import { normalizeWebsiteRule, type WebsiteParseCandidate, type WebsiteRule } from '../../../shared/website'
+import { configDocument, readConfigItems, type ConfigDocument } from '../config-document'
 import { AUTOMATIC_WEBSITE_RULE_ID_PREFIX } from './website-rule-identity'
 import { FULL_SCAN_REUSE_INTERVAL } from './automatic-rule-stability-scorer'
 
@@ -44,7 +44,14 @@ export class WebsiteParsePreferenceRepository {
   private readonly document: ConfigDocument
 
   /** 生产传入 SQLite 文档，文件参数仅用于独立导入/规则工具。 */
-  constructor(input: string | ConfigDocument) { this.document = configDocument(input) }
+  constructor(input: string | ConfigDocument, private readonly onChanged?: () => void) {
+    this.document = configDocument(input)
+  }
+
+  exportRawState(): string | null { return this.document.read() }
+
+  // 备份失败时恢复原始文档，不生成新一轮变更通知。
+  restoreRawState(raw: string | null): void { this.document.write(raw) }
 
   get(feedId: string): WebsiteParsePreference | null {
     return this.load().find((item) => item.feedId === feedId) ?? null
@@ -193,8 +200,7 @@ export class WebsiteParsePreferenceRepository {
   }
 
   private load(): WebsiteParsePreference[] {
-    const content = this.document.read()
-    return content == null ? [] : this.decode(content).items
+    return readConfigItems(this.document, '网站解析偏好文件', content => this.decode(content).items)
   }
 
   private decode(content: string): PreferenceBundle {
@@ -207,6 +213,7 @@ export class WebsiteParsePreferenceRepository {
     this.document.write(
       JSON.stringify({ items: items.sort((a, b) => a.feedId.localeCompare(b.feedId)) }, null, 2)
     )
+    this.onChanged?.()
   }
 }
 
@@ -230,8 +237,29 @@ function defaultPreference(feedId: string): WebsiteParsePreference {
 }
 
 function normalizePreference(input: Partial<WebsiteParsePreference>): WebsiteParsePreference {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('网站解析偏好必须是对象')
   if (typeof input.feedId !== 'string' || !input.feedId) throw new Error('网站解析偏好缺少 feedId')
-  return { ...defaultPreference(input.feedId), ...input, feedId: input.feedId, automaticRuleHistory: Array.isArray(input.automaticRuleHistory) ? input.automaticRuleHistory : [] }
+  for (const key of ['preferredRuleId', 'preferredRuleName', 'lastSelectedRuleId', 'automaticLastSelectedRuleId'] as const) {
+    if (input[key] !== undefined && input[key] !== null && typeof input[key] !== 'string') throw new Error(`网站解析偏好 ${key} 必须是字符串或 null`)
+  }
+  if (input.dynamicRenderingEnabled !== undefined && typeof input.dynamicRenderingEnabled !== 'boolean') throw new Error('网站解析偏好 dynamicRenderingEnabled 必须是布尔值')
+  for (const key of ['lastScore', 'lastArticleCount', 'automaticRuleUpdatedAt', 'automaticSelectionStreak', 'automaticReuseSinceFullScan', 'automaticFullScanCount'] as const) {
+    const value = input[key]
+    if (value !== undefined && value !== null && (typeof value !== 'number' || !Number.isFinite(value))) throw new Error(`网站解析偏好 ${key} 必须是有限数值`)
+    if (value === null && ['automaticSelectionStreak', 'automaticReuseSinceFullScan', 'automaticFullScanCount'].includes(key)) throw new Error(`网站解析偏好 ${key} 不能为空`)
+  }
+  const cachedAutomaticRule = input.cachedAutomaticRule == null ? null : normalizeWebsiteRule(input.cachedAutomaticRule)
+  if (input.automaticRuleHistory !== undefined) {
+    if (!Array.isArray(input.automaticRuleHistory)) throw new Error('网站解析偏好 automaticRuleHistory 必须是数组')
+    for (const entry of input.automaticRuleHistory) {
+      if (!entry || typeof entry.ruleId !== 'string' || !entry.ruleId.trim()) throw new Error('网站解析偏好历史缺少 ruleId')
+      for (const key of ['fullScanAppearances', 'consecutiveFullScanMisses', 'successfulSelections'] as const) {
+        if (!Number.isInteger(entry[key]) || entry[key] < 0) throw new Error(`网站解析偏好历史 ${key} 无效`)
+      }
+      if (entry.lastSeenAt !== null && (typeof entry.lastSeenAt !== 'number' || !Number.isFinite(entry.lastSeenAt))) throw new Error('网站解析偏好历史 lastSeenAt 无效')
+    }
+  }
+  return { ...defaultPreference(input.feedId), ...input, feedId: input.feedId, cachedAutomaticRule, automaticRuleHistory: Array.isArray(input.automaticRuleHistory) ? input.automaticRuleHistory : [] }
 }
 
 function historyEntry(ruleId: string, fullScanAppearances = 0, lastSeenAt: number | null = null): AutomaticRuleHistoryEntry {

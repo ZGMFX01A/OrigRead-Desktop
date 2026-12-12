@@ -1,3 +1,6 @@
+import { acceptChatExecution, recoverUnsentChatDraft, isCurrentChatSnapshot, isCurrentGeneration, optimisticArticleFlag, type ArticleFlag, type ReaderArticleState } from './reader-state-guards'
+import { isCustomReaderFontId, resolveMissingCustomReaderFont } from './reader-font-sync'
+import { formatGroupOperationError } from './group-operation-error'
 import {
   ArrowLeft,
   ArrowRight,
@@ -10,6 +13,8 @@ import {
   ChevronUp,
   Compass,
   Download,
+  FolderPlus,
+  Rss,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -38,11 +43,11 @@ import {
   X
 } from 'lucide-react'
 import { SnapshotInstallVisibility } from './components/SnapshotInstallVisibility'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AppInfo } from '../../shared/contracts'
 import { resolveDesktopLanguage } from '../../shared/locale'
-import type { ArticleRecord, ArticleSearchResult, FeedArticleStats, FeedRecord, GroupRecord, LibrarySnapshot } from '../../shared/library'
+import type { ArticleRecord, ArticleSearchResult, FeedArticleStats, FeedRecord, GroupRecord, LibrarySnapshot, RecentArticleRecord } from '../../shared/library'
 import {
   ARTICLE_PANE_WIDTH_MAX,
   ARTICLE_PANE_WIDTH_MIN,
@@ -84,10 +89,14 @@ import type {
 } from '../../shared/llm-ipc'
 import type { LlmReasoningEffort } from '../../shared/llm'
 import { resolveQuickMessageTemplate, type LlmQuickMessage } from '../../shared/llm-quick-message'
-import type { TranslationDocument, TranslationTarget } from '../../shared/translation'
+import { translationTargetKey, type TranslationDocument, type TranslationTarget } from '../../shared/translation'
 import type { FeedCatalogEntry } from '../../shared/source-catalog'
+import type { AccountSnapshot } from '../../shared/account'
+import { CreateGroupDialog, GroupContextMenu, GroupRenameDialog, MoveGroupDialog } from './GroupRenameDialog'
+import { getGroupRecordDisplayPath } from './group-display-path'
 import { SourceDiscoveryPanel } from './SourceDiscoveryPanel'
 import { SourceSettingsDialog } from './SourceSettingsDialog'
+import { useReaderContentRequests } from './useReaderContentRequests'
 import { AiSummaryOptionsDialog, TranslationTargetDialog } from './ReaderToolDialogs'
 import type { AiSummaryRequestOptions } from '../../shared/ai'
 import { ReaderSearchBar, SearchableHtml, nextSearchIndex } from './ReaderSearch'
@@ -105,12 +114,21 @@ import {
 } from './reading-share'
 import { SourceBrandHeader, SourceSidebar, type ArticleScope, type Destination } from './SourceSidebar'
 import { ArticleListPane } from './ArticleListPane'
+import { useStableActions } from './useStableActions'
+import { useWindowChrome } from './useWindowChrome'
+import { consumeEscape, focusVisibleElement, isImeComposing, shouldHandleEscape, topmostEscapeLayer, type PageEscapeHandler } from './escape-navigation'
+import { ElapsedTime } from './useElapsedSeconds'
+import { useDebouncedValue } from './useDebouncedValue'
 import { PaneDivider } from './PaneDivider'
 import { TwoPaneReadingLayout } from './TwoPaneReadingLayout'
 import { SourceSwitcherPopover } from './SourceSwitcherPopover'
 import { SourceManagerOverlay } from './SourceManagerOverlay'
 import { THREE_PANE_BREAKPOINT, resolveResponsivePaneLayout } from './responsive-layout'
 import { ReaderAiPanelShell } from './ReaderAiPanel'
+import { formatArticlePublishTime } from './article-publish-time'
+import { useRecentReadingHistory } from './useRecentReadingHistory'
+import { getGroupDescendantIds } from '../../shared/group-tree'
+import { buildSourceSearchViewModel, computeGroupStatsById } from './source-search-viewmodel'
 import {
   directNavigationRefForOccurrence,
   projectReaderAiCitationDisplay,
@@ -152,9 +170,17 @@ function readerAiReasoningEffortLabel(effort: LlmReasoningEffort): string {
               : 'Auto'
 }
 
+function isSameScope(a: ArticleScope, b: ArticleScope): boolean {
+  if (a.kind !== b.kind) return false
+  if (a.kind === 'all') return true
+  return a.id === (b as { id: string }).id
+}
+
 type ContextMenuState =
   | { kind: 'feed'; x: number; y: number; feedId: string }
   | { kind: 'article'; x: number; y: number; articleId: string }
+  | { kind: 'source'; x: number; y: number }
+  | { kind: 'group'; x: number; y: number; groupId: string }
 
 interface ReaderAiSelection {
   articleId: string
@@ -200,6 +226,7 @@ export default function App(): React.JSX.Element {
   const [groups, setGroups] = useState<GroupRecord[]>([])
   const [articles, setArticles] = useState<ArticleRecord[]>([])
   const [scopeArticles, setScopeArticles] = useState<ArticleRecord[] | null>(null)
+  const [readArticles, setReadArticles] = useState<ArticleRecord[] | null>(null)
   const [feedArticleStats, setFeedArticleStats] = useState<FeedArticleStats[]>([])
   const [settings, setSettings] = useState<DesktopSettings | null>(null)
   const [systemDark, setSystemDark] = useState(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
@@ -228,12 +255,13 @@ export default function App(): React.JSX.Element {
   const [sourceDiscoveryRequestId, setSourceDiscoveryRequestId] = useState<string | null>(null)
   const [sourceDiscoveryStages, setSourceDiscoveryStages] = useState<Partial<Record<SourceDiscoveryStage, SourceDiscoveryProgress['state']>>>({})
   const [sourceDiscoveryStartedAt, setSourceDiscoveryStartedAt] = useState<number | null>(null)
-  const [sourceDiscoveryElapsedSeconds, setSourceDiscoveryElapsedSeconds] = useState(0)
   const [refreshingFeedId, setRefreshingFeedId] = useState<string | null>(null)
+  const [refreshingGroupId, setRefreshingGroupId] = useState<string | null>(null)
   const [isRefreshingAll, setIsRefreshingAll] = useState(false)
   const [readerContent, setReaderContent] = useState<ReaderArticleContent | null>(null)
   const [readerContentLoading, setReaderContentLoading] = useState(false)
   const [readerContentError, setReaderContentError] = useState<string | null>(null)
+  const [readerCacheWriteError, setReaderCacheWriteError] = useState<string | null>(null)
   const [readerMode, setReaderMode] = useState<ReaderMode>('article')
   const [readerAiSelection, setReaderAiSelection] = useState<ReaderAiSelection | null>(null)
   const [readerAiSelectionCandidate, setReaderAiSelectionCandidate] = useState<ReaderAiSelectionCandidate | null>(null)
@@ -280,13 +308,17 @@ export default function App(): React.JSX.Element {
   const [aiSummaryProgress, setAiSummaryProgress] = useState<AiSummaryProgress | null>(null)
   const [aiSummaryStream, setAiSummaryStream] = useState<AiSummaryStreamUpdate | null>(null)
   const [aiSummaryStartedAt, setAiSummaryStartedAt] = useState<number | null>(null)
-  const [aiSummaryElapsedSeconds, setAiSummaryElapsedSeconds] = useState(0)
   const [translationDocument, setTranslationDocument] = useState<TranslationDocument | null>(null)
+  const [translationRevision, setTranslationRevision] = useState(0)
   const [readerToolLoading, setReaderToolLoading] = useState<ReaderToolLoading | null>(null)
   const [readerToolNotice, setReaderToolNotice] = useState<ReaderToolFeedback | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsUnsaved, setSettingsUnsaved] = useState(false)
   const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPage>('general')
+  const pageEscapeHandlerRef = useRef<PageEscapeHandler | null>(null)
+  const registerPageEscapeHandler = useCallback((handler: PageEscapeHandler | null): void => {
+    pageEscapeHandlerRef.current = handler
+  }, [])
   const [startupUpdate, setStartupUpdate] = useState<UpdateCheckResult | null>(null)
   const [sourceCatalogOpen, setSourceCatalogOpen] = useState(false)
   const [subscriptionMenuOpen, setSubscriptionMenuOpen] = useState(false)
@@ -295,6 +327,11 @@ export default function App(): React.JSX.Element {
   const [opmlBusy, setOpmlBusy] = useState(false)
   const [opmlStatus, setOpmlStatus] = useState<string | null>(null)
   const [sourceSettingsFeed, setSourceSettingsFeed] = useState<FeedRecord | null>(null)
+  const [renamingGroup, setRenamingGroup] = useState<GroupRecord | null>(null)
+  const [creatingGroup, setCreatingGroup] = useState(false)
+  const [creatingSubgroupParent, setCreatingSubgroupParent] = useState<GroupRecord | null>(null)
+  const [movingGroup, setMovingGroup] = useState<GroupRecord | null>(null)
+  const [accountSnapshot, setAccountSnapshot] = useState<AccountSnapshot | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [aiOptionsOpen, setAiOptionsOpen] = useState(false)
   const [translationTargetOpen, setTranslationTargetOpen] = useState(false)
@@ -310,18 +347,44 @@ export default function App(): React.JSX.Element {
   const [globalSearchLoading, setGlobalSearchLoading] = useState(false)
   const [globalSearchError, setGlobalSearchError] = useState<string | null>(null)
   const [readerFonts, setReaderFonts] = useState<ReaderFontEntry[]>([])
+  const readerFontsRef = useRef(readerFonts)
+  readerFontsRef.current = readerFonts
+  const checkedMissingFontIdRef = useRef<string | null>(null)
+  const readerFontIdRef = useRef(settings?.readerFontId)
+  readerFontIdRef.current = settings?.readerFontId
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [syncRuntimeState, setSyncRuntimeState] = useState<SyncRuntimeState | null>(null)
 
   const closeSettingsIfAllowed = (): boolean => {
     if (!settingsOpen) return true
-    if (settingsUnsaved && !window.confirm(t('customInstructionsDiscardConfirm'))) return false
+    if (settingsUnsaved) {
+      const previousFocus = document.activeElement
+      if (!window.confirm(t('customInstructionsDiscardConfirm'))) {
+        // Native confirmation sheets may drop focus when dismissed on macOS.
+        window.requestAnimationFrame(() => {
+          if (previousFocus instanceof HTMLElement && previousFocus.isConnected && previousFocus.getClientRects().length > 0) {
+            window.focus()
+            previousFocus.focus({ preventScroll: true })
+          }
+        })
+        return false
+      }
+    }
     setSettingsUnsaved(false)
     setSettingsOpen(false)
     return true
   }
+  const returnFromReaderPage = (): void => {
+    if (settingsOpen && !closeSettingsIfAllowed()) return
+    if (sourceCatalogOpen) setSourceCatalogOpen(false)
+    const trigger = settingsOpen ? '.settings-button' : '.source-discovery-button'
+    window.requestAnimationFrame(() => {
+      if (!focusVisibleElement(trigger)) focusVisibleElement('.settings-button')
+    })
+  }
   const [originalViewState, setOriginalViewState] = useState<OriginalArticleViewState>(closedOriginalState())
   const readerPaneRef = useRef<HTMLElement>(null)
+  const readerToolbarRef = useRef<HTMLElement>(null)
   const readerStageRef = useRef<HTMLDivElement>(null)
   const readerContentRef = useRef<HTMLDivElement>(null)
   const readerSearchInputRef = useRef<HTMLInputElement>(null)
@@ -335,6 +398,28 @@ export default function App(): React.JSX.Element {
     startedAt: number
     firstVisibleScheduled: boolean
   } | null>(null)
+  const chatSessionEpochRef = useRef(0)
+  const chatConfigSeqRef = useRef(0)
+  const chatSnapshotSeqRef = useRef(0)
+  const chatSendEpochRef = useRef<number | null>(null)
+  const globalSearchSeqRef = useRef(0)
+  const articleMutationEpochRef = useRef(0)
+  const articleCountsPublicationRef = useRef(0)
+  const pendingArticleFlagsRef = useRef(new Set<string>())
+  const bumpChatSessionEpoch = useCallback((): number => {
+    chatSessionEpochRef.current += 1
+    chatSnapshotSeqRef.current += 1
+    chatSendEpochRef.current = null
+    const requestId = chatActiveRequestIdRef.current
+    chatActiveRequestIdRef.current = null
+    chatActiveRequestTaskRef.current = 'CHAT'
+    if (requestId) void window.origread.cancelLlmExecution(requestId).catch((error) => console.error('取消旧聊天请求失败', error))
+    setChatActiveExecution(null)
+    setChatManualToolBusy(false)
+    setChatHistoryLoading(false)
+    setChatConversationHistoryLoading(false)
+    return chatSessionEpochRef.current
+  }, [])
   const chatConversationIdRef = useRef<string | null>(null)
   const readerAiConversationByArticleRef = useRef(new Map<string, string>())
   const chatManualToolContextsRef = useRef<LlmManualToolContextView[]>([])
@@ -351,13 +436,23 @@ export default function App(): React.JSX.Element {
   const sourceManagerCloseRef = useRef<HTMLButtonElement>(null)
   const readerMoreButtonRef = useRef<HTMLButtonElement>(null)
   const readerSecondaryActionsRef = useRef<HTMLDivElement>(null)
+  const readerToolbarDensity = useWindowChrome(appInfo?.platform, readerToolbarRef)
   const selectedArticleIdRef = useRef<string | null>(null)
+  const readArticlesRequestIdRef = useRef(0)
+  const destinationRef = useRef<Destination>(destination)
+  destinationRef.current = destination
   const sourceDiscoveryRequestIdRef = useRef<string | null>(null)
+  const sourceSubscriptionPendingRef = useRef(false)
+  const sourceDialogGenerationRef = useRef(0)
   const aiSummaryRunRef = useRef(0)
+  // 活动摘要身份覆盖整个生成期，首帧性能采样结束不能使后续流式更新失效。
+  const aiSummaryActiveRunRef = useRef<{ runId: number; articleId: string } | null>(null)
   const aiSummaryPerfRunRef = useRef<{ runId: number; articleId: string; startedAt: number } | null>(null)
   const aiSummaryUiTtfvRecordedRef = useRef(false)
   const translationRunRef = useRef(0)
   const translationRequestArticleRef = useRef<string | null>(null)
+  const translationRequestIdRef = useRef<string | null>(null)
+  const translationRestoreSuppressedRef = useRef<string | null>(null)
   const lastObservedSyncFinish = useRef<number | null>(null)
   const autoUpdateCheckedRef = useRef(false)
   const speech = useReaderSpeech(settings?.ttsVoiceURI ?? '')
@@ -433,20 +528,111 @@ export default function App(): React.JSX.Element {
     ].slice(0, RECENT_SOURCE_SCOPE_LIMIT))
   }, [])
 
+  const currentAccount = useMemo(() => {
+    if (!accountSnapshot) return null
+    return accountSnapshot.accounts.find((item) => item.id === accountSnapshot.currentAccountId) ?? null
+  }, [accountSnapshot])
+  const currentAccountId = accountSnapshot?.currentAccountId ?? groups[0]?.accountId ?? null
+  const isLocalAccount = currentAccount ? currentAccount.type === 'local' : true
+
+  const {
+    recentArticles,
+    setRecentArticles,
+    recentHistoryError,
+    loadRecent: loadRecentArticles,
+    recordArticleOpenedSafely,
+    clearReadingHistorySafely
+  } = useRecentReadingHistory({
+    currentAccountId,
+    formatErrorMessage: (action, err) => {
+      const detail = err instanceof Error ? err.message : String(err)
+      if (action === 'clear') return `${t('clearReadingHistoryFailed')}: ${detail}`
+      if (action === 'record') return `${t('recordHistoryFailed')}: ${detail}`
+      return `${t('loadReadingHistoryFailed')}: ${detail}`
+    }
+  })
+
+  const liveAccountIdRef = useRef<number | null>(null)
+  const liveScopeRef = useRef<ArticleScope>({ kind: 'all' })
+  const scopeRequestSeqRef = useRef(0)
+  const libraryRequestSeqRef = useRef(0)
+
+  liveAccountIdRef.current = currentAccountId
+  liveScopeRef.current = articleScope
+
+  const articleStateRef = useRef<ReaderArticleState>({ articles, scopeArticles, readArticles, recentArticles, selectedArticleRecord, feedArticleStats, librarySnapshot })
+  articleStateRef.current = { articles, scopeArticles, readArticles, recentArticles, selectedArticleRecord, feedArticleStats, librarySnapshot }
+  const commitArticleState = (update: (current: ReaderArticleState) => ReaderArticleState): void => {
+    const base = articleStateRef.current
+    articleStateRef.current = update(base)
+    // Each functional setter sees the latest queued value, including selection/history
+    // changes that have not rendered yet. Never restore whole stale array snapshots.
+    setArticles((current) => update({ ...base, articles: current }).articles)
+    setScopeArticles((current) => update({ ...base, scopeArticles: current }).scopeArticles)
+    setReadArticles((current) => update({ ...base, readArticles: current }).readArticles)
+    setRecentArticles((current) => update({ ...base, recentArticles: current }).recentArticles)
+    setSelectedArticleRecord((current) => update({ ...base, selectedArticleRecord: current }).selectedArticleRecord)
+    setFeedArticleStats((current) => update({ ...base, feedArticleStats: current }).feedArticleStats)
+    setLibrarySnapshot((current) => update({ ...base, librarySnapshot: current }).librarySnapshot)
+  }
+  const persistArticleFlag = (article: ArticleRecord, flag: ArticleFlag, next: boolean): ArticleRecord => {
+    const key = `${currentAccountId}:${article.id}:${flag}`
+    const current = articleStateRef.current.articles.find((item) => item.id === article.id)
+      ?? articleStateRef.current.scopeArticles?.find((item) => item.id === article.id)
+      ?? articleStateRef.current.readArticles?.find((item) => item.id === article.id)
+      ?? article
+    if (pendingArticleFlagsRef.current.has(key) || current[flag] === next) return current
+    const accountId = currentAccountId
+    const epoch = articleMutationEpochRef.current
+    const countsPublication = articleCountsPublicationRef.current
+    const change = optimisticArticleFlag(articleStateRef.current, current, flag, next)
+    pendingArticleFlagsRef.current.add(key)
+    commitArticleState(change.apply)
+    const persist = flag === 'isUnread' ? window.origread.setArticleUnread : window.origread.setArticleStarred
+    void persist(article.id, next).catch((error) => {
+      if (articleMutationEpochRef.current !== epoch || liveAccountIdRef.current !== accountId) return
+      const restoreCounts = isCurrentGeneration(articleCountsPublicationRef, countsPublication)
+      commitArticleState((current) => change.rollback(current, restoreCounts))
+      const message = `${flag === 'isUnread' ? '更新已读状态失败' : '更新星标失败'}: ${error instanceof Error ? error.message : String(error)}`
+      setArticleListError(message)
+      showReadingShareStatus('error', message)
+    }).finally(() => pendingArticleFlagsRef.current.delete(key))
+    return { ...current, [flag]: next }
+  }
+
   const reloadLibrary = useCallback(async (): Promise<void> => {
-    const [snapshot, loadedFeeds, loadedGroups, loadedArticles, loadedFeedStats] = await Promise.all([
+    const seq = ++libraryRequestSeqRef.current
+    const requestAccountId = liveAccountIdRef.current
+    const isGlobalRead = liveScopeRef.current.kind === 'all' && destinationRef.current === 'read'
+    const requestId = isGlobalRead ? ++readArticlesRequestIdRef.current : 0
+    const [snapshot, loadedFeeds, loadedGroups, loadedArticles, loadedFeedStats, loadedAccountSnapshot, loadedReadArticles] = await Promise.all([
       window.origread.getLibrarySnapshot(),
       window.origread.listFeeds(),
       window.origread.listGroups(),
       window.origread.listArticles(),
-      window.origread.listFeedArticleStats()
+      window.origread.listFeedArticleStats(),
+      window.origread.getAccounts(),
+      isGlobalRead ? window.origread.listArticles({ isUnread: false, limit: 200 }) : Promise.resolve(null)
     ])
+    if (seq !== libraryRequestSeqRef.current) return
+    if (requestAccountId !== null && liveAccountIdRef.current !== requestAccountId && loadedAccountSnapshot.currentAccountId !== liveAccountIdRef.current) {
+      return
+    }
+    articleCountsPublicationRef.current += 1
+    articleStateRef.current = { ...articleStateRef.current, articles: loadedArticles,
+      feedArticleStats: loadedFeedStats, librarySnapshot: snapshot }
     setLibrarySnapshot(snapshot)
     setFeeds(loadedFeeds)
     setGroups(loadedGroups)
     setArticles(loadedArticles)
     setFeedArticleStats(loadedFeedStats)
-  }, [])
+    setAccountSnapshot(loadedAccountSnapshot)
+    if (isGlobalRead && loadedReadArticles !== null && requestId === readArticlesRequestIdRef.current
+      && liveScopeRef.current.kind === 'all' && destinationRef.current === 'read') {
+      setReadArticles(loadedReadArticles)
+    }
+    void loadRecentArticles(loadedAccountSnapshot.currentAccountId)
+  }, [loadRecentArticles])
 
   const loadArticlesForScope = useCallback(async (scope: ArticleScope): Promise<ArticleRecord[] | null> => {
     if (scope.kind === 'all') return null
@@ -455,25 +641,86 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const reloadCurrentScope = useCallback(async (): Promise<void> => {
-    const loaded = await loadArticlesForScope(articleScope)
-    setScopeArticles(loaded)
-  }, [articleScope, loadArticlesForScope])
+    const targetAccountId = liveAccountIdRef.current
+    const targetScope = liveScopeRef.current
+    const seq = ++scopeRequestSeqRef.current
+    if (targetScope.kind === 'all') {
+      if (liveAccountIdRef.current === targetAccountId && liveScopeRef.current.kind === 'all' && scopeRequestSeqRef.current === seq) {
+        setScopeArticles(null)
+      }
+      if (destinationRef.current === 'read') {
+        const requestId = ++readArticlesRequestIdRef.current
+        const canApply = (): boolean => requestId === readArticlesRequestIdRef.current
+          && liveAccountIdRef.current === targetAccountId && liveScopeRef.current.kind === 'all'
+          && destinationRef.current === 'read'
+        try {
+          const loaded = await window.origread.listArticles({ isUnread: false, limit: 200 })
+          if (canApply()) {
+            setReadArticles(loaded)
+          }
+        } catch (error) {
+          if (canApply()) {
+            setArticleListError(error instanceof Error ? error.message : String(error))
+          }
+        }
+      }
+      return
+    }
+    const loaded = await loadArticlesForScope(targetScope)
+    if (liveAccountIdRef.current === targetAccountId && isSameScope(liveScopeRef.current, targetScope) && scopeRequestSeqRef.current === seq) {
+      setScopeArticles(loaded)
+    }
+  }, [loadArticlesForScope])
 
   useEffect(() => {
     let cancelled = false
-    if (articleScope.kind === 'all') {
+    if (articleScope.kind !== 'all' || destination !== 'read') {
+      return
+    }
+    const requestId = ++readArticlesRequestIdRef.current
+    const accountId = currentAccountId
+    setReadArticles(null)
+    const canApply = (): boolean => !cancelled && requestId === readArticlesRequestIdRef.current
+      && liveAccountIdRef.current === accountId && liveScopeRef.current.kind === 'all'
+      && destinationRef.current === 'read'
+    void window.origread.listArticles({ isUnread: false, limit: 200 })
+      .then((loaded) => {
+        if (canApply()) {
+          setReadArticles(loaded)
+        }
+      })
+      .catch((error) => {
+        if (canApply()) {
+          setArticleListError(error instanceof Error ? error.message : String(error))
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [articleScope.kind, currentAccountId, destination])
+
+  useEffect(() => {
+    let cancelled = false
+    const targetAccountId = liveAccountIdRef.current
+    const targetScope = articleScope
+    const seq = ++scopeRequestSeqRef.current
+    if (targetScope.kind === 'all') {
       setScopeArticles(null)
       setArticleListError(null)
       return
     }
     setScopeArticles([])
     setArticleListError(null)
-    void loadArticlesForScope(articleScope)
+    void loadArticlesForScope(targetScope)
       .then((loaded) => {
-        if (!cancelled) setScopeArticles(loaded)
+        if (!cancelled && liveAccountIdRef.current === targetAccountId && isSameScope(liveScopeRef.current, targetScope) && scopeRequestSeqRef.current === seq) {
+          setScopeArticles(loaded)
+        }
       })
       .catch((error) => {
-        if (!cancelled) setArticleListError(error instanceof Error ? error.message : String(error))
+        if (!cancelled && liveAccountIdRef.current === targetAccountId && isSameScope(liveScopeRef.current, targetScope) && scopeRequestSeqRef.current === seq) {
+          setArticleListError(error instanceof Error ? error.message : String(error))
+        }
       })
     return () => { cancelled = true }
   }, [articleScope, loadArticlesForScope])
@@ -502,7 +749,8 @@ export default function App(): React.JSX.Element {
     if (!settings || !appInfo || !settings.autoCheckUpdates || autoUpdateCheckedRef.current) return
     autoUpdateCheckedRef.current = true
     const language = settings.language === 'system' ? resolveDesktopLanguage(appInfo.locale) : settings.language
-    void window.origread.checkForUpdates(language).then((result) => {
+    // 更新说明沿用设置页已有的中英文选择，界面语言不改变更新接口的契约。
+    void window.origread.checkForUpdates(language === 'zh' ? 'zh' : 'en').then((result) => {
       if (result.status === 'available' && result.release) setStartupUpdate(result)
     }).catch(() => undefined)
   }, [appInfo, settings])
@@ -532,115 +780,106 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     if (settings?.layoutMode === 'two-pane' || !adaptiveSourceOverlayOpen || settings?.sourcePaneCollapsed) return
-    window.requestAnimationFrame(() => adaptiveSourceOverlayCloseRef.current?.focus())
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        setAdaptiveSourceOverlayOpen(false)
-        setSubscriptionMenuOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    const focusFrame = window.requestAnimationFrame(() => adaptiveSourceOverlayCloseRef.current?.focus())
+    return () => window.cancelAnimationFrame(focusFrame)
   }, [adaptiveSourceOverlayOpen, settings?.layoutMode, settings?.sourcePaneCollapsed])
 
   useEffect(() => {
     if (!sourceSwitcherOpen) return
-    // Workspace 不可见或主布局已经切走时直接退场，不把焦点强行拉回已隐藏的 Trigger。
+    // Workspace 不可见时不把焦点强行拉回已隐藏的 Trigger。
     if (settings?.layoutMode !== 'two-pane' || settings?.workspaceCollapsed || focusReading) {
       closeSourceSwitcher(false)
-      return
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      closeSourceSwitcher(true)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
     }
   }, [closeSourceSwitcher, focusReading, settings?.layoutMode, settings?.workspaceCollapsed, sourceSwitcherOpen])
 
   useEffect(() => {
     if (!sourceManagerOpen) return
-    // Source Manager 仅存在于可见的双栏 Workspace；离开布局时直接关闭，避免残留覆盖层。
     if (settings?.layoutMode !== 'two-pane' || settings?.workspaceCollapsed || focusReading) {
       closeSourceManager(false)
       return
     }
     const focusFrame = window.requestAnimationFrame(() => sourceManagerCloseRef.current?.focus())
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      closeSourceManager(true)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.cancelAnimationFrame(focusFrame)
-      window.removeEventListener('keydown', onKeyDown)
-    }
+    return () => window.cancelAnimationFrame(focusFrame)
   }, [closeSourceManager, focusReading, settings?.layoutMode, settings?.workspaceCollapsed, sourceManagerOpen])
 
   useEffect(() => {
     if (!readerMoreOpen) return
     const focusFrame = window.requestAnimationFrame(() => {
-      readerSecondaryActionsRef.current
-        ?.querySelector<HTMLElement>('button:not(:disabled), select:not(:disabled)')
-        ?.focus()
+      const items = readerSecondaryActionsRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), select:not(:disabled)')
+      Array.from(items ?? []).find((item) => item.getClientRects().length > 0)?.focus()
     })
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      setReaderMoreOpen(false)
-      window.requestAnimationFrame(() => readerMoreButtonRef.current?.focus())
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.cancelAnimationFrame(focusFrame)
-      window.removeEventListener('keydown', onKeyDown)
-    }
+    return () => window.cancelAnimationFrame(focusFrame)
   }, [readerMoreOpen])
 
   useEffect(() => {
-    const readerPane = readerPaneRef.current
-    if (!readerPane || typeof ResizeObserver === 'undefined') return
-    // More 只属于 <650px 的 Reader 容器；Pane resize / 布局切换变宽后立即清掉临时菜单状态。
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry && entry.contentRect.width >= 650) setReaderMoreOpen(false)
-    })
-    observer.observe(readerPane)
-    return () => observer.disconnect()
-  }, [])
+    // Density is based on usable toolbar width, including native caption insets.
+    if (readerToolbarDensity === 'wide') setReaderMoreOpen(false)
+  }, [readerToolbarDensity])
 
   useEffect(() => {
     const closeContextMenu = (): void => setContextMenu(null)
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') closeContextMenu()
-    }
     window.addEventListener('pointerdown', closeContextMenu)
     window.addEventListener('blur', closeContextMenu)
     window.addEventListener('resize', closeContextMenu)
-    window.addEventListener('keydown', onKeyDown)
     return () => {
       window.removeEventListener('pointerdown', closeContextMenu)
       window.removeEventListener('blur', closeContextMenu)
       window.removeEventListener('resize', closeContextMenu)
-      window.removeEventListener('keydown', onKeyDown)
     }
   }, [])
 
   const resolvedTheme = settings?.theme === 'dark' ? 'dark' : settings?.theme === 'light' ? 'light' : systemDark ? 'dark' : 'light'
   // Reader 选择必须独立于左侧 Article Scope。当前列表暂时找不到文章时也保留 Reader 自己的文章快照。
   const selectedArticle = selectedArticleRecord?.id === selectedArticleId ? selectedArticleRecord : null
+  const selectedArticlePublishTime = useMemo(
+    () => formatArticlePublishTime(selectedArticle?.publishedAt, i18n?.language),
+    [selectedArticle?.publishedAt, i18n?.language]
+  )
   const selectedFeed = selectedArticle ? feeds.find((feed) => feed.id === selectedArticle.feedId) ?? null : null
   const selectedArticleFeedId = selectedArticle?.feedId ?? null
+  const selectedArticleAccountId = selectedArticle?.accountId ?? null
   const selectedFeedRequiresFullContent = selectedFeed?.sourceType === 'website' || selectedFeed?.isFullContent === true
+  const readerContentRequests = useReaderContentRequests({
+    articleId: selectedArticleId, accountId: selectedArticleAccountId, api: window.origread,
+    setContent: setReaderContent, setLoading: setReaderContentLoading, setError: setReaderContentError,
+    setCacheWriteError: setReaderCacheWriteError, failureMessage: (reason) => t(`fullContentFailure.${reason}`),
+    onContentChanged: () => {
+      // 正文代次改变后旧摘要和译文不能重新发布，包含同一文章的重复请求。
+      const summaryRun = aiSummaryActiveRunRef.current
+      aiSummaryActiveRunRef.current = null
+      aiSummaryPerfRunRef.current = null
+      if (summaryRun) void window.origread.stopAiSummary(summaryRun.articleId)
+        .catch((error) => console.error('停止旧正文的摘要请求失败', error))
+      aiSummaryRunRef.current += 1
+      translationRunRef.current += 1
+      const translatingArticleId = translationRequestArticleRef.current
+      const translatingRequestId = translationRequestIdRef.current
+      translationRequestArticleRef.current = null
+      translationRequestIdRef.current = null
+      if (translatingArticleId) void window.origread.stopTranslation(translatingArticleId, translatingRequestId ?? undefined).catch(() => undefined)
+      setAiSummary(null)
+      setAiSummaryProgress(null)
+      setAiSummaryStream(null)
+      setTranslationDocument(null)
+      setReaderToolLoading(null)
+    }
+  })
   useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme
     document.documentElement.style.colorScheme = resolvedTheme
   }, [resolvedTheme])
+
+  // Portals (including list translation options) inherit from document.body.
+  // Reader content keeps its independent --reader-font-size on the app shell.
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    const previous = root.style.getPropertyValue('--ui-font-scale')
+    root.style.setProperty('--ui-font-scale', String((settings?.uiFontScale ?? 100) / 100))
+    return () => {
+      if (previous) root.style.setProperty('--ui-font-scale', previous)
+      else root.style.removeProperty('--ui-font-scale')
+    }
+  }, [settings?.uiFontScale])
 
   useEffect(() => {
     selectedArticleIdRef.current = selectedArticleId
@@ -673,13 +912,16 @@ export default function App(): React.JSX.Element {
     })
     const unsubscribeOriginal = window.origread.onOriginalArticleStateChanged(setOriginalViewState)
     const unsubscribeAiProgress = window.origread.onAiSummaryProgress((progress) => {
-      if (progress.articleId === selectedArticleIdRef.current) setAiSummaryProgress(progress)
+      const run = aiSummaryActiveRunRef.current
+      if (run?.runId === aiSummaryRunRef.current && run.articleId === progress.articleId && progress.articleId === selectedArticleIdRef.current) setAiSummaryProgress(progress)
     })
     const unsubscribeAiStream = window.origread.onAiSummaryStreamUpdate((update) => {
-      if (update.articleId === selectedArticleIdRef.current) setAiSummaryStream(update)
+      const run = aiSummaryActiveRunRef.current
+      if (run?.runId === aiSummaryRunRef.current && run.articleId === update.articleId && update.articleId === selectedArticleIdRef.current) setAiSummaryStream(update)
     })
     const unsubscribeLlmExecution = window.origread.onLlmExecutionEvent((event) => {
       if (event.requestId !== chatActiveRequestIdRef.current) return
+      const epoch = chatSessionEpochRef.current
       chatConversationIdRef.current = event.conversationId
       setChatActiveExecution({
         requestId: event.requestId,
@@ -705,13 +947,17 @@ export default function App(): React.JSX.Element {
         })
       }
       if (event.type === 'TOOL_STATE') {
+        const snapshotSeq = ++chatSnapshotSeqRef.current
         void window.origread.getLlmToolActivity(event.conversationId)
           .then((activity) => {
-            if (chatConversationIdRef.current === event.conversationId) setChatToolActivity(activity)
+            if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq) && chatConversationIdRef.current === event.conversationId) setChatToolActivity(activity)
           })
-          .catch(() => undefined)
+          .catch((error) => {
+            if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatError(error instanceof Error ? error.message : t('conversationLoadFailed'))
+          })
       }
       if (event.type === 'TERMINAL' || event.type === 'ERROR') {
+        const snapshotSeq = ++chatSnapshotSeqRef.current
         if (perfRun?.requestId === event.requestId) {
           const outcome = event.type === 'ERROR'
             ? 'error'
@@ -728,12 +974,14 @@ export default function App(): React.JSX.Element {
         setChatActiveExecution(null)
         void Promise.all([window.origread.getLlmMessages(event.conversationId), window.origread.getLlmToolActivity(event.conversationId)])
           .then(([messages, activity]) => {
-            if (chatConversationIdRef.current === event.conversationId) {
+            if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq) && chatConversationIdRef.current === event.conversationId) {
               setChatMessages(messages)
               setChatToolActivity(activity)
             }
           })
-          .catch(() => undefined)
+          .catch((error) => {
+            if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatError(error instanceof Error ? error.message : t('conversationLoadFailed'))
+          })
       }
     })
     const unsubscribeSourceDiscoveryProgress = window.origread.onSourceDiscoveryProgress((progress) => {
@@ -752,22 +1000,11 @@ export default function App(): React.JSX.Element {
   }, [reloadCurrentScope, reloadLibrary])
 
   useEffect(() => {
-    if (!sourceDiscoveryRequestId || sourceDiscoveryStartedAt === null) {
-      setSourceDiscoveryElapsedSeconds(0)
-      return
-    }
-    const update = (): void => setSourceDiscoveryElapsedSeconds(
-      Math.max(0, Math.floor((Date.now() - sourceDiscoveryStartedAt) / 1000))
-    )
-    update()
-    const timer = window.setInterval(update, 1_000)
-    return () => window.clearInterval(timer)
-  }, [sourceDiscoveryRequestId, sourceDiscoveryStartedAt])
-
-  useEffect(() => {
     const conversationId = readerAiPanel.conversationId
     if (!readerAiPanel.open || readerAiPanel.view !== 'chat' || !conversationId || !selectedArticleId) return
     if (chatConversation?.id === conversationId && chatMessages.length > 0) return
+    const epoch = chatSessionEpochRef.current
+    const snapshotSeq = ++chatSnapshotSeqRef.current
     let cancelled = false
     setChatHistoryLoading(true)
     void Promise.all([
@@ -776,7 +1013,7 @@ export default function App(): React.JSX.Element {
       window.origread.getLlmToolActivity(conversationId),
       window.origread.getLlmConversationArticles(conversationId)
     ]).then(([conversations, messages, activity, attachedArticles]) => {
-      if (cancelled) return
+      if (cancelled || !isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) return
       const conversation = conversations.find((item) => item.id === conversationId) ?? null
       if (!conversation) {
         setChatError(t('conversationUnavailable'))
@@ -788,9 +1025,9 @@ export default function App(): React.JSX.Element {
       setChatMessages(messages)
       setChatToolActivity(activity)
     }).catch(() => {
-      if (!cancelled) setChatError(t('conversationLoadFailed'))
+      if (!cancelled && isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatError(t('conversationLoadFailed'))
     }).finally(() => {
-      if (!cancelled) setChatHistoryLoading(false)
+      if (!cancelled && isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatHistoryLoading(false)
     })
     return () => { cancelled = true }
   }, [chatConversation?.id, chatMessages.length, readerAiPanel.conversationId, readerAiPanel.open, readerAiPanel.view, selectedArticleId, t])
@@ -802,27 +1039,32 @@ export default function App(): React.JSX.Element {
   }, [chatConversation?.articleId, chatConversation?.id])
 
   useEffect(() => {
-    if (readerToolLoading !== 'ai' || aiSummaryStartedAt === null) {
-      setAiSummaryElapsedSeconds(0)
-      return
-    }
-    const update = (): void => setAiSummaryElapsedSeconds(Math.max(0, Math.floor((Date.now() - aiSummaryStartedAt) / 1000)))
-    update()
-    const timer = window.setInterval(update, 1_000)
-    return () => window.clearInterval(timer)
-  }, [aiSummaryStartedAt, readerToolLoading])
-
-  useEffect(() => {
     let cancelled = false
-    void window.origread.listReaderFonts().then((fonts)=>{if(!cancelled)setReaderFonts(fonts)}).catch(()=>{})
+    void window.origread.listReaderFonts().then((fonts)=>{if(!cancelled){readerFontsRef.current=fonts;setReaderFonts(fonts)}}).catch((error)=>{console.warn('读取阅读字体失败', error)})
     return()=>{cancelled=true}
   }, [])
 
   useEffect(() => {
     const id = settings?.readerFontId
-    if (!id?.startsWith('custom:') || readerFonts.some((font)=>font.id===id)) return
-    void window.origread.listReaderFonts().then(setReaderFonts).catch(()=>{})
-  }, [readerFonts, settings?.readerFontId])
+    const lastCheckedMissingFontId = checkedMissingFontIdRef.current
+    // 在请求前占位；重渲染和并发 effect 都不能重复补查同一个缺失字体。
+    checkedMissingFontIdRef.current = isCustomReaderFontId(id) ? id : null
+    void resolveMissingCustomReaderFont({
+      fontId: id,
+      currentFonts: readerFontsRef.current,
+      lastCheckedMissingFontId,
+      listReaderFonts: () => window.origread.listReaderFonts(),
+      onFontsUpdated: (fonts) => { readerFontsRef.current = fonts; setReaderFonts(fonts) },
+      onFallbackToDefault: async () => {
+        if (readerFontIdRef.current !== id) return
+        const updated = await window.origread.updateSettings({ readerFontId: 'system' })
+        setSettings((current) => current?.readerFontId === id ? updated : current)
+      },
+      onError: (error) => console.warn('补查阅读字体失败', error)
+    }).then((result) => {
+      if (readerFontIdRef.current === id) checkedMissingFontIdRef.current = result.nextCheckedMissingFontId
+    }).catch((error) => console.warn('同步阅读字体失败', error))
+  }, [settings?.readerFontId])
 
   useEffect(() => {
     const id = settings?.readerFontId
@@ -860,19 +1102,30 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     let cancelled = false
     const translatingArticleId = translationRequestArticleRef.current
-    if (translatingArticleId && translatingArticleId !== selectedArticleId) {
+    const translatingRequestId = translationRequestIdRef.current
+    translationRestoreSuppressedRef.current = citationArticleNavigationRef.current === selectedArticleId ? selectedArticleId : null
+    // 导航和离开使 AI 任务身份失效，A→B→A 也不能接受第一轮 A 的旧结果。
+    aiSummaryRunRef.current += 1
+    translationRunRef.current += 1
+    if (translatingArticleId) {
       translationRunRef.current += 1
       translationRequestArticleRef.current = null
-      void window.origread.stopTranslation(translatingArticleId).catch(() => undefined)
+      translationRequestIdRef.current = null
+      void window.origread.stopTranslation(translatingArticleId, translatingRequestId ?? undefined).catch(() => undefined)
       setReaderToolLoading((current) => current === 'translation' ? null : current)
     }
-    if (aiSummaryPerfRunRef.current && aiSummaryPerfRunRef.current.articleId !== selectedArticleId) {
+    if (aiSummaryActiveRunRef.current) {
+      const articleId = aiSummaryActiveRunRef.current.articleId
+      aiSummaryActiveRunRef.current = null
       aiSummaryPerfRunRef.current = null
+      void window.origread.stopAiSummary(articleId).catch((error) => console.error('停止导航前的摘要请求失败', error))
       aiSummaryUiTtfvRecordedRef.current = false
     }
     if (!selectedArticleId) {
+      bumpChatSessionEpoch()
       setReaderContent(null)
       setReaderContentError(null)
+      setReaderCacheWriteError(null)
       setReaderContentLoading(false)
       return () => { cancelled = true }
     }
@@ -886,6 +1139,7 @@ export default function App(): React.JSX.Element {
     setReaderAiSelection(null)
     setReaderAiSelectionCandidate(null)
     if (!preserveAiForCitation) {
+      const epoch = bumpChatSessionEpoch()
       setAiSummary(null)
       if (chatActiveRequestIdRef.current) {
         void window.origread.cancelLlmExecution(chatActiveRequestIdRef.current).catch(() => undefined)
@@ -921,7 +1175,7 @@ export default function App(): React.JSX.Element {
       setChatHistoryLoading(true)
       void window.origread.listLlmConversations(selectedArticleId)
         .then((conversations) => {
-          if (cancelled) return
+          if (cancelled || !isCurrentGeneration(chatSessionEpochRef, epoch)) return
           setChatConversations(conversations)
           const rememberedConversationId = readerAiConversationByArticleRef.current.get(selectedArticleId)
           const conversation = conversations.find((item) => item.id === rememberedConversationId)
@@ -939,10 +1193,10 @@ export default function App(): React.JSX.Element {
           }))
         })
         .catch(() => {
-          if (!cancelled) setChatError(t('conversationLoadFailed'))
+          if (!cancelled && isCurrentGeneration(chatSessionEpochRef, epoch)) setChatError(t('conversationLoadFailed'))
         })
         .finally(() => {
-          if (!cancelled) setChatHistoryLoading(false)
+          if (!cancelled && isCurrentGeneration(chatSessionEpochRef, epoch)) setChatHistoryLoading(false)
         })
     }
     setAiSummaryProgress(null)
@@ -950,32 +1204,50 @@ export default function App(): React.JSX.Element {
     setAiSummaryStartedAt(null)
     setTranslationDocument(null)
     setReaderToolNotice(null)
-    setReaderContentLoading(true)
-    void window.origread.getReaderContent(selectedArticleId)
-      .then(async (content) => {
-        if (cancelled) return
-        if (selectedFeedRequiresFullContent && content.mode !== 'full') {
-          const result = await window.origread.fetchFullContent(selectedArticleId)
-          if (cancelled) return
-          if (result.ok && result.content) {
-            setReaderContent(result.content)
-          } else {
-            setReaderContent(content)
-            setReaderContentError(t(`fullContentFailure.${result.failureReason ?? 'UNKNOWN'}`))
-          }
-          return
-        }
-        setReaderContent(content)
-      })
-      .catch((error) => {
-        if (!cancelled) setReaderContentError(error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => {
-        if (!cancelled) setReaderContentLoading(false)
-      })
+    void readerContentRequests.loadInitial(selectedFeedRequiresFullContent)
+    return () => { cancelled = true; readerContentRequests.invalidate() }
+  }, [selectedArticleAccountId, selectedArticleFeedId, selectedArticleId, selectedFeedRequiresFullContent, t])
 
+  useEffect(() => window.origread.onTranslationChanged(() => {
+    setTranslationRevision(value => value + 1)
+  }), [])
+
+  // Restore is strictly local. A miss leaves original content visible, never starts translation.
+  useEffect(() => {
+    if (!selectedArticleId || readerContent?.articleId !== selectedArticleId || !readerContent.html
+      || translationRequestIdRef.current || originalViewState.open || readerCitationTarget
+      || translationRestoreSuppressedRef.current === selectedArticleId) return
+    let cancelled = false
+    const serial = translationRunRef.current
+    const articleId = selectedArticleId
+    void window.origread.restoreArticleTranslation(articleId).then(result => {
+      if (cancelled || serial !== translationRunRef.current || selectedArticleIdRef.current !== articleId
+        || translationRequestIdRef.current) return
+      if (!result) {
+        setTranslationDocument(current => current?.cacheKey ? null : current)
+        setReaderMode(current => current === 'translation' ? 'article' : current)
+        return
+      }
+      setTranslationDocument(result)
+      setReaderMode(current => current === 'article' || current === 'translation'
+        ? result.showTranslation === false ? 'article' : 'translation' : current)
+    }).catch(() => undefined)
     return () => { cancelled = true }
-  }, [selectedArticleFeedId, selectedArticleId, selectedFeedRequiresFullContent, t])
+  }, [selectedArticleId, selectedArticleAccountId, selectedArticle?.title, readerContent?.html, readerContent?.articleId, translationRevision, originalViewState.open, readerCitationTarget])
+
+  useEffect(() => {
+    const expiresAt = translationDocument?.expiresAt
+    if (!expiresAt) return
+    let timer: ReturnType<typeof setTimeout>
+    const expire = (): void => {
+      const remaining = expiresAt - Date.now()
+      if (remaining > 0) { timer = setTimeout(expire, Math.min(2_147_483_647, remaining)); return }
+      setTranslationDocument(null)
+      setReaderMode(current => current === 'translation' ? 'article' : current)
+    }
+    expire()
+    return () => clearTimeout(timer)
+  }, [translationDocument?.expiresAt, translationDocument?.cacheKey])
 
   useEffect(() => {
     const target = readerCitationTarget
@@ -1112,61 +1384,51 @@ export default function App(): React.JSX.Element {
     dismissedFallback: readerAiSourceSnapshot ?? readerAiInteractionCitationSnapshot ?? readerAiAnswerCitationSnapshot
   })
 
-  useEffect(() => {
-    const root = readerContentRef.current?.querySelector<HTMLElement>('.article-body:not(.translated-article-body)') ?? null
-    const clearMarkers = (): void => {
-      root?.querySelectorAll<HTMLElement>('[data-origread-citation-marker="true"]').forEach((marker) => marker.remove())
-    }
-    clearMarkers()
-    if (!root || readerMode !== 'article' || !selectedArticleId || !readerAiVisibleCitationSnapshot) return
+  const citationMessageId = readerAiVisibleCitationSnapshot?.messageId ?? null
+  const citationSnapshot = readerAiVisibleCitationSnapshot?.snapshot ?? null
+  const citationOwnerContent = readerAiVisibleCitationSnapshot?.messageContent
+    ?? chatMessages.find((message) => message.id === citationMessageId)?.content
+    ?? citationSnapshot?.citations.slice()
+      .sort((a, b) => (a.displayOrder ?? Number.MAX_SAFE_INTEGER) - (b.displayOrder ?? Number.MAX_SAFE_INTEGER))
+      .map((citation) => `[[${citation.protocolId}]]`).join(' ')
+    ?? ''
 
-    const frame = window.requestAnimationFrame(() => {
-      clearMarkers()
-      const { messageId, snapshot } = readerAiVisibleCitationSnapshot
-      const ownerContent = readerAiVisibleCitationSnapshot.messageContent
-        ?? chatMessages.find((message) => message.id === messageId)?.content
-        ?? snapshot.citations
-          .slice()
-          .sort((a, b) => (a.displayOrder ?? Number.MAX_SAFE_INTEGER) - (b.displayOrder ?? Number.MAX_SAFE_INTEGER))
-          .map((citation) => `[[${citation.protocolId}]]`)
-          .join(' ')
-      const display = projectReaderAiCitationDisplay(messageId, ownerContent, snapshot)
+  const decorateReaderCitations = useCallback((root: HTMLElement): void => {
+    root.querySelectorAll('[data-origread-citation-marker="true"]').forEach((marker) => marker.remove())
+    if (!citationMessageId || !citationSnapshot || !selectedArticleId) return
+    const messageId = citationMessageId
+    const snapshot = citationSnapshot
+    const display = projectReaderAiCitationDisplay(messageId, citationOwnerContent, snapshot)
 
-      for (const occurrence of display.occurrences) {
-        const elements = new Map<HTMLElement, LlmCitationRefRecord>()
-        for (const citation of occurrence.refs) {
-          const sourceKind = citation.locatorSnapshot?.sourceKind
-          const contextRef = snapshot.contextRefs.find((ref) => ref.id === citation.contextRefId) ?? null
-          const articleId = citation.locatorSnapshot?.articleId ?? contextRef?.articleId ?? null
-          if ((sourceKind !== 'ARTICLE' && sourceKind !== 'SELECTION') || articleId !== selectedArticleId) continue
-          const element = findReaderCitationElement(root, citation)
-          if (element && !elements.has(element)) elements.set(element, citation)
-        }
-        for (const [element, citation] of elements) {
-          const marker = document.createElement('button')
-          marker.type = 'button'
-          marker.className = 'origread-reader-citation-marker'
-          marker.dataset.origreadCitationMarker = 'true'
-          marker.dataset.origreadCitationId = citation.id
-          marker.dataset.origreadCitationConversationId = citation.conversationId
-          marker.dataset.origreadCitationMessageId = messageId
-          marker.dataset.origreadCitationAnnotationId = occurrence.annotationId
-          marker.textContent = `[${occurrence.displayOrder}]`
-          marker.title = t('citationNumberLabel', {
-            number: occurrence.displayOrder,
-            source: selectedArticle?.title ?? t('citationSourceArticle')
-          })
-          marker.setAttribute('aria-label', marker.title)
-          element.appendChild(marker)
-        }
+    for (const occurrence of display.occurrences) {
+      const elements = new Map<HTMLElement, LlmCitationRefRecord>()
+      for (const citation of occurrence.refs) {
+        const sourceKind = citation.locatorSnapshot?.sourceKind
+        const contextRef = snapshot.contextRefs.find((ref) => ref.id === citation.contextRefId) ?? null
+        const articleId = citation.locatorSnapshot?.articleId ?? contextRef?.articleId ?? null
+        if ((sourceKind !== 'ARTICLE' && sourceKind !== 'SELECTION') || articleId !== selectedArticleId) continue
+        const element = findReaderCitationElement(root, citation)
+        if (element && !elements.has(element)) elements.set(element, citation)
       }
-    })
-
-    return () => {
-      window.cancelAnimationFrame(frame)
-      clearMarkers()
+      for (const [element, citation] of elements) {
+        const marker = document.createElement('button')
+        marker.type = 'button'
+        marker.className = 'origread-reader-citation-marker'
+        marker.dataset.origreadCitationMarker = 'true'
+        marker.dataset.origreadCitationId = citation.id
+        marker.dataset.origreadCitationConversationId = citation.conversationId
+        marker.dataset.origreadCitationMessageId = messageId
+        marker.dataset.origreadCitationAnnotationId = occurrence.annotationId
+        marker.textContent = `[${occurrence.displayOrder}]`
+        marker.title = t('citationNumberLabel', {
+          number: occurrence.displayOrder,
+          source: selectedArticle?.title ?? t('citationSourceArticle')
+        })
+        marker.setAttribute('aria-label', marker.title)
+        element.appendChild(marker)
+      }
     }
-  }, [readerAiVisibleCitationSnapshot, readerContent?.html, readerMode, readerSearchIndex, readerSearchQuery, selectedArticle?.title, selectedArticleId, chatMessages, t])
+  }, [citationMessageId, citationSnapshot, citationOwnerContent, selectedArticleId, selectedArticle?.title, t])
 
   useEffect(() => {
     if (!readerAiPanel.open || settingsOpen) return
@@ -1246,57 +1508,102 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const openGlobalSearch = useCallback((): void => {
+    globalSearchSeqRef.current += 1
+    setGlobalSearchLoading(false)
     setGlobalSearchOpen(true)
     setGlobalSearchResults([])
     setGlobalSearchError(null)
   }, [])
 
   const closeGlobalSearch = useCallback((): void => {
+    globalSearchSeqRef.current += 1
     setGlobalSearchOpen(false)
     setGlobalSearchResults([])
     setGlobalSearchLoading(false)
     setGlobalSearchError(null)
   }, [])
 
-  const normalizedArticleQuery = articleQuery.trim().toLocaleLowerCase()
+  const debouncedArticleQuery = useDebouncedValue(articleQuery)
+  const normalizedArticleQuery = debouncedArticleQuery.trim().toLocaleLowerCase()
   const normalizedSourceQuery = sourceQuery.trim().toLocaleLowerCase()
-  const scopedArticles = articleScope.kind === 'all' ? articles : (scopeArticles ?? [])
+  const scopedArticles = articleScope.kind === 'all'
+    ? (destination === 'read' ? (readArticles ?? []) : articles)
+    : (scopeArticles ?? [])
+  const scopedRecentArticles = useMemo(() => {
+    if (articleScope.kind === 'all') return recentArticles
+    if (articleScope.kind === 'feed') {
+      return recentArticles.filter((article) => article.feedId === articleScope.id)
+    }
+    const isUngrouped = articleScope.id === '__ungrouped__'
+    const knownGroupIds = new Set(groups.map((g) => g.id))
+    let descendantIds: string[] = []
+    try {
+      descendantIds = getGroupDescendantIds(articleScope.id, groups)
+    } catch {
+      descendantIds = []
+    }
+    const groupIds = new Set([articleScope.id, ...descendantIds])
+    const groupFeedIds = new Set(
+      feeds
+        .filter((feed) =>
+          isUngrouped
+            ? (!knownGroupIds.has(feed.groupId) || feed.groupId === '__ungrouped__')
+            : groupIds.has(feed.groupId)
+        )
+        .map((feed) => feed.id)
+    )
+    return recentArticles.filter((article) => groupFeedIds.has(article.feedId))
+  }, [articleScope, feeds, groups, recentArticles])
   const visibleArticles = useMemo(() => {
+    if (destination === 'recent') {
+      if (!normalizedArticleQuery) return scopedRecentArticles
+      return scopedRecentArticles.filter((article) =>
+        `${article.title} ${article.author ?? ''}`.toLocaleLowerCase().includes(normalizedArticleQuery)
+      )
+    }
     return scopedArticles.filter((article) => {
       if (destination === 'unread' && !article.isUnread) return false
+      if (destination === 'read' && article.isUnread) return false
       if (destination === 'starred' && !article.isStarred) return false
       if (!normalizedArticleQuery) return true
       return `${article.title} ${article.author ?? ''}`.toLocaleLowerCase().includes(normalizedArticleQuery)
     })
-  }, [destination, normalizedArticleQuery, scopedArticles])
-  const visibleFeeds = useMemo(() => {
-    if (!normalizedSourceQuery) return feeds
-    return feeds.filter((feed) => `${feed.name} ${feed.url}`.toLocaleLowerCase().includes(normalizedSourceQuery))
-  }, [feeds, normalizedSourceQuery])
+  }, [destination, normalizedArticleQuery, scopedArticles, scopedRecentArticles])
   const groupedVisibleFeeds = useMemo(() => {
-    const sortedGroups = groups.slice().sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
-    const knownIds = new Set(sortedGroups.map((group) => group.id))
-    const result = sortedGroups
-      .map((group) => ({ group, feeds: visibleFeeds.filter((feed) => feed.groupId === group.id) }))
-      .filter((entry) => entry.feeds.length > 0)
-    const ungrouped = visibleFeeds.filter((feed) => !knownIds.has(feed.groupId))
-    if (ungrouped.length > 0) result.push({ group: { id: '__ungrouped__', name: t('ungroupedSources'), sortOrder: Number.MAX_SAFE_INTEGER, isDefault: false }, feeds: ungrouped })
-    return result
-  }, [groups, t, visibleFeeds])
+    return buildSourceSearchViewModel({
+      groups,
+      feeds,
+      query: sourceQuery,
+      ungroupedGroupName: t('ungroupedSources')
+    })
+  }, [groups, feeds, sourceQuery, t])
+  const visibleFeedCount = useMemo(() => {
+    if (!normalizedSourceQuery) return feeds.length
+    const seen = new Set<string>()
+    for (const entry of groupedVisibleFeeds) {
+      for (const feed of entry.feeds) {
+        seen.add(feed.id)
+      }
+    }
+    return seen.size
+  }, [feeds.length, groupedVisibleFeeds, normalizedSourceQuery])
   const feedStatsById = useMemo(
     () => new Map(feedArticleStats.map((stats) => [stats.feedId, stats])),
     [feedArticleStats]
   )
   const feedStats = (feedId: string): FeedArticleStats =>
     feedStatsById.get(feedId) ?? { feedId, total: 0, unread: 0, starred: 0 }
+  const groupStatsById = useMemo(() => {
+    return computeGroupStatsById(groups, feeds, (feedId) => feedStats(feedId).unread)
+  }, [feeds, groups, feedStatsById])
   const activeScopeFeed = articleScope.kind === 'feed' ? feeds.find((feed) => feed.id === articleScope.id) ?? null : null
   const activeScopeGroup = articleScope.kind === 'group' ? groups.find((group) => group.id === articleScope.id) ?? null : null
-  const scopeLabel = activeScopeFeed?.name ?? activeScopeGroup?.name ?? t('allSources')
+  const scopeLabel = activeScopeFeed?.name ?? (activeScopeGroup ? getGroupRecordDisplayPath(activeScopeGroup, groups, t) : t('allSources'))
   const scopedUnreadCount = articleScope.kind === 'all'
-    ? (librarySnapshot?.unread ?? scopedArticles.filter((article) => article.isUnread).length)
+    ? (librarySnapshot?.unread ?? articles.filter((article) => article.isUnread).length)
     : scopedArticles.filter((article) => article.isUnread).length
   const scopedStarredCount = articleScope.kind === 'all'
-    ? (librarySnapshot?.starred ?? scopedArticles.filter((article) => article.isStarred).length)
+    ? (librarySnapshot?.starred ?? articles.filter((article) => article.isStarred).length)
     : scopedArticles.filter((article) => article.isStarred).length
   const originalUrl = normalizeHttpUrl(selectedArticle?.url)
   const readingSharePreference: ReadingSharePreference = {
@@ -1490,6 +1797,7 @@ export default function App(): React.JSX.Element {
   }
 
   const executeReaderAiManualTool = async (toolId: string, argumentsJson: string): Promise<boolean> => {
+    const epoch = chatSessionEpochRef.current
     const conversationId = chatConversationIdRef.current
     if (!conversationId) {
       setChatError(t('manualToolNeedsConversation'))
@@ -1512,18 +1820,24 @@ export default function App(): React.JSX.Element {
         // one-shot user approval; remote readOnlyHint cannot bypass Main authorization.
         confirmed: true
       })
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) {
+        void window.origread.discardLlmManualToolContext(context.contextId).catch((error) => console.error('清理过期工具上下文失败', error))
+        return false
+      }
       chatManualToolContextsRef.current = [...chatManualToolContextsRef.current, context]
       setChatManualToolContexts((current) => [...current, context])
       return true
     } catch (error) {
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return false
       setChatError(error instanceof Error ? error.message : t('manualToolExecutionFailed'))
       return false
     } finally {
-      setChatManualToolBusy(false)
+      if (isCurrentGeneration(chatSessionEpochRef, epoch)) setChatManualToolBusy(false)
     }
   }
 
   const startNewReaderAiChat = (): void => {
+    bumpChatSessionEpoch()
     const requestId = chatActiveRequestIdRef.current
     if (requestId) void window.origread.cancelLlmExecution(requestId).catch(() => undefined)
     discardPendingManualToolContexts()
@@ -1548,14 +1862,18 @@ export default function App(): React.JSX.Element {
 
   const loadReaderAiConversationHistory = async (): Promise<void> => {
     if (!selectedArticleId) return
+    const epoch = chatSessionEpochRef.current
     setChatConversationHistoryLoading(true)
     setChatConversationHistoryError(null)
     try {
-      setChatConversations(await window.origread.listLlmConversations(selectedArticleId))
+      const conversations = await window.origread.listLlmConversations(selectedArticleId)
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
+      setChatConversations(conversations)
     } catch {
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
       setChatConversationHistoryError(t('conversationHistoryLoadFailed'))
     } finally {
-      setChatConversationHistoryLoading(false)
+      if (isCurrentGeneration(chatSessionEpochRef, epoch)) setChatConversationHistoryLoading(false)
     }
   }
 
@@ -1590,6 +1908,8 @@ export default function App(): React.JSX.Element {
 
   const openReaderAiConversation = async (conversation: LlmConversationRecord): Promise<void> => {
     if (chatActiveRequestIdRef.current) return
+    const epoch = bumpChatSessionEpoch()
+    const snapshotSeq = ++chatSnapshotSeqRef.current
     discardPendingManualToolContexts()
     setReaderAiSelection(null)
     setReaderAiSelectionCandidate(null)
@@ -1601,6 +1921,7 @@ export default function App(): React.JSX.Element {
         window.origread.getLlmToolActivity(conversation.id),
         window.origread.getLlmConversationArticles(conversation.id)
       ])
+      if (!isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) return
       chatConversationIdRef.current = conversation.id
       setChatConversation(conversation)
       setChatAttachedArticles(attachedArticles)
@@ -1613,9 +1934,10 @@ export default function App(): React.JSX.Element {
         conversationId: conversation.id
       }))
     } catch {
+      if (!isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) return
       setChatConversationHistoryError(t('conversationLoadFailed'))
     } finally {
-      setChatHistoryLoading(false)
+      if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatHistoryLoading(false)
     }
   }
 
@@ -1626,7 +1948,9 @@ export default function App(): React.JSX.Element {
   }
 
   const deleteReaderAiConversation = async (conversationId: string): Promise<void> => {
+    const epoch = chatConversationIdRef.current === conversationId ? bumpChatSessionEpoch() : chatSessionEpochRef.current
     const result = await window.origread.deleteLlmConversation(conversationId)
+    if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
     if (!result.deleted) return
     setChatConversations((current) => current.filter((item) => item.id !== conversationId))
     for (const [articleId, rememberedConversationId] of readerAiConversationByArticleRef.current) {
@@ -1647,6 +1971,7 @@ export default function App(): React.JSX.Element {
   }
 
   const replaceReaderAiAttachedArticles = async (candidates: readonly LlmArticleContextCandidate[]): Promise<void> => {
+    const epoch = chatSessionEpochRef.current
     const currentArticleId = chatConversation?.articleId ?? selectedArticle?.id ?? null
     const unique = [...new Map(
       candidates
@@ -1658,6 +1983,7 @@ export default function App(): React.JSX.Element {
         conversationId: chatConversation.id,
         articleIds: unique.map((item) => item.articleId)
       })
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
       setChatAttachedArticles(persisted)
       return
     }
@@ -1690,7 +2016,14 @@ export default function App(): React.JSX.Element {
     requestTask: 'CHAT' | 'ARTICLE_ANALYSIS' = 'CHAT'
   ): Promise<void> => {
     const content = (contentOverride ?? chatDraft).trim()
-    if (!content || !selectedArticle || !selectedArticleId || chatActiveRequestIdRef.current) return
+    if (!content || !selectedArticle || !selectedArticleId || chatHistoryLoading || chatActiveRequestIdRef.current) return
+    const epoch = chatSessionEpochRef.current
+    if (chatSendEpochRef.current === epoch) return
+    chatSendEpochRef.current = epoch
+    chatSnapshotSeqRef.current += 1
+    setChatHistoryLoading(false)
+    let userMessagePersisted = false
+    const draft = chatDraft
     const perfStartedAt = performance.now()
     let perfRequestId: string | null = null
     setChatError(null)
@@ -1698,10 +2031,12 @@ export default function App(): React.JSX.Element {
       let conversation = chatConversation?.id === readerAiPanel.conversationId ? chatConversation : null
       if (!conversation && readerAiPanel.conversationId) {
         const existing = await window.origread.listLlmConversations(selectedArticleId)
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
         conversation = existing.find((item) => item.id === readerAiPanel.conversationId) ?? null
       }
       if (!conversation) {
         const aiSettings = chatAiSettings ?? await window.origread.getAiSettings()
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
         setChatAiSettings(aiSettings)
         const enabledProviders = aiSettings.providers.filter((item) => item.enabled)
         const provider = enabledProviders.find((item) => item.id === chatDraftProviderId)
@@ -1719,11 +2054,13 @@ export default function App(): React.JSX.Element {
           articleTitle: selectedArticle.title,
           articleLink: selectedArticle.url
         })
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
         if (chatAttachedArticles.length > 0) {
           const persistedAttachments = await window.origread.replaceLlmConversationArticles({
             conversationId: conversation.id,
             articleIds: chatAttachedArticles.map((item) => item.articleId)
           })
+          if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
           setChatAttachedArticles(persistedAttachments)
         }
       }
@@ -1735,8 +2072,10 @@ export default function App(): React.JSX.Element {
         content,
         requestTask
       })
+      userMessagePersisted = true
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
       setChatMessages((current) => [...current, userMessage])
-      if (contentOverride === undefined) setChatDraft('')
+      if (contentOverride === undefined) setChatDraft((current) => current === draft ? '' : current)
       if (requestTask === 'ARTICLE_ANALYSIS') setReaderAiSelection(null)
       setReaderAiPanel((current) => ({
         ...openReaderAiPanel(current, 'chat'),
@@ -1772,6 +2111,11 @@ export default function App(): React.JSX.Element {
           ...(chatForceWebSearchNext ? { webSearchMode: 'FORCE' as const } : {})
         }
       })
+      if (!await acceptChatExecution(chatSessionEpochRef, epoch, identity, (requestId) => window.origread.cancelLlmExecution(requestId))) return
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) {
+        await window.origread.cancelLlmExecution(identity.requestId)
+        return
+      }
       if (manualToolContextIds.length > 0) {
         const consumed = new Set(manualToolContextIds)
         chatManualToolContextsRef.current = chatManualToolContextsRef.current.filter((item) => !consumed.has(item.contextId))
@@ -1785,7 +2129,11 @@ export default function App(): React.JSX.Element {
       if (chatForceWebSearchNext) setChatForceWebSearchNext(false)
       setChatActiveExecution(identity)
       setChatMessages((current) => ensureChatAssistantMessage(current, identity, requestTask))
-    } catch {
+    } catch (error) {
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) {
+        console.error('旧会话请求失败', error)
+        return
+      }
       if (perfRequestId && chatPerfRunRef.current?.requestId === perfRequestId) {
         logReaderChatUiPerf(chatPerfRunRef.current, 'UI_TOTAL', { outcome: 'error' })
         chatPerfRunRef.current = null
@@ -1793,7 +2141,10 @@ export default function App(): React.JSX.Element {
       chatActiveRequestIdRef.current = null
       chatActiveRequestTaskRef.current = 'CHAT'
       setChatActiveExecution(null)
-      setChatError(t('aiChatRequestFailed'))
+      if (contentOverride === undefined) setChatDraft((current) => recoverUnsentChatDraft(current, draft, userMessagePersisted))
+      setChatError(`${t('aiChatRequestFailed')}${userMessagePersisted ? '（消息已保存，执行未能启动，请重试）' : ''}: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      if (chatSendEpochRef.current === epoch) chatSendEpochRef.current = null
     }
   }
 
@@ -1834,26 +2185,35 @@ export default function App(): React.JSX.Element {
   }
 
   const resolveReaderAiToolApproval = async (toolCallId: string, decision: LlmToolApprovalDecision): Promise<void> => {
+    const epoch = chatSessionEpochRef.current
     const conversationId = chatConversationIdRef.current
     if (!conversationId || chatToolDecisionBusy[toolCallId]) return
     setChatToolDecisionBusy((current) => ({ ...current, [toolCallId]: true }))
     setChatError(null)
     try {
       const result = await window.origread.resolveLlmToolApproval(toolCallId, decision)
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
       if (!result.accepted) {
         setChatError(t('toolApprovalExpired'))
-        setChatToolActivity(await window.origread.getLlmToolActivity(conversationId))
+        const snapshotSeq = ++chatSnapshotSeqRef.current
+        const activity = await window.origread.getLlmToolActivity(conversationId)
+        if (!isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) return
+        setChatToolActivity(activity)
       }
     } catch {
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) return
       setChatError(t('toolApprovalFailed'))
     } finally {
-      setChatToolDecisionBusy((current) => ({ ...current, [toolCallId]: false }))
+      if (isCurrentGeneration(chatSessionEpochRef, epoch)) setChatToolDecisionBusy((current) => ({ ...current, [toolCallId]: false }))
     }
   }
 
   const regenerateReaderAiAssistant = async (assistantMessageId: string): Promise<void> => {
+    const epoch = chatSessionEpochRef.current
     const conversation = chatConversation
-    if (!conversation || chatActiveRequestIdRef.current) return
+    if (!conversation || chatHistoryLoading || chatActiveRequestIdRef.current) return
+    chatSnapshotSeqRef.current += 1
+    setChatHistoryLoading(false)
     const requestTask = chatMessages.find((message) => message.id === assistantMessageId)?.requestTask ?? 'CHAT'
     const perfStartedAt = performance.now()
     setChatError(null)
@@ -1881,9 +2241,18 @@ export default function App(): React.JSX.Element {
           reasoning: { effort: chatReasoningEffort, showReasoning: true }
         }
       })
+      if (!await acceptChatExecution(chatSessionEpochRef, epoch, identity, (id) => window.origread.cancelLlmExecution(id))) return
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) {
+        await window.origread.cancelLlmExecution(identity.requestId)
+        return
+      }
       setChatActiveExecution(identity)
       setChatMessages((current) => ensureChatAssistantMessage(current, identity, requestTask))
-    } catch {
+    } catch (error) {
+      if (!isCurrentGeneration(chatSessionEpochRef, epoch)) {
+        console.error('旧会话重新生成失败', error)
+        return
+      }
       if (chatPerfRunRef.current?.requestId === requestId) {
         logReaderChatUiPerf(chatPerfRunRef.current, 'UI_TOTAL', { outcome: 'error' })
         chatPerfRunRef.current = null
@@ -1892,7 +2261,12 @@ export default function App(): React.JSX.Element {
       chatActiveRequestTaskRef.current = 'CHAT'
       setChatActiveExecution(null)
       setChatError(t('aiChatRegenerateFailed'))
-      void window.origread.getLlmMessages(conversation.id).then(setChatMessages).catch(() => undefined)
+      const snapshotSeq = ++chatSnapshotSeqRef.current
+      void window.origread.getLlmMessages(conversation.id).then((messages) => {
+        if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatMessages(messages)
+      }).catch((error) => {
+        if (isCurrentChatSnapshot(chatSessionEpochRef, epoch, chatSnapshotSeqRef, snapshotSeq)) setChatError(error instanceof Error ? error.message : t('conversationLoadFailed'))
+      })
     }
   }
 
@@ -1937,9 +2311,11 @@ export default function App(): React.JSX.Element {
     if (!closeSettingsIfAllowed()) return
     const requestArticleId = selectedArticleId
     const runId = ++aiSummaryRunRef.current
+    aiSummaryActiveRunRef.current = { runId, articleId: requestArticleId }
     aiSummaryPerfRunRef.current = { runId, articleId: requestArticleId, startedAt: performance.now() }
     aiSummaryUiTtfvRecordedRef.current = false
     if (originalViewState.open) await closeOriginalArticle()
+    if (runId !== aiSummaryRunRef.current || selectedArticleIdRef.current !== requestArticleId) return
     setReaderToolLoading('ai')
     setReaderToolNotice(null)
     setAiSummaryProgress({ articleId: requestArticleId, stage: 'PREPARING' })
@@ -1963,6 +2339,7 @@ export default function App(): React.JSX.Element {
       }
     } finally {
       if (runId === aiSummaryRunRef.current) {
+        aiSummaryActiveRunRef.current = null
         setReaderToolLoading(null)
         setAiSummaryProgress(null)
         setAiSummaryStream(null)
@@ -1972,12 +2349,13 @@ export default function App(): React.JSX.Element {
   }
 
   const stopAiSummary = (): void => {
-    const articleId = selectedArticleIdRef.current
-    if (!articleId || readerToolLoading !== 'ai') return
+    const run = aiSummaryActiveRunRef.current
+    if (!run || readerToolLoading !== 'ai') return
     aiSummaryRunRef.current += 1
+    aiSummaryActiveRunRef.current = null
     aiSummaryPerfRunRef.current = null
     aiSummaryUiTtfvRecordedRef.current = false
-    void window.origread.stopAiSummary(articleId).catch(() => undefined)
+    void window.origread.stopAiSummary(run.articleId).catch((error) => console.error('停止摘要请求失败', error))
     setReaderToolLoading(null)
     setAiSummaryProgress(null)
     setAiSummaryStream(null)
@@ -2007,12 +2385,16 @@ export default function App(): React.JSX.Element {
     if (!closeSettingsIfAllowed()) return
     const requestArticleId = selectedArticleId
     const runId = ++translationRunRef.current
+    const requestId = crypto.randomUUID()
+    translationRequestIdRef.current = requestId
+    translationRestoreSuppressedRef.current = null
     translationRequestArticleRef.current = requestArticleId
-    if (originalViewState.open) await closeOriginalArticle()
     setReaderToolLoading('translation')
     setReaderToolNotice(null)
     try {
-      const result = await window.origread.translateArticle(requestArticleId, target, forceRefresh)
+      if (originalViewState.open) await closeOriginalArticle()
+      if (runId !== translationRunRef.current || selectedArticleIdRef.current !== requestArticleId) return
+      const result = await window.origread.translateArticle(requestArticleId, target, forceRefresh, requestId)
       if (runId !== translationRunRef.current || selectedArticleIdRef.current !== requestArticleId) return
       setTranslationDocument(result)
       setReaderMode('translation')
@@ -2023,12 +2405,44 @@ export default function App(): React.JSX.Element {
     } finally {
       if (runId === translationRunRef.current) {
         translationRequestArticleRef.current = null
+        translationRequestIdRef.current = null
         setReaderToolLoading(null)
       }
     }
   }
 
+  const stopSelectedTranslation = (): void => {
+    const articleId = translationRequestArticleRef.current
+    const requestId = translationRequestIdRef.current
+    translationRunRef.current++
+    translationRequestArticleRef.current = null
+    translationRequestIdRef.current = null
+    setReaderToolLoading(current => current === 'translation' ? null : current)
+    if (articleId) void window.origread.stopTranslation(articleId, requestId ?? undefined).catch(() => undefined)
+  }
+  const toggleStoredTranslation = (): void => {
+    if (readerToolLoading === 'translation') { stopSelectedTranslation(); return }
+    if (!translationDocument || (translationDocument.expiresAt && translationDocument.expiresAt <= Date.now())) {
+      void translateSelectedArticle(); return
+    }
+    translationRunRef.current++
+    const show = readerMode !== 'translation'
+    translationRestoreSuppressedRef.current = null
+    setReaderMode(show ? 'translation' : 'article')
+    setTranslationDocument({ ...translationDocument, showTranslation: show })
+    if (translationDocument.cacheKey && translationDocument.accountId !== undefined) {
+      void window.origread.setTranslationVisible(translationDocument.accountId, translationDocument.articleId, 'FULL', translationDocument.cacheKey, show)
+        .then(saved => { if (!saved) console.warn('Translation display selection was not saved') }).catch(() => undefined)
+    }
+  }
+
   const handleConfigurationRestored = async (): Promise<void> => {
+    cancelSourceSearch()
+    setAddSourceOpen(false)
+    setSourceDiscovery(null)
+    setSelectedCandidateId(null)
+    setSelectedCandidateIds([])
+    setSourceError(null)
     const [nextSettings, nextSync] = await Promise.all([window.origread.getSettings(), window.origread.getSyncRuntimeState()])
     setSettings(nextSettings)
     setSyncRuntimeState(nextSync)
@@ -2044,12 +2458,30 @@ export default function App(): React.JSX.Element {
   }
 
   const handleAccountChanged = async (): Promise<void> => {
+    bumpChatSessionEpoch()
+    articleMutationEpochRef.current += 1
+    globalSearchSeqRef.current += 1
+    setGlobalSearchOpen(false)
+    cancelSourceSearch()
+    setAddSourceOpen(false)
+    setSourceDiscovery(null)
+    setSelectedCandidateId(null)
+    setSelectedCandidateIds([])
+    setSourceError(null)
+    setRenamingGroup(null)
+    setContextMenu(null)
     closeSourceSwitcher(false)
     closeSourceManager(false)
+    setRenamingGroup(null)
+    setCreatingGroup(false)
+    setCreatingSubgroupParent(null)
+    setMovingGroup(null)
     setRecentSourceScopeKeys([])
     // Feed / Group ID 只在当前账户内有效；切换账户必须回到 All，避免旧 Scope 继续引用上一账户数据。
     setArticleScope({ kind: 'all' })
     setScopeArticles(null)
+    setReadArticles(null)
+    readArticlesRequestIdRef.current += 1
     setArticleQuery('')
     setSelectedArticleId(null)
     setReaderContent(null)
@@ -2185,7 +2617,8 @@ export default function App(): React.JSX.Element {
     const markdown = buildReadingShareMarkdown({
       title: selectedArticle.title,
       sourceUrl: originalUrl,
-      bodyHtml: readerContent?.html || selectedArticle.description,
+      bodyHtml: readerContent?.html ?? '',
+      bodyFallbackText: readerContent?.html ? null : selectedArticle.description,
       // 与 Android 一致：只有当前阅读模式正在显示的翻译才参与分享。
       translatedHtml: readerMode === 'translation' ? translationDocument?.translatedContent ?? null : null,
       translatedDisplayMode: readerMode === 'translation' ? translationDocument?.displayMode : undefined,
@@ -2295,21 +2728,7 @@ export default function App(): React.JSX.Element {
 
   const fetchSelectedFullContent = async (): Promise<void> => {
     if (!selectedArticleId || readerContentLoading) return
-    setReaderContentLoading(true)
-    setReaderContentError(null)
-    try {
-      const result = await window.origread.fetchFullContent(selectedArticleId)
-      if (result.ok && result.content) {
-        setReaderContent(result.content)
-        await reloadLibrary()
-      } else {
-        setReaderContentError(t(`fullContentFailure.${result.failureReason ?? 'UNKNOWN'}`))
-      }
-    } catch (error) {
-      setReaderContentError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setReaderContentLoading(false)
-    }
+    await readerContentRequests.fetchFullContent()
   }
 
   const openExternal = async (url: string): Promise<void> => {
@@ -2354,6 +2773,11 @@ export default function App(): React.JSX.Element {
     return true
   }
 
+  const handleClearReadingHistory = useCallback(async (): Promise<void> => {
+    if (!window.confirm(t('clearReadingHistoryConfirm'))) return
+    await clearReadingHistorySafely()
+  }, [clearReadingHistorySafely, t])
+
   const cancelPendingReaderCitationNavigation = (): void => {
     readerCitationNavigationRevisionRef.current += 1
     citationArticleNavigationRef.current = null
@@ -2391,12 +2815,18 @@ export default function App(): React.JSX.Element {
     }
     setReaderAiSourceFocus({ messageId, citationId: citation.id, locationUnavailable: false })
     setReaderMode('article')
-    if (selectedArticleId === articleId && readerMode === 'article' && revealReaderCitationNow(citation)) return
+    if (selectedArticleId === articleId && readerMode === 'article' && revealReaderCitationNow(citation)) {
+      void recordArticleOpenedSafely(articleId)
+      return
+    }
 
     setReaderCitationTarget({ requestId, messageId, citation, contextRef })
-    if (selectedArticleId === articleId) return
+    if (selectedArticleId === articleId) {
+      void recordArticleOpenedSafely(articleId)
+      return
+    }
     try {
-      const article = await window.origread.getArticleById(articleId)
+      const article = await window.origread.getArticleSummaryById(articleId)
       if (readerCitationNavigationRevisionRef.current !== requestId) return
       if (!article) {
         openReaderAiSources(messageId, citation.id, true)
@@ -2406,6 +2836,7 @@ export default function App(): React.JSX.Element {
       citationArticleNavigationRef.current = articleId
       setSelectedArticleRecord(article)
       setSelectedArticleId(articleId)
+      void recordArticleOpenedSafely(articleId)
     } catch {
       if (readerCitationNavigationRevisionRef.current !== requestId) return
       openReaderAiSources(messageId, citation.id, true)
@@ -2442,7 +2873,7 @@ export default function App(): React.JSX.Element {
       if (!conversation || !ownerArticleId) return
 
       if (selectedArticleId !== ownerArticleId) {
-        const article = await window.origread.getArticleById(ownerArticleId)
+        const article = await window.origread.getArticleSummaryById(ownerArticleId)
         if (readerCitationReturnRevisionRef.current !== requestId) return
         if (!article) return
         citationArticleNavigationRef.current = ownerArticleId
@@ -2488,16 +2919,7 @@ export default function App(): React.JSX.Element {
     if (!closeSettingsIfAllowed()) return
     readerCitationReturnRevisionRef.current += 1
     cancelPendingReaderCitationNavigation()
-    const readerArticle = article.isUnread ? { ...article, isUnread: false } : article
-    if (article.isUnread) {
-      setArticles((current) => current.map((item) => item.id === article.id ? { ...item, isUnread: false } : item))
-      setScopeArticles((current) => current?.map((item) => item.id === article.id ? { ...item, isUnread: false } : item) ?? current)
-      setFeedArticleStats((current) => current.map((stats) => stats.feedId === article.feedId
-        ? { ...stats, unread: Math.max(0, stats.unread - 1) }
-        : stats))
-      setLibrarySnapshot((current) => current ? { ...current, unread: Math.max(0, current.unread - 1) } : current)
-      void window.origread.setArticleUnread(article.id, false)
-    }
+    const readerArticle = article.isUnread ? persistArticleFlag(article, 'isUnread', false) : article
     const feed = feeds.find((item) => item.id === article.feedId)
     if (feed?.isBrowser) {
       const url = normalizeHttpUrl(article.url)
@@ -2506,6 +2928,7 @@ export default function App(): React.JSX.Element {
     }
     if (originalViewState.open) void closeOriginalArticle()
     const articleChanged = selectedArticleId !== article.id
+    if (articleChanged) bumpChatSessionEpoch()
     if (articleChanged) {
       const currentIndex = visibleArticles.findIndex((item) => item.id === selectedArticleId)
       const nextIndex = visibleArticles.findIndex((item) => item.id === article.id)
@@ -2524,26 +2947,32 @@ export default function App(): React.JSX.Element {
       setSelectedArticleId(article.id)
     }
     commitArticleSelection()
+    void recordArticleOpenedSafely(article.id)
   }
 
   const searchCachedArticles = useCallback(async (value: string): Promise<void> => {
     const normalized = value.trim()
     if (!normalized) {
+      globalSearchSeqRef.current += 1
       setGlobalSearchResults([])
       setGlobalSearchLoading(false)
       setGlobalSearchError(null)
       return
     }
 
+    const seq = ++globalSearchSeqRef.current
     setGlobalSearchLoading(true)
     setGlobalSearchError(null)
     try {
-      setGlobalSearchResults(await window.origread.searchArticles(normalized, 100))
+      const results = await window.origread.searchArticles(normalized, 100)
+      if (!isCurrentGeneration(globalSearchSeqRef, seq)) return
+      setGlobalSearchResults(results)
     } catch (error) {
+      if (!isCurrentGeneration(globalSearchSeqRef, seq)) return
       setGlobalSearchResults([])
       setGlobalSearchError(error instanceof Error ? error.message : String(error))
     } finally {
-      setGlobalSearchLoading(false)
+      if (isCurrentGeneration(globalSearchSeqRef, seq)) setGlobalSearchLoading(false)
     }
   }, [])
 
@@ -2551,47 +2980,27 @@ export default function App(): React.JSX.Element {
     try {
       const existing = articles.find((article) => article.id === result.id)
         ?? scopeArticles?.find((article) => article.id === result.id)
-      const article = existing ?? await window.origread.getArticleById(result.id)
+        ?? readArticles?.find((article) => article.id === result.id)
+      const article = existing ?? await window.origread.getArticleSummaryById(result.id)
       if (!article) {
         setGlobalSearchError(t('globalSearchOpenFailed'))
         return
       }
-      if (!existing) setArticles((current) => current.some((item) => item.id === article.id) ? current : [...current, article])
+      const summaryArticle: ArticleRecord = { ...article, contentHtml: null, fullContentHtml: null }
+      if (!existing) setArticles((current) => current.some((item) => item.id === summaryArticle.id) ? current : [...current, summaryArticle])
       closeGlobalSearch()
-      selectArticle(article)
+      selectArticle(summaryArticle)
     } catch (error) {
       setGlobalSearchError(error instanceof Error ? error.message : String(error))
     }
   }
 
   const toggleStarred = (article: ArticleRecord): void => {
-    const next = !article.isStarred
-    setArticles((current) => current.map((item) => item.id === article.id ? { ...item, isStarred: next } : item))
-    setScopeArticles((current) => current?.map((item) => item.id === article.id ? { ...item, isStarred: next } : item) ?? current)
-    setSelectedArticleRecord((current) => current?.id === article.id ? { ...current, isStarred: next } : current)
-    setFeedArticleStats((current) => current.map((stats) => stats.feedId === article.feedId
-      ? { ...stats, starred: Math.max(0, stats.starred + (next ? 1 : -1)) }
-      : stats))
-    setLibrarySnapshot((current) => current ? {
-      ...current,
-      starred: Math.max(0, current.starred + (next ? 1 : -1))
-    } : current)
-    void window.origread.setArticleStarred(article.id, next)
+    persistArticleFlag(article, 'isStarred', !article.isStarred)
   }
 
   const toggleUnread = (article: ArticleRecord): void => {
-    const next = !article.isUnread
-    setArticles((current) => current.map((item) => item.id === article.id ? { ...item, isUnread: next } : item))
-    setScopeArticles((current) => current?.map((item) => item.id === article.id ? { ...item, isUnread: next } : item) ?? current)
-    setSelectedArticleRecord((current) => current?.id === article.id ? { ...current, isUnread: next } : current)
-    setFeedArticleStats((current) => current.map((stats) => stats.feedId === article.feedId
-      ? { ...stats, unread: Math.max(0, stats.unread + (next ? 1 : -1)) }
-      : stats))
-    setLibrarySnapshot((current) => current ? {
-      ...current,
-      unread: Math.max(0, current.unread + (next ? 1 : -1))
-    } : current)
-    void window.origread.setArticleUnread(article.id, next)
+    persistArticleFlag(article, 'isUnread', !article.isUnread)
   }
 
   const nextArticle = selectedArticle
@@ -2608,15 +3017,7 @@ export default function App(): React.JSX.Element {
       await fetchSelectedFullContent()
       return
     }
-    setReaderContentLoading(true)
-    setReaderContentError(null)
-    try {
-      setReaderContent(await window.origread.getReaderContent(selectedArticleId, false))
-    } catch (error) {
-      setReaderContentError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setReaderContentLoading(false)
-    }
+    await readerContentRequests.showFeedContent()
   }
 
   useEffect(() => {
@@ -2625,6 +3026,52 @@ export default function App(): React.JSX.Element {
       const target = event.target instanceof HTMLElement ? event.target : null
       const interactiveTarget = Boolean(target?.closest('input, textarea, select, button, a, [contenteditable="true"]'))
       const typingTarget = Boolean(target?.closest('input, textarea, select, [contenteditable="true"]'))
+
+      if (event.key === 'Escape') {
+        if (!shouldHandleEscape(event)) return
+        const layer = topmostEscapeLayer()
+        if (layer) {
+          // Consume before invoking a close callback: a synchronous unmount or a
+          // cancelled confirmation must never pass the same Escape to the page.
+          consumeEscape(event)
+          if (layer.matches('.source-switcher-popover')) closeSourceSwitcher(true)
+          else if (layer.matches('.source-manager-overlay')) closeSourceManager(true)
+          else if (layer.matches('.desktop-context-menu')) setContextMenu(null)
+          else if (layer.matches('.subscription-menu')) {
+            setSubscriptionMenuOpen(false)
+            window.requestAnimationFrame(() => focusVisibleElement('.subscription-trigger'))
+          } else if (layer.matches('.reader-secondary-actions')) {
+            setReaderMoreOpen(false)
+            window.requestAnimationFrame(() => readerMoreButtonRef.current?.focus())
+          } else {
+            // Dedicated close buttons keep their own busy/disabled and discard rules.
+            const close = layer.querySelector<HTMLButtonElement>('button[data-escape-close], button.dialog-close')
+            if (close && !close.disabled) close.click()
+            window.requestAnimationFrame(() => {
+              if (document.activeElement === document.body || !document.activeElement?.isConnected) {
+                focusVisibleElement('.reader-back-button, .settings-button')
+              }
+            })
+          }
+          return
+        }
+        // Native select/datalist popups consume Escape before it reaches the DOM.
+        // An expanded custom combobox still owns it even if its popup is elsewhere.
+        if (target?.closest('[role="combobox"][aria-expanded="true"]')) return
+        if (settingsOpen || sourceCatalogOpen) {
+          consumeEscape(event)
+          if (!pageEscapeHandlerRef.current?.()) returnFromReaderPage()
+          return
+        }
+        if (readerSearchOpen) {
+          consumeEscape(event)
+          closeReaderSearch()
+        } else if (readerAiPanel.detailView === 'chat-search') {
+          consumeEscape(event)
+          setReaderAiPanel((current) => closeReaderAiPanelDetail(current))
+        }
+        return
+      }
 
       if ((event.ctrlKey || event.metaKey) && event.shiftKey && key === 'f' && !globalSearchOpen && !settingsOpen && !sourceCatalogOpen && !originalViewState.open && !document.querySelector('[role="dialog"]')) {
         if (interactiveTarget) return
@@ -2689,18 +3136,6 @@ export default function App(): React.JSX.Element {
         event.preventDefault()
         targetSearchInput.focus()
         targetSearchInput.select()
-        return
-      }
-      if (event.key === 'Escape' && readerSearchOpen) {
-        setReaderSearchOpen(false)
-        setReaderSearchQuery('')
-        setReaderSearchCount(0)
-        setReaderSearchIndex(0)
-        return
-      }
-      if (event.key === 'Escape' && readerAiPanel.detailView === 'chat-search') {
-        event.preventDefault()
-        setReaderAiPanel((current) => closeReaderAiPanelDetail(current))
         return
       }
       // Focus Reading 是全局布局快捷键；按钮/链接持焦点时仍可触发，只在真实输入控件中避让。
@@ -2776,9 +3211,11 @@ export default function App(): React.JSX.Element {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [aiSummaryPlacement, chatConversation?.id, focusReading, globalSearchOpen, nextArticle, openGlobalSearch, originalUrl, originalViewState.open, previousArticle, readerAiPanel.detailView, readerAiPanel.open, readerAiPanel.view, readerSearchOpen, selectedArticle, selectedArticleId, settings?.aiSummaryPanelSize, settings?.layoutMode, settings?.workspaceCollapsed, settingsOpen, sourceCatalogOpen, sourceManagerOpen, sourceSwitcherOpen, subscriptionMenuOpen, toggleFocusReading, toggleReaderAiAssistant, visibleArticles])
+  }, [aiSummaryPlacement, chatConversation?.id, focusReading, closeReaderSearch, closeSourceManager, closeSourceSwitcher, globalSearchOpen, nextArticle, openGlobalSearch, originalUrl, originalViewState.open, previousArticle, readerAiPanel.detailView, readerAiPanel.open, readerAiPanel.view, readerSearchOpen, selectedArticle, selectedArticleId, settings?.aiSummaryPanelSize, settings?.layoutMode, settings?.workspaceCollapsed, settingsOpen, settingsUnsaved, t, sourceCatalogOpen, sourceManagerOpen, sourceSwitcherOpen, subscriptionMenuOpen, toggleFocusReading, toggleReaderAiAssistant, visibleArticles])
 
   const openAddSource = (): void => {
+    if (sourceSubscriptionPendingRef.current) return
+    cancelSourceSearch()
     closeSourceSwitcher(false)
     closeSourceManager(false)
     setSubscriptionMenuOpen(false)
@@ -2847,82 +3284,73 @@ export default function App(): React.JSX.Element {
     setSourceCatalogOpen(true)
   }
 
-  const discoverSourceWithProgress = async (url: string): Promise<SourceDiscoveryResult> => {
+  /** 先撤销本轮结果的发布资格，再通知主进程取消；不能等待 IPC 后才更新身份。 */
+  const cancelSourceSearch = (): void => {
+    const requestId = sourceDiscoveryRequestIdRef.current
+    sourceDiscoveryRequestIdRef.current = null
+    sourceDialogGenerationRef.current += 1
+    setSourceDiscoveryRequestId(null)
+    setSourceDiscoveryStartedAt(null)
+    setSourceDiscoveryStages({})
+    if (!sourceSubscriptionPendingRef.current) setIsAddingSource(false)
+    if (requestId) void window.origread.cancelSourceDiscovery(requestId).catch(() => false)
+  }
+
+  /** 结果、错误和 busy 状态只由当前请求发布，关闭或新搜索后旧 Promise 不再写 UI。 */
+  const discoverSourceWithProgress = async (url: string): Promise<void> => {
+    if (sourceSubscriptionPendingRef.current) return
     const previousRequestId = sourceDiscoveryRequestIdRef.current
-    if (previousRequestId) {
-      await window.origread.cancelSourceDiscovery(previousRequestId).catch(() => false)
-    }
     const requestId = crypto.randomUUID()
     sourceDiscoveryRequestIdRef.current = requestId
     setSourceDiscoveryRequestId(requestId)
     setSourceDiscoveryStages({})
     setSourceDiscoveryStartedAt(Date.now())
+    setSourceError(null)
+    setSourceDiscovery(null)
+    setSelectedCandidateId(null)
+    setSelectedCandidateIds([])
+    setIsAddingSource(true)
+    if (previousRequestId) void window.origread.cancelSourceDiscovery(previousRequestId).catch(() => false)
     try {
-      return await window.origread.discoverSource(url, requestId)
+      const discovered = await window.origread.discoverSource(url, requestId)
+      if (sourceDiscoveryRequestIdRef.current !== requestId) return
+      setSourceDiscovery(discovered)
+      setSelectedCandidateId(discovered.selectedCandidateId)
+      setSelectedCandidateIds(discovered.selectedCandidateId ? [discovered.selectedCandidateId] : [])
+      if (discovered.candidates.length === 0) setSourceError(discovered.error ?? t('noSourceCandidate'))
+    } catch (error) {
+      if (sourceDiscoveryRequestIdRef.current === requestId) {
+        setSourceError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
       if (sourceDiscoveryRequestIdRef.current === requestId) {
         sourceDiscoveryRequestIdRef.current = null
-        setSourceDiscoveryRequestId((current) => current === requestId ? null : current)
+        setSourceDiscoveryRequestId(null)
         setSourceDiscoveryStartedAt(null)
+        setIsAddingSource(false)
       }
     }
   }
 
   const subscribeCatalogFeed = async (feed: FeedCatalogEntry): Promise<void> => {
+    if (sourceSubscriptionPendingRef.current) return
     setSourceCatalogOpen(false)
     setSettingsOpen(false)
     setSourceUrl(feed.feedUrl)
-    setSourceError(null)
-    setSourceDiscovery(null)
-    setSelectedCandidateId(null)
-    setSelectedCandidateIds([])
     setAddSourceOpen(true)
-    setIsAddingSource(true)
-    try {
-      const discovered = await discoverSourceWithProgress(feed.feedUrl)
-      setSourceDiscovery(discovered)
-      setSelectedCandidateId(discovered.selectedCandidateId)
-      setSelectedCandidateIds(discovered.selectedCandidateId ? [discovered.selectedCandidateId] : [])
-      if (discovered.candidates.length === 0) setSourceError(discovered.error ?? t('noSourceCandidate'))
-    } catch (error) {
-      setSourceError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setIsAddingSource(false)
-    }
+    await discoverSourceWithProgress(feed.feedUrl)
   }
 
   const validateCatalogMatch = async (feed: FeedCatalogEntry): Promise<void> => {
-    if (isAddingSource) return
+    if (isAddingSource || sourceSubscriptionPendingRef.current) return
     setSourceUrl(feed.feedUrl)
-    setSourceError(null)
-    setSourceDiscovery(null)
-    setSelectedCandidateId(null)
-    setSelectedCandidateIds([])
-    setIsAddingSource(true)
-    try {
-      const discovered = await discoverSourceWithProgress(feed.feedUrl)
-      setSourceDiscovery(discovered)
-      setSelectedCandidateId(discovered.selectedCandidateId)
-      setSelectedCandidateIds(discovered.selectedCandidateId ? [discovered.selectedCandidateId] : [])
-      if (discovered.candidates.length === 0) setSourceError(discovered.error ?? t('noSourceCandidate'))
-    } catch (error) {
-      setSourceError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setIsAddingSource(false)
-    }
+    await discoverSourceWithProgress(feed.feedUrl)
   }
 
   const closeAddSource = (): void => {
-    const activeRequestId = sourceDiscoveryRequestIdRef.current
-    // Subscription persistence has no discovery request and remains non-cancellable. During the
-    // network discovery phase, closing the dialog mirrors Android cancelSearch() and aborts Main.
-    if (isAddingSource && !activeRequestId) return
-    if (activeRequestId) {
-      sourceDiscoveryRequestIdRef.current = null
-      setSourceDiscoveryRequestId(null)
-      setSourceDiscoveryStartedAt(null)
-      void window.origread.cancelSourceDiscovery(activeRequestId).catch(() => false)
-    }
+    // 已开始持久化的订阅不能通过关闭面板假装取消；发现请求可以立即撤销。
+    if (sourceSubscriptionPendingRef.current) return
+    cancelSourceSearch()
     setAddSourceOpen(false)
     setSourceError(null)
     setSourceDiscovery(null)
@@ -2931,30 +3359,27 @@ export default function App(): React.JSX.Element {
   }
 
   const submitSource = async (): Promise<void> => {
-    if (!sourceUrl.trim() || isAddingSource) return
+    if (!sourceUrl.trim() || isAddingSource || sourceSubscriptionPendingRef.current) return
+    if (!sourceDiscovery) {
+      await discoverSourceWithProgress(sourceUrl)
+      return
+    }
+    const fallbackCandidateId = selectedCandidateId ?? sourceDiscovery.selectedCandidateId
+    const candidateIds = selectedCandidateIds.length > 0
+      ? selectedCandidateIds : fallbackCandidateId ? [fallbackCandidateId] : []
+    if (candidateIds.length === 0) {
+      setSourceError(t('selectSourceCandidate'))
+      return
+    }
+    const generation = sourceDialogGenerationRef.current
+    sourceSubscriptionPendingRef.current = true
     setIsAddingSource(true)
     setSourceError(null)
     try {
-      if (!sourceDiscovery) {
-        const discovered = await discoverSourceWithProgress(sourceUrl)
-        setSourceDiscovery(discovered)
-        setSelectedCandidateId(discovered.selectedCandidateId)
-        setSelectedCandidateIds(discovered.selectedCandidateId ? [discovered.selectedCandidateId] : [])
-        if (discovered.candidates.length === 0) {
-          setSourceError(discovered.error ?? t('noSourceCandidate'))
-        }
-        return
-      }
-      const fallbackCandidateId = selectedCandidateId ?? sourceDiscovery.selectedCandidateId
-      const candidateIds = selectedCandidateIds.length > 0
-        ? selectedCandidateIds
-        : fallbackCandidateId ? [fallbackCandidateId] : []
-      if (candidateIds.length === 0) {
-        setSourceError(t('selectSourceCandidate'))
-        return
-      }
       await window.origread.subscribeSource(sourceDiscovery.discoveryId, candidateIds)
+      if (generation !== sourceDialogGenerationRef.current) return
       await reloadLibrary()
+      if (generation !== sourceDialogGenerationRef.current) return
       setSourceUrl('')
       setSourceDiscovery(null)
       setSelectedCandidateId(null)
@@ -2962,8 +3387,11 @@ export default function App(): React.JSX.Element {
       setAddSourceOpen(false)
       setDestination('all')
     } catch (error) {
-      setSourceError(error instanceof Error ? error.message : String(error))
+      if (generation === sourceDialogGenerationRef.current) {
+        setSourceError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
+      sourceSubscriptionPendingRef.current = false
       setIsAddingSource(false)
     }
   }
@@ -2973,25 +3401,84 @@ export default function App(): React.JSX.Element {
     scopeAfterRefresh?: ArticleScope,
     noticeTarget: 'source' | 'article' = 'source'
   ): Promise<void> => {
-    if (refreshingFeedId || isRefreshingAll) return
+    if (refreshingFeedId || refreshingGroupId || isRefreshingAll) return
     setRefreshingFeedId(feed.id)
     const setRefreshError = noticeTarget === 'article' ? setArticleListError : setSourceError
     setRefreshError(null)
+    const requestAccountId = liveAccountIdRef.current
+    const requestScope = liveScopeRef.current
+    const canShowError = () => liveAccountIdRef.current === requestAccountId
+      && (noticeTarget === 'source' || isSameScope(liveScopeRef.current, requestScope))
     try {
       await window.origread.refreshSource(feed.id)
+      if (liveAccountIdRef.current !== requestAccountId) return
       if (scopeAfterRefresh) {
         const [_, loadedScopeArticles] = await Promise.all([
           reloadLibrary(),
           loadArticlesForScope(scopeAfterRefresh)
         ])
-        setScopeArticles(loadedScopeArticles)
+        if (liveAccountIdRef.current === requestAccountId && isSameScope(liveScopeRef.current, scopeAfterRefresh)) {
+          setScopeArticles(loadedScopeArticles)
+        }
       } else {
-        await Promise.all([reloadLibrary(), reloadCurrentScope()])
+        await reloadLibrary()
+        if (liveAccountIdRef.current === requestAccountId) {
+          await reloadCurrentScope()
+        }
       }
     } catch (error) {
-      setRefreshError(`${t('refreshFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+      if (canShowError()) {
+        setRefreshError(`${t('refreshFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     } finally {
       setRefreshingFeedId(null)
+    }
+  }
+
+  const refreshGroup = async (
+    group: GroupRecord,
+    scopeAfterRefresh?: ArticleScope,
+    noticeTarget: 'source' | 'article' = 'article'
+  ): Promise<void> => {
+    if (refreshingFeedId || refreshingGroupId || isRefreshingAll) return
+    setRefreshingGroupId(group.id)
+    const setRefreshError = noticeTarget === 'article' ? setArticleListError : setSourceError
+    setRefreshError(null)
+    const requestAccountId = liveAccountIdRef.current
+    const requestScope = liveScopeRef.current
+    const canShowError = () => liveAccountIdRef.current === requestAccountId
+      && (noticeTarget === 'source' || isSameScope(liveScopeRef.current, requestScope))
+    try {
+      const result = await window.origread.refreshGroup(group.id)
+      if (liveAccountIdRef.current !== requestAccountId) return
+      if (scopeAfterRefresh) {
+        const [_, loadedScopeArticles] = await Promise.all([
+          reloadLibrary(),
+          loadArticlesForScope(scopeAfterRefresh)
+        ])
+        if (liveAccountIdRef.current === requestAccountId && isSameScope(liveScopeRef.current, scopeAfterRefresh)) {
+          setScopeArticles(loadedScopeArticles)
+        }
+      } else {
+        await reloadLibrary()
+        if (liveAccountIdRef.current === requestAccountId) {
+          await reloadCurrentScope()
+        }
+      }
+      if (canShowError() && result.failedCount > 0) {
+        const firstFailure = result.results.find((item) => item.status === 'failed')
+        setRefreshError(t('syncPartialFailure', {
+          failed: result.failedCount,
+          total: result.sourceCount,
+          error: formatGroupOperationError(firstFailure?.error ?? t('unknownError'), t)
+        }))
+      }
+    } catch (error) {
+      if (canShowError()) {
+        setRefreshError(`${t('refreshFailed')}: ${formatGroupOperationError(error, t)}`)
+      }
+    } finally {
+      setRefreshingGroupId(null)
     }
   }
 
@@ -3020,7 +3507,7 @@ export default function App(): React.JSX.Element {
     try {
       await window.origread.deleteFeed(feed.id)
       if (articleScope.kind === 'feed' && articleScope.id === feed.id) setArticleScope({ kind: 'all' })
-      if (selectedArticle?.feedId === feed.id) setSelectedArticleId(null)
+      if (selectedArticle?.feedId === feed.id) { bumpChatSessionEpoch(); setSelectedArticleId(null) }
       if (sourceSettingsFeed?.id === feed.id) setSourceSettingsFeed(null)
       await reloadLibrary()
     } catch (error) {
@@ -3036,18 +3523,26 @@ export default function App(): React.JSX.Element {
       await window.origread.updateFeedSettings(feed.id, { groupId })
       await Promise.all([reloadLibrary(), reloadCurrentScope()])
     } catch (error) {
-      setSourceError(`${t('moveToGroup')}: ${error instanceof Error ? error.message : String(error)}`)
+      setSourceError(`${t('moveToGroup')}: ${formatGroupOperationError(error, t)}`)
     }
   }
 
   const refreshAllSources = async (): Promise<void> => {
-    if (isRefreshingAll || refreshingFeedId || feeds.length === 0) return
+    if (isRefreshingAll || refreshingFeedId || refreshingGroupId || feeds.length === 0) return
     setIsRefreshingAll(true)
     setArticleListError(null)
+    const requestAccountId = liveAccountIdRef.current
+    const requestScope = liveScopeRef.current
+    const canShowError = () => liveAccountIdRef.current === requestAccountId
+      && isSameScope(liveScopeRef.current, requestScope)
     try {
       const result = await window.origread.refreshAllSources()
-      await Promise.all([reloadLibrary(), reloadCurrentScope()])
-      if (result.failedCount > 0) {
+      if (liveAccountIdRef.current !== requestAccountId) return
+      await reloadLibrary()
+      if (liveAccountIdRef.current === requestAccountId) {
+        await reloadCurrentScope()
+      }
+      if (canShowError() && result.failedCount > 0) {
         const firstFailure = result.results.find((item) => item.status === 'failed')
         setArticleListError(t('syncPartialFailure', {
           failed: result.failedCount,
@@ -3056,7 +3551,9 @@ export default function App(): React.JSX.Element {
         }))
       }
     } catch (error) {
-      setArticleListError(`${t('refreshFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+      if (canShowError()) {
+        setArticleListError(`${t('refreshFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     } finally {
       setIsRefreshingAll(false)
     }
@@ -3143,14 +3640,15 @@ export default function App(): React.JSX.Element {
       <SourceSidebar
         articleScope={articleScope}
         sourceQuery={sourceQuery}
-        visibleFeedCount={visibleFeeds.length}
+        visibleFeedCount={visibleFeedCount}
         groupedFeeds={groupedVisibleFeeds}
         feedStatsById={feedStatsById}
+        groupStatsById={groupStatsById}
         allArticleCount={librarySnapshot?.articles ?? articles.length}
         allUnreadCount={librarySnapshot?.unread ?? articles.filter((article) => article.isUnread).length}
         collapsedGroupIds={collapsedSourceGroupIds}
         refreshingFeedId={refreshingFeedId}
-        isRefreshingAll={isRefreshingAll}
+        isRefreshingAll={isRefreshingAll || refreshingGroupId !== null}
         subscriptionMenuOpen={subscriptionMenuOpen}
         opmlBusy={opmlBusy}
         opmlStatus={opmlStatus}
@@ -3170,6 +3668,8 @@ export default function App(): React.JSX.Element {
         onRefreshFeed={(feed) => void refreshFeed(feed)}
         onOpenFeedSettings={(feed) => { closeSourceView(false); setSourceSettingsFeed(feed) }}
         onFeedContextMenu={(feed, x, y) => setContextMenu({ kind: 'feed', x, y, feedId: feed.id })}
+        onBlankContextMenu={(x, y) => { setSubscriptionMenuOpen(false); setContextMenu({ kind: 'source', x, y }) }}
+        onGroupContextMenu={(group, x, y) => setContextMenu({ kind: 'group', x, y, groupId: group.id })}
         onShowSourceCatalog={() => { closeSourceView(false); void showSourceCatalog() }}
         onToggleSubscriptionMenu={() => setSubscriptionMenuOpen((open) => !open)}
         onCloseSubscriptionMenu={() => setSubscriptionMenuOpen(false)}
@@ -3180,31 +3680,66 @@ export default function App(): React.JSX.Element {
     )
   }
 
+  const articleListActions = useStableActions({
+    onOpenTranslationSettings: () => { void showSettings('translation') },
+    onDestinationChange: (id: Destination) => { setArticleQuery(''); setDestination(id) },
+    onClearScope: () => { setArticleScope({ kind: 'all' }); setArticleQuery('') },
+    onRefresh: () => {
+      if (activeScopeFeed) {
+        void refreshFeed(activeScopeFeed, undefined, 'article')
+      } else if (activeScopeGroup) {
+        void refreshGroup(activeScopeGroup, undefined, 'article')
+      } else {
+        void refreshAllSources()
+      }
+    },
+    onSelectArticle: selectArticle,
+    onToggleStarred: toggleStarred,
+    onArticleContextMenu: (article: ArticleRecord, x: number, y: number) => setContextMenu({ kind: 'article', x, y, articleId: article.id }),
+    onAddSource: openAddSource
+  })
+  const readerBodyActions = useStableActions({ onClick: handleReaderHtmlClick })
   const renderArticleListPane = (onChooseSourceScope?: () => void): React.JSX.Element => (
     <ArticleListPane
+      {...articleListActions}
+      accountId={groups[0]?.accountId ?? null}
       destination={destination}
       articleScope={articleScope}
       activeScopeFeed={activeScopeFeed}
+      activeScopeGroup={activeScopeGroup}
+      isLocalAccount={isLocalAccount}
       scopeLabel={scopeLabel}
-      scopeArticleCount={articleScope.kind === 'all' ? (librarySnapshot?.articles ?? scopedArticles.length) : scopedArticles.length}
+      scopeArticleCount={articleScope.kind === 'all' ? (librarySnapshot?.articles ?? articles.length) : scopedArticles.length}
       scopeUnreadCount={scopedUnreadCount}
       scopeStarredCount={scopedStarredCount}
+      scopeReadCount={articleScope.kind === 'all'
+        ? (librarySnapshot ? Math.max(0, librarySnapshot.articles - librarySnapshot.unread) : undefined)
+        : undefined}
+      scopeRecentCount={scopedRecentArticles.length}
+      onClearHistory={handleClearReadingHistory}
       articleQuery={articleQuery}
+      filterQuery={debouncedArticleQuery}
       visibleArticles={visibleArticles}
+      thumbnailArticles={scopedArticles}
       feeds={feeds}
       selectedArticleId={selectedArticleId}
-      articleListError={articleListError}
+      uiFontScale={settings?.uiFontScale ?? 100}
+      showArticleThumbnails={settings?.showArticleThumbnails ?? false}
+      showArticleSummaries={settings?.showArticleSummaries ?? true}
+      articleListError={destination === 'recent' ? (recentHistoryError ?? articleListError) : articleListError}
       searchInputRef={articleSearchInputRef}
-      refreshing={isRefreshingAll || refreshingFeedId === activeScopeFeed?.id}
-      refreshDisabled={feeds.length === 0 || isRefreshingAll || refreshingFeedId !== null}
-      onDestinationChange={(id) => { setArticleQuery(''); setDestination(id) }}
-      onClearScope={() => { setArticleScope({ kind: 'all' }); setArticleQuery('') }}
+      refreshing={
+        isRefreshingAll ||
+        (articleScope.kind === 'feed' && refreshingFeedId === activeScopeFeed?.id) ||
+        (articleScope.kind === 'group' && refreshingGroupId === activeScopeGroup?.id)
+      }
+      refreshDisabled={
+        isRefreshingAll ||
+        refreshingFeedId !== null ||
+        refreshingGroupId !== null ||
+        (articleScope.kind === 'feed' ? !activeScopeFeed : articleScope.kind === 'group' ? !activeScopeGroup : feeds.length === 0)
+      }
       onArticleQueryChange={setArticleQuery}
-      onRefresh={() => activeScopeFeed ? void refreshFeed(activeScopeFeed, undefined, 'article') : void refreshAllSources()}
-      onSelectArticle={selectArticle}
-      onToggleStarred={toggleStarred}
-      onArticleContextMenu={(article, x, y) => setContextMenu({ kind: 'article', x, y, articleId: article.id })}
-      onAddSource={openAddSource}
       onChooseSourceScope={onChooseSourceScope}
       sourceSwitcherTriggerRef={onChooseSourceScope ? sourceSwitcherTriggerRef : undefined}
       sourceSwitcherOpen={Boolean(onChooseSourceScope && sourceSwitcherOpen)}
@@ -3227,6 +3762,8 @@ export default function App(): React.JSX.Element {
     const activeChatModel = chatConversation?.model ?? chatDraftModel
     const chatModelLabel = [activeChatProvider?.name, activeChatModel].filter(Boolean).join(' · ') || t('defaultModel')
     const changeChatProvider = async (providerId: string): Promise<void> => {
+      const epoch = chatSessionEpochRef.current
+      const seq = ++chatConfigSeqRef.current
       const provider = enabledChatProviders.find((item) => item.id === providerId)
       const nextModel = provider?.defaultModel || provider?.models[0] || ''
       setChatDraftProviderId(providerId)
@@ -3238,20 +3775,26 @@ export default function App(): React.JSX.Element {
           providerId,
           model: nextModel || null
         })
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch) || seq !== chatConfigSeqRef.current) return
         setChatConversation(updated)
         setChatConversations((current) => current.map((item) => item.id === updated.id ? updated : item))
       } catch {
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch) || seq !== chatConfigSeqRef.current) return
         setChatError(t('conversationModelUpdateFailed'))
       }
     }
     const changeChatModel = async (model: string): Promise<void> => {
+      const epoch = chatSessionEpochRef.current
+      const seq = ++chatConfigSeqRef.current
       setChatDraftModel(model)
       if (!chatConversation) return
       try {
         const updated = await window.origread.updateLlmConversation({ conversationId: chatConversation.id, model: model || null })
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch) || seq !== chatConfigSeqRef.current) return
         setChatConversation(updated)
         setChatConversations((current) => current.map((item) => item.id === updated.id ? updated : item))
       } catch {
+        if (!isCurrentGeneration(chatSessionEpochRef, epoch) || seq !== chatConfigSeqRef.current) return
         setChatError(t('conversationModelUpdateFailed'))
       }
     }
@@ -3402,7 +3945,7 @@ export default function App(): React.JSX.Element {
             loading={aiLoading}
             progressStage={aiSummaryProgress?.stage ?? null}
             streamUpdate={aiSummaryStream}
-            elapsedSeconds={aiSummaryElapsedSeconds}
+            startedAt={aiLoading ? aiSummaryStartedAt : null}
             onRegenerate={()=>{if(!aiLoading)setAiOptionsOpen(true)}}
             onStop={stopAiSummary}
             onFirstVisibleValue={recordAiSummaryUiTtfv}
@@ -3457,7 +4000,7 @@ export default function App(): React.JSX.Element {
             selectionTruncated={readerAiSelection?.articleId === selectedArticle.id ? readerAiSelection.truncated : false}
             composerRef={chatComposerInputRef}
             quickMessages={chatQuickMessages}
-            active={Boolean(chatActiveExecution || chatActiveRequestIdRef.current || chatManualToolBusy)}
+            active={Boolean(chatHistoryLoading || chatActiveExecution || chatActiveRequestIdRef.current || chatManualToolBusy)}
             loading={chatHistoryLoading}
             error={chatError}
             modelLabel={chatModelLabel}
@@ -3533,7 +4076,7 @@ export default function App(): React.JSX.Element {
           selectionTruncated={readerAiSelection?.articleId === selectedArticle.id ? readerAiSelection.truncated : false}
           composerRef={chatComposerInputRef}
           quickMessages={chatQuickMessages}
-          active={Boolean(chatActiveExecution || chatActiveRequestIdRef.current || chatManualToolBusy)}
+          active={Boolean(chatHistoryLoading || chatActiveExecution || chatActiveRequestIdRef.current || chatManualToolBusy)}
           loading={chatHistoryLoading}
           error={chatError}
           modelLabel={chatModelLabel}
@@ -3618,7 +4161,15 @@ export default function App(): React.JSX.Element {
     <SnapshotInstallVisibility onVisible={() => { void reloadLibrary(); void reloadCurrentScope() }}>
     <main
       className={`app-shell ${twoPaneLayout ? 'two-pane-layout' : 'three-pane-layout'} ${focusReading ? 'focus-reading' : ''} ${!twoPaneLayout && adaptiveSourceHidden ? 'adaptive-source-hidden' : ''} ${!twoPaneLayout && compactLayout ? 'compact-layout' : ''} ${effectiveWorkspaceCollapsed ? 'workspace-pane-collapsed' : ''} ${effectiveSourcePaneCollapsed ? 'source-pane-collapsed' : ''} ${effectiveArticlePaneCollapsed ? 'article-pane-collapsed' : ''}`}
+      onKeyDownCapture={(event) => {
+        if (event.key === 'Escape' && (event.repeat || isImeComposing(event.nativeEvent))) {
+          // Let the input method handle its own default action, but do not let a
+          // child or global handler interpret composition/repeat as navigation.
+          event.stopPropagation()
+        }
+      }}
       style={readerStyle}
+      data-window-chrome={appInfo?.platform === 'win32' ? 'overlay' : 'native'}
       data-viewport-width={viewportWidth}
       data-layout-mode={layoutMode}
       data-source-switcher-open={sourceSwitcherOpen ? 'true' : 'false'}
@@ -3783,17 +4334,33 @@ export default function App(): React.JSX.Element {
       )}
 
       <section className="reader-pane" ref={readerPaneRef}>
-        <header className="reader-toolbar">
+        <header
+          className="reader-toolbar"
+          ref={readerToolbarRef}
+          data-toolbar-density={readerToolbarDensity}
+          data-toolbar-mode={settingsOpen ? 'settings' : sourceCatalogOpen ? 'catalog' : originalViewState.open ? 'original' : 'reader'}
+        >
+          {(settingsOpen || sourceCatalogOpen) && (
+            <button
+              type="button"
+              className={`reader-back-button ${settingsOpen ? 'settings-back-button' : 'source-catalog-back-button'}`}
+              aria-label={settingsOpen ? t('closeSettings') : t('back')}
+              title={settingsOpen ? t('closeSettings') : t('back')}
+              onClick={returnFromReaderPage}
+            >
+              <ArrowLeft size={17} aria-hidden="true" /><span>{t('back')}</span>
+            </button>
+          )}
           {(settingsOpen || sourceCatalogOpen || originalViewState.open) && (
-            <div className="reader-title">
+            <div className={`reader-title${settingsOpen || sourceCatalogOpen ? ' reader-page-title' : ''}`}>
               {settingsOpen ? t('settings') : sourceCatalogOpen ? t('sourceDiscoveryTitle') : (originalViewState.title || t('original'))}
             </div>
           )}
-          <div className="reader-actions">
+          {!settingsOpen && !sourceCatalogOpen && <div className="reader-actions">
             {!settingsOpen && !sourceCatalogOpen && (
               <button
                 type="button"
-                className={`icon-button focus-reading-button ${focusReading ? 'active' : ''}`}
+                className={`icon-button focus-reading-button ${focusReading ? 'active' : ''} ${!originalViewState.open ? 'reader-toolbar-optional' : ''}`}
                 aria-label={focusReading ? t('exitFocusReading') : t('focusReading')}
                 title={`${focusReading ? t('exitFocusReading') : t('focusReading')} ([)`}
                 onClick={toggleFocusReading}
@@ -3801,15 +4368,7 @@ export default function App(): React.JSX.Element {
                 {focusReading ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
               </button>
             )}
-            {settingsOpen ? (
-              <button type="button" className="settings-close-button" aria-label={t('closeSettings')} title={t('closeSettings')} onClick={() => { closeSettingsIfAllowed() }}>
-                <X size={17} /><span>{t('closeSettings')}</span>
-              </button>
-            ) : sourceCatalogOpen ? (
-              <button type="button" className="settings-close-button" aria-label={t('back')} title={t('back')} onClick={() => setSourceCatalogOpen(false)}>
-                <X size={17} /><span>{t('back')}</span>
-              </button>
-            ) : originalViewState.open ? (
+            {originalViewState.open ? (
               <>
                 <button type="button" className="icon-button" disabled={!originalViewState.canGoBack} aria-label={t('back')} title={t('back')} onClick={() => void navigateOriginalArticle('back')}>
                   <ArrowLeft size={17} />
@@ -3858,12 +4417,12 @@ export default function App(): React.JSX.Element {
                   <button
                     type="button"
                     className={`translation-button reader-tool-split-main ${readerMode === 'translation' ? 'active' : ''}`}
-                    disabled={!selectedArticle || readerToolLoading !== null}
-                    title={t('translation')}
-                    aria-label={t('translation')}
-                    onClick={() => readerMode === 'translation' ? setReaderMode('article') : translationDocument ? setReaderMode('translation') : void translateSelectedArticle()}
+                    disabled={!selectedArticle || readerToolLoading === 'ai'}
+                    title={t(readerToolLoading === 'translation' ? 'stopTranslation' : 'translation')}
+                    aria-label={t(readerToolLoading === 'translation' ? 'stopTranslation' : 'translation')}
+                    onClick={toggleStoredTranslation}
                   >
-                    {readerToolLoading === 'translation' ? <RefreshCw size={17} className="spinning" /> : <Languages size={18} />}
+                    {readerToolLoading === 'translation' ? <Square size={15} fill="currentColor" /> : <Languages size={18} />}
                     <span>{t('translation')}</span>
                   </button>
                   <button
@@ -3879,7 +4438,7 @@ export default function App(): React.JSX.Element {
                     <ChevronDown size={13}/>
                   </button>
                 </div>
-                <button type="button" className={`icon-button ${selectedArticle?.isStarred ? 'active' : ''}`} disabled={!selectedArticle} title={selectedArticle?.isStarred?t('unstar'):t('starArticle')} aria-label={selectedArticle?.isStarred?t('unstar'):t('starArticle')} onClick={()=>selectedArticle&&toggleStarred(selectedArticle)}><Star size={16} fill={selectedArticle?.isStarred?'currentColor':'none'}/></button>
+                <button type="button" className={`icon-button reader-toolbar-optional ${selectedArticle?.isStarred ? 'active' : ''}`} disabled={!selectedArticle} title={selectedArticle?.isStarred?t('unstar'):t('starArticle')} aria-label={selectedArticle?.isStarred?t('unstar'):t('starArticle')} onClick={()=>selectedArticle&&toggleStarred(selectedArticle)}><Star size={16} fill={selectedArticle?.isStarred?'currentColor':'none'}/></button>
                 {readerMoreOpen && (
                   <button
                     type="button"
@@ -3932,10 +4491,41 @@ export default function App(): React.JSX.Element {
                   >
                     <Share2 size={17} /><span>{t('share')}</span>
                   </button>
+                  <button
+                    type="button"
+                    className="icon-button reader-toolbar-overflow-only"
+                    title={focusReading ? t('exitFocusReading') : t('focusReading')}
+                    aria-label={focusReading ? t('exitFocusReading') : t('focusReading')}
+                    onClick={() => { setReaderMoreOpen(false); toggleFocusReading() }}
+                  >
+                    {focusReading ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+                    <span>{focusReading ? t('exitFocusReading') : t('focusReading')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button reader-toolbar-overflow-only"
+                    disabled={!selectedArticle}
+                    title={selectedArticle?.isStarred ? t('unstar') : t('starArticle')}
+                    aria-label={selectedArticle?.isStarred ? t('unstar') : t('starArticle')}
+                    onClick={() => { setReaderMoreOpen(false); if (selectedArticle) toggleStarred(selectedArticle) }}
+                  >
+                    <Star size={16} fill={selectedArticle?.isStarred ? 'currentColor' : 'none'} />
+                    <span>{selectedArticle?.isStarred ? t('unstar') : t('starArticle')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button reader-toolbar-overflow-only"
+                    disabled={!originalUrl}
+                    title={t('original')}
+                    aria-label={t('original')}
+                    onClick={() => { setReaderMoreOpen(false); void showOriginalArticle() }}
+                  >
+                    <SquareArrowOutUpRight size={17} /><span>{t('original')}</span>
+                  </button>
                 </div>
                 <button
                   type="button"
-                  className="icon-button original-button"
+                  className="icon-button original-button reader-toolbar-optional"
                   disabled={!originalUrl}
                   onClick={() => void showOriginalArticle()}
                   title={t('original')}
@@ -3957,7 +4547,7 @@ export default function App(): React.JSX.Element {
                 </button>
               </>
             )}
-          </div>
+          </div>}
           {!settingsOpen && !sourceCatalogOpen && (
             <div className="reader-fixed-actions">
               <button type="button" className="icon-button settings-button" aria-label={t('settings')} title={t('settings')} onClick={() => void showSettings()}>
@@ -3983,18 +4573,19 @@ export default function App(): React.JSX.Element {
               initialPage={settingsInitialPage}
               onChange={(patch) => void updateDesktopSettings(patch)}
               onUnsavedChange={setSettingsUnsaved}
+              onEscapeHandlerChange={registerPageEscapeHandler}
               onConfigurationRestored={() => void handleConfigurationRestored()}
               onAccountChanged={() => void handleAccountChanged()}
             />
           </>
         ) : sourceCatalogOpen ? (
-          <SourceDiscoveryPanel onSubscribe={(feed)=>void subscribeCatalogFeed(feed)}/>
+          <SourceDiscoveryPanel onSubscribe={(feed)=>void subscribeCatalogFeed(feed)} onEscapeHandlerChange={registerPageEscapeHandler}/>
         ) : selectedArticle ? (
           <div className={`reader-composite ${readerAiPanelDocked ? `summary-docked summary-${aiSummaryPlacement}` : ''} ${readerAiPanelVisualExit ? 'reader-ai-exiting' : ''}`}>
           <div
             key={selectedArticle.id}
             ref={readerContentRef}
-            className={`reader-content reader-mode-${readerMode} reader-article-surface-motion reader-article-${readerArticleMotionDirection}`}
+            className={`reader-content reader-mode-${readerMode} reader-article-surface-motion reader-article-${readerArticleMotionDirection} ${settings?.readerIndentParagraphs ? 'reader-indent-paragraphs' : ''}`}
             onMouseUp={captureReaderOriginalSelection}
             onKeyUp={captureReaderOriginalSelection}
             onScroll={handleReaderContentScroll}
@@ -4014,10 +4605,18 @@ export default function App(): React.JSX.Element {
             <div className="article-heading">
               <span>{selectedFeed?.name ?? ''}</span>
               <h1>{readerMode === 'translation' && translationDocument ? translationDocument.translatedTitle : selectedArticle.title}</h1>
-              {readerMode === 'translation' && translationDocument && translationDocument.translatedTitle.trim() !== selectedArticle.title.trim() && (
+              {readerMode === 'translation' && translationDocument?.displayMode === 'BILINGUAL' && translationDocument.translatedTitle.trim() !== selectedArticle.title.trim() && (
                 <div className="article-original-title"><strong>{t('originalTitle')}：</strong>{selectedArticle.title}</div>
               )}
-              <div>{selectedArticle.author ?? ''}</div>
+              <div>
+                {selectedArticle.author?.trim() ? <span>{selectedArticle.author.trim()}</span> : null}
+                {selectedArticle.author?.trim() && selectedArticlePublishTime ? <span> · </span> : null}
+                {selectedArticlePublishTime ? (
+                  <time dateTime={selectedArticlePublishTime.iso} title={selectedArticlePublishTime.full}>
+                    {selectedArticlePublishTime.detail}
+                  </time>
+                ) : null}
+              </div>
             </div>
             {readerToolNotice && (
               <div className="reader-tool-notice" role="status" aria-live="polite">
@@ -4033,17 +4632,23 @@ export default function App(): React.JSX.Element {
                 <button type="button" className="reader-tool-notice-close" aria-label={t('close')} onClick={()=>setReaderToolNotice(null)}><X size={14}/></button>
               </div>
             )}
+            {readerCacheWriteError && readerContent?.html && (
+              <div className="reader-tool-notice" role="status" aria-live="polite">
+                <div className="reader-tool-notice-copy"><strong>{t('fullContentCacheWriteFailed')}</strong><span>{readerCacheWriteError}</span></div>
+              </div>
+            )}
             {readerMode === 'translation' && translationDocument ? (
               <>
                 <div className="translation-result-meta">{translationTargetLabel(translationDocument.target)} · {translationDocument.targetLanguage} · {translationDocument.displayMode === 'BILINGUAL' ? t('bilingual') : t('translatedOnly')}</div>
+                {translationDocument.cacheWriteFailed && <div className="dialog-error" role="status">{t('translationCacheSaveFailed')}</div>}
                 <SearchableHtml
-                  key={`translation:${selectedArticle.id}:${translationDocument.target}:${translationDocument.displayMode}`}
+                  key={`translation:${selectedArticle.id}:${translationTargetKey(translationDocument.target)}:${translationDocument.displayMode}`}
                   html={translationDocument.translatedContent}
-                  className="article-body translated-article-body"
+                  className={`article-body translated-article-body ${settings?.readerIndentParagraphs ? 'indent-paragraphs' : ''}`.trim()}
                   query={readerSearchQuery}
                   activeIndex={readerSearchIndex}
                   onMatchCount={handleReaderSearchCount}
-                  onClick={handleReaderHtmlClick}
+                  onClick={readerBodyActions.onClick}
                 />
                 <button className="mini-action regenerate-button" onClick={() => void translateSelectedArticle(true, translationDocument.target)}><RefreshCw size={13}/>{t('retranslate')}</button>
               </>
@@ -4055,11 +4660,12 @@ export default function App(): React.JSX.Element {
               <SearchableHtml
                 key={`article:${selectedArticle.id}`}
                 html={readerContent.html}
-                className="article-body"
+                decorate={decorateReaderCitations}
+                className={`article-body ${settings?.readerIndentParagraphs ? 'indent-paragraphs' : ''}`.trim()}
                 query={readerSearchQuery}
                 activeIndex={readerSearchIndex}
                 onMatchCount={handleReaderSearchCount}
-                onClick={handleReaderHtmlClick}
+                onClick={readerBodyActions.onClick}
               />
             ) : (
               <div className="article-body-status">{selectedArticle.description || t('readerTextUnavailable')}</div>
@@ -4197,7 +4803,6 @@ export default function App(): React.JSX.Element {
                 }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') void submitSource()
-                  if (event.key === 'Escape') closeAddSource()
                 }}
               />
             </label>
@@ -4206,16 +4811,16 @@ export default function App(): React.JSX.Element {
                 <div className="source-discovery-progress-head">
                   <div>
                     <strong>{t('sourceDiscoveryWorking')}</strong>
-                    <span>{t('sourceDiscoveryElapsed', { count: sourceDiscoveryElapsedSeconds })}</span>
+                    <ElapsedTime startedAt={sourceDiscoveryStartedAt} label="sourceDiscoveryElapsed" />
                   </div>
                   <RefreshCw size={16} className="spinning" aria-hidden="true" />
                 </div>
                 <div className="source-discovery-progress-bar" aria-hidden="true"><span /></div>
                 <div className="source-discovery-stage-list">
                   {sourceDiscoveryStageOrder
-                    .filter((stage) => ['rss', 'rsshub', 'json', 'website'].includes(stage) || sourceDiscoveryStages[stage] !== undefined)
+                    .filter((stage) => sourceDiscoveryStages[stage] !== undefined)
                     .map((stage) => {
-                      const state = sourceDiscoveryStages[stage] ?? 'running'
+                      const state = sourceDiscoveryStages[stage]!
                       return (
                         <div key={stage} className={`source-discovery-stage ${state}`}>
                           <span className="source-discovery-stage-dot" aria-hidden="true" />
@@ -4227,36 +4832,20 @@ export default function App(): React.JSX.Element {
                 </div>
               </div>
             )}
-            {sourceDiscovery && sourceDiscovery.catalogMatches.length > 0 && (
-              <div className="source-candidate-section catalog-match-section">
-                <div className="source-candidate-heading">
-                  <span>{t('sourceCatalogMatchesTitle')}</span>
-                  <span>{t('sourceCatalogMatchesCount', { count: sourceDiscovery.catalogMatchCount })}</span>
-                </div>
-                <p className="source-candidate-hint">
-                  {sourceDiscovery.catalogMatchCount > sourceDiscovery.catalogMatches.length
-                    ? t('sourceCatalogMatchesTruncated', { total: sourceDiscovery.catalogMatchCount, shown: sourceDiscovery.catalogMatches.length })
-                    : t('sourceCatalogMatchesHint')}
-                </p>
-                <div className="source-candidate-list" aria-label={t('sourceCatalogMatchesTitle')}>
-                  {sourceDiscovery.catalogMatches.map((feed) => (
-                    <button
-                      key={feed.id}
-                      type="button"
-                      className="source-candidate catalog-match-candidate"
-                      disabled={isAddingSource}
-                      onClick={() => void validateCatalogMatch(feed)}
-                    >
-                      <span className="candidate-main">
-                        <strong>{feed.name}</strong>
-                        <span className="candidate-notice">{feed.siteUrl?.trim() || feed.feedUrl}</span>
-                      </span>
-                      <span className="candidate-stats"><span className="candidate-kind kind-rss_direct">{t('sourceCatalogValidate')}</span></span>
-                    </button>
-                  ))}
-                </div>
+            {sourceDiscovery && (() => {
+              const ids = selectedCandidateIds.length > 0 ? selectedCandidateIds
+                : [selectedCandidateId ?? sourceDiscovery.selectedCandidateId].filter((id): id is string => id !== null)
+              const selected = sourceDiscovery.candidates.filter((candidate) => ids.includes(candidate.id))
+              if (selected.length === 0) return null
+              const nativeRss = selected.length === 1 && selected[0]!.sourceType === 'rss'
+                && (selected[0]!.kind === 'RSS_DIRECT' || selected[0]!.kind === 'RSS_DISCOVERED')
+              return <div className="source-current-selection" role="status">
+                <strong>{t(nativeRss ? 'sourceNativeRssConfirmed' : 'sourceCurrentSelection')}</strong>
+                {selected.map((candidate) => <span key={candidate.id} className="source-subscription-url">
+                  {t('sourceSubscriptionAddress', { url: candidate.feedLink })}
+                </span>)}
               </div>
-            )}
+            })()}
             {sourceDiscovery && sourceDiscovery.rssHubRoutes.length > 0 && (() => {
               const selectableRoutes = sourceDiscovery.rssHubRoutes.filter((route) => {
                 if (!route.candidateId) return false
@@ -4357,6 +4946,7 @@ export default function App(): React.JSX.Element {
                           role="checkbox"
                           aria-checked={selected}
                           className={`source-candidate rsshub-route-status ${selected ? 'selected' : ''}`}
+                          disabled={isAddingSource}
                           onClick={chooseCandidate}
                         >
                           {content}
@@ -4387,11 +4977,13 @@ export default function App(): React.JSX.Element {
                         role="radio"
                         aria-checked={selected}
                         className={`source-candidate ${selected ? 'selected' : ''}`}
+                        disabled={isAddingSource}
                         onClick={chooseCandidate}
                       >
                         <span className="candidate-radio" aria-hidden="true"><span /></span>
                         <span className="candidate-main">
                           <strong>{candidate.title}</strong>
+                          <span className="source-subscription-url">{candidate.feedLink}</span>
                           {candidate.sourceNotice && <span className="candidate-notice">{candidate.sourceNotice}</span>}
                           {candidate.kind === 'WEBSITE_DYNAMIC' && !candidate.diagnostics.accepted && (
                             <span className="candidate-notice warning">{t('dynamicWebsiteLowConfidenceNotice')}</span>
@@ -4406,6 +4998,28 @@ export default function App(): React.JSX.Element {
                   })}
                 </div>
               </div>
+            )}
+            {sourceDiscovery && sourceDiscovery.catalogMatches.length > 0 && (
+              <details key={sourceDiscovery.discoveryId} className="source-candidate-section catalog-match-section">
+                <summary>{t('sourceOtherCatalogSuggestions')}</summary>
+                <p className="source-candidate-hint">
+                  {sourceDiscovery.catalogMatchCount > sourceDiscovery.catalogMatches.length
+                    ? t('sourceCatalogMatchesTruncated', { total: sourceDiscovery.catalogMatchCount, shown: sourceDiscovery.catalogMatches.length })
+                    : t('sourceCatalogMatchesHint')}
+                </p>
+                <div className="source-candidate-list" aria-label={t('sourceCatalogMatchesTitle')}>
+                  {sourceDiscovery.catalogMatches.map((feed) => (
+                    <button key={feed.id} type="button" className="source-candidate catalog-match-candidate"
+                      disabled={isAddingSource} onClick={() => void validateCatalogMatch(feed)}>
+                      <span className="candidate-main">
+                        <strong>{feed.name}</strong>
+                        <span className="source-subscription-url">{feed.feedUrl}</span>
+                      </span>
+                      <span className="candidate-stats"><span className="candidate-kind kind-rss_direct">{t('sourceCatalogValidate')}</span></span>
+                    </button>
+                  ))}
+                </div>
+              </details>
             )}
             {sourceError && <div className="dialog-error">{sourceError}</div>}
             <footer className="dialog-footer">
@@ -4475,6 +5089,14 @@ export default function App(): React.JSX.Element {
           left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 238)),
           top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 360))
         }
+        if (contextMenu.kind === 'source') {
+          return (
+            <div className="desktop-context-menu" style={{ ...menuStyle, top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 96)) }} role="menu" onPointerDown={(event) => event.stopPropagation()}>
+              <button type="button" role="menuitem" disabled={opmlBusy} onClick={() => { setContextMenu(null); closeSourceManager(false); setAdaptiveSourceOverlayOpen(false); setCreatingSubgroupParent(null); setCreatingGroup(true) }}><FolderPlus size={14}/><span>{t('addGroup')}</span></button>
+              <button type="button" role="menuitem" disabled={opmlBusy || isAddingSource} onClick={() => { setContextMenu(null); setAdaptiveSourceOverlayOpen(false); openAddSource() }}><Rss size={14}/><span>{t('addSourceTitle')}</span></button>
+            </div>
+          )
+        }
         if (contextMenu.kind === 'feed') {
           const feed = feeds.find((item) => item.id === contextMenu.feedId)
           if (!feed) return null
@@ -4485,15 +5107,48 @@ export default function App(): React.JSX.Element {
               <div className="context-menu-separator" />
               <div className="context-menu-label">{t('moveToGroup')}</div>
               <div className="context-menu-groups">
-                {groups.map((group)=><button key={group.id} type="button" role="menuitemradio" aria-checked={feed.groupId===group.id} className={feed.groupId===group.id?'current':''} onClick={()=>void moveFeedFromMenu(feed,group.id)}><span>{group.name}</span>{feed.groupId===group.id&&<span className="context-menu-check">✓</span>}</button>)}
+                {groups.map((group)=><button key={group.id} type="button" role="menuitemradio" aria-checked={feed.groupId===group.id} className={feed.groupId===group.id?'current':''} onClick={()=>void moveFeedFromMenu(feed,group.id)}><span>{getGroupRecordDisplayPath(group, groups, t)}</span>{feed.groupId===group.id&&<span className="context-menu-check">✓</span>}</button>)}
               </div>
               <div className="context-menu-separator" />
               <button type="button" className="danger" role="menuitem" onClick={()=>void deleteFeedFromMenu(feed)}><Trash2 size={14}/><span>{t('deleteSource')}</span></button>
             </div>
           )
         }
+        if (contextMenu.kind === 'group') {
+          const group = groups.find((item) => item.id === contextMenu.groupId)
+          if (!group) return null
+          return (
+            <GroupContextMenu
+              group={group}
+              isLocalAccount={isLocalAccount}
+              accountType={currentAccount?.type ?? 'local'}
+              style={menuStyle}
+              onClose={() => setContextMenu(null)}
+              onRename={() => {
+                setContextMenu(null)
+                setRenamingGroup(group)
+              }}
+              onCreateSubgroup={() => {
+                setContextMenu(null)
+                setCreatingSubgroupParent(group)
+              }}
+              onMoveGroup={() => {
+                setContextMenu(null)
+                setMovingGroup(group)
+              }}
+              onRefresh={() => {
+                setContextMenu(null)
+                void refreshGroup(group, undefined, 'source')
+              }}
+              refreshing={refreshingGroupId === group.id}
+              refreshDisabled={isRefreshingAll || refreshingFeedId !== null || refreshingGroupId !== null}
+            />
+          )
+        }
         const article = scopedArticles.find((item)=>item.id===contextMenu.articleId)
           ?? articles.find((item)=>item.id===contextMenu.articleId)
+          ?? readArticles?.find((item)=>item.id===contextMenu.articleId)
+          ?? recentArticles.find((item)=>item.id===contextMenu.articleId)
         if (!article) return null
         return (
           <div className="desktop-context-menu" style={menuStyle} role="menu" onPointerDown={(event)=>event.stopPropagation()}>
@@ -4504,12 +5159,133 @@ export default function App(): React.JSX.Element {
       })()}
       {sourceSettingsFeed && (
         <SourceSettingsDialog
+          key={sourceSettingsFeed.id}
           feed={sourceSettingsFeed}
           onClose={()=>setSourceSettingsFeed(null)}
           onChanged={(updated)=>{
-            if (!updated && selectedFeed?.id === sourceSettingsFeed.id) setSelectedArticleId(null)
+            if (!updated && selectedFeed?.id === sourceSettingsFeed.id) { bumpChatSessionEpoch(); setSelectedArticleId(null) }
             setSourceSettingsFeed(null)
             void Promise.all([reloadLibrary(), reloadCurrentScope()])
+          }}
+        />
+      )}
+      {renamingGroup && (
+        <GroupRenameDialog
+          key={`${currentAccountId ?? 'local'}:${renamingGroup.id}`}
+          group={renamingGroup}
+          isLocalAccount={isLocalAccount}
+          accountType={currentAccount?.type ?? 'local'}
+          currentAccountId={currentAccountId}
+          onClose={() => setRenamingGroup(null)}
+          onSuccess={async (updated) => {
+            const targetAccountId = currentAccountId
+            if (liveAccountIdRef.current !== targetAccountId) return
+
+            const oldGroupId = renamingGroup.id
+            const newGroupId = updated.id
+            const isTargetScope = articleScope.kind === 'group' && articleScope.id === oldGroupId
+
+            // 1. 若当前正在查看被重命名的分组，迁移至新 ID 作用域
+            if (isTargetScope) {
+              const nextScope: ArticleScope = { kind: 'group', id: newGroupId }
+              liveScopeRef.current = nextScope
+              setArticleScope(nextScope)
+            }
+
+            // 2. 状态映射与折叠状态迁移
+            setGroups((current) => current.map((item) => (item.id === oldGroupId ? updated : item)))
+            if (oldGroupId !== newGroupId) {
+              setCollapsedSourceGroupIds((current) => {
+                if (!current.has(oldGroupId)) return current
+                const next = new Set(current)
+                next.delete(oldGroupId)
+                next.add(newGroupId)
+                return next
+              })
+            }
+            setRenamingGroup(null)
+
+            // 3. 远端重命名成功后重新拉取服务器权威 groups/feeds/scope，旧账户结果不覆盖
+            const isRemote = Boolean(currentAccount && currentAccount.type !== 'local')
+            if (isRemote || oldGroupId !== newGroupId) {
+              try {
+                const nextScope: ArticleScope = isTargetScope ? { kind: 'group', id: newGroupId } : liveScopeRef.current
+                const [_, loadedScopeArticles] = await Promise.all([
+                  reloadLibrary(),
+                  isTargetScope ? loadArticlesForScope(nextScope) : Promise.resolve(null)
+                ])
+                if (liveAccountIdRef.current === targetAccountId && isTargetScope && isSameScope(liveScopeRef.current, nextScope)) {
+                  setScopeArticles(loadedScopeArticles)
+                }
+              } catch (error) {
+                if (liveAccountIdRef.current === targetAccountId) {
+                  setArticleListError(error instanceof Error ? error.message : String(error))
+                }
+              }
+            }
+          }}
+        />
+      )}
+      {(creatingGroup || creatingSubgroupParent) && (
+        <CreateGroupDialog
+          key={`${currentAccountId ?? 'local'}:${creatingSubgroupParent?.id ?? 'root'}`}
+          parentGroup={creatingSubgroupParent}
+          allGroups={groups}
+          currentAccountId={currentAccountId}
+          onClose={() => { setCreatingGroup(false); setCreatingSubgroupParent(null) }}
+          onSuccess={async (parentId) => {
+            const targetAccountId = currentAccountId
+            if (liveAccountIdRef.current !== targetAccountId) return
+
+            if (parentId) {
+              setCollapsedSourceGroupIds((current) => {
+                if (!current.has(parentId)) return current
+                const next = new Set(current)
+                next.delete(parentId)
+                return next
+              })
+            }
+            setCreatingGroup(false)
+            setCreatingSubgroupParent(null)
+
+            try {
+              await Promise.all([reloadLibrary(), reloadCurrentScope()])
+            } catch (error) {
+              if (liveAccountIdRef.current === targetAccountId) {
+                setArticleListError(error instanceof Error ? error.message : String(error))
+              }
+            }
+          }}
+        />
+      )}
+      {movingGroup && (
+        <MoveGroupDialog
+          key={`${currentAccountId ?? 'local'}:${movingGroup.id}`}
+          group={movingGroup}
+          allGroups={groups}
+          currentAccountId={currentAccountId}
+          onClose={() => setMovingGroup(null)}
+          onSuccess={async (targetParentId) => {
+            const targetAccountId = currentAccountId
+            if (liveAccountIdRef.current !== targetAccountId) return
+
+            if (targetParentId) {
+              setCollapsedSourceGroupIds((current) => {
+                if (!current.has(targetParentId)) return current
+                const next = new Set(current)
+                next.delete(targetParentId)
+                return next
+              })
+            }
+            setMovingGroup(null)
+
+            try {
+              await Promise.all([reloadLibrary(), reloadCurrentScope()])
+            } catch (error) {
+              if (liveAccountIdRef.current === targetAccountId) {
+                setArticleListError(error instanceof Error ? error.message : String(error))
+              }
+            }
           }}
         />
       )}
@@ -4543,7 +5319,8 @@ export default function App(): React.JSX.Element {
           onOpenSettings={()=>{setTranslationTargetOpen(false);void showSettings('translation')}}
           onTranslate={async(target,setDefault)=>{
             if(setDefault) await window.origread.updateTranslationSettings({defaultTarget:target})
-            await translateSelectedArticle(true,target)
+            setTranslationTargetOpen(false)
+            void translateSelectedArticle(false,target)
           }}
         />
       )}
@@ -4564,6 +5341,7 @@ export default function App(): React.JSX.Element {
               ref={adaptiveSourceOverlayCloseRef}
               type="button"
               className="icon-button adaptive-source-overlay-close"
+              data-escape-close
               aria-label={t('close')}
               title={t('close')}
               onClick={() => { setAdaptiveSourceOverlayOpen(false); setSubscriptionMenuOpen(false) }}
@@ -6244,7 +7022,7 @@ function AiSummaryBody({
   loading,
   progressStage,
   streamUpdate,
-  elapsedSeconds,
+  startedAt,
   onRegenerate,
   onStop,
   onFirstVisibleValue,
@@ -6254,7 +7032,7 @@ function AiSummaryBody({
   loading: boolean
   progressStage: AiSummaryProgressStage | null
   streamUpdate: AiSummaryStreamUpdate | null
-  elapsedSeconds: number
+  startedAt: number | null
   onRegenerate():void
   onStop():void
   onFirstVisibleValue(firstVisible:'reasoning'|'content'):void
@@ -6282,7 +7060,7 @@ function AiSummaryBody({
     }
   }, [firstVisibleValue, onFirstVisibleValue])
   return <>
-      {loading&&<AiSummaryProgressStatus stage={progressStage} elapsedSeconds={elapsedSeconds}/>}
+      {loading&&<AiSummaryProgressStatus stage={progressStage} startedAt={startedAt}/>}
       {hasStreamingPreview ? <>
         {streamUpdate?.reasoningPreview&&<details className="ai-reasoning ai-reasoning-streaming" open><summary>{t('aiReasoning')}</summary><pre>{streamUpdate.reasoningPreview}</pre></details>}
         {streamingSummaryMarkdown&&<SimpleMarkdown text={streamingSummaryMarkdown}/>}
@@ -6298,13 +7076,13 @@ function AiSummaryBody({
               <button className="mini-action" type="button" onClick={onContinueChat}>{t('continueAsking')}</button>
               <button className="mini-action regenerate-button" type="button" onClick={onRegenerate}><RefreshCw size={13}/>{t('regenerateWithOptions')}</button>
             </div>}
-      </> : <div className="ai-summary-progress-empty"><AiSummaryAccentIcon variant="panel" loading/><strong>{t(aiSummaryProgressLabelKey(progressStage))}</strong><span>{t('aiSummaryElapsed',{count:elapsedSeconds})}</span><button className="mini-action ai-summary-stop-action" type="button" onClick={onStop}><Square size={12}/>{t('stopAiSummary')}</button></div>}
+      </> : <div className="ai-summary-progress-empty"><AiSummaryAccentIcon variant="panel" loading/><strong>{t(aiSummaryProgressLabelKey(progressStage))}</strong><ElapsedTime startedAt={startedAt} label="aiSummaryElapsed"/><button className="mini-action ai-summary-stop-action" type="button" onClick={onStop}><Square size={12}/>{t('stopAiSummary')}</button></div>}
   </>
 }
 
-function AiSummaryProgressStatus({stage,elapsedSeconds}:{stage:AiSummaryProgressStage|null;elapsedSeconds:number}):React.JSX.Element{
+function AiSummaryProgressStatus({stage,startedAt}:{stage:AiSummaryProgressStage|null;startedAt:number|null}):React.JSX.Element{
   const {t}=useTranslation()
-  return <div className="ai-summary-progress-status" role="status"><span className="ai-summary-progress-track"><span/></span><div><strong>{t(aiSummaryProgressLabelKey(stage))}</strong><span>{t('aiSummaryElapsed',{count:elapsedSeconds})}</span></div></div>
+  return <div className="ai-summary-progress-status" role="status"><span className="ai-summary-progress-track"><span/></span><div><strong>{t(aiSummaryProgressLabelKey(stage))}</strong><ElapsedTime startedAt={startedAt} label="aiSummaryElapsed"/></div></div>
 }
 
 function aiSummaryProgressLabelKey(stage:AiSummaryProgressStage|null):string{

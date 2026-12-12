@@ -8,6 +8,8 @@ export type FullContentFailureReason =
   | 'INVALID_URL'
   | 'NETWORK'
   | 'SYNC_PENDING'
+  | 'ARTICLE_UNAVAILABLE'
+  | 'CACHE_STORAGE'
   | 'UNKNOWN'
 
 export interface ReaderArticleContent {
@@ -21,5 +23,7 @@ export interface FullContentFetchResult {
   ok: boolean
   content: ReaderArticleContent | null
   failureReason: FullContentFailureReason | null
+  /** 正文仍可阅读，但离线缓存写入失败；不得将此状态报告为保存成功。 */
+  cacheWriteError?: string
 }
 

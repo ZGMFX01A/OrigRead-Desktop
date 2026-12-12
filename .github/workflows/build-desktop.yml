@@ -1,13 +1,10 @@
 name: Build Desktop
 
 on:
-  workflow_dispatch:
-  pull_request:
   push:
-    branches:
-      - main
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,29 +26,37 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - name: Electron renderer smoke
-        run: npx playwright test tests/e2e/platform-smoke.spec.ts
+      - name: Electron runtime suite
+        run: npx playwright test
       - name: Build NSIS x64
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npx electron-builder --win nsis --x64 --publish never
       - name: Verify Windows installer
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $files = Get-ChildItem release -Filter "OrigRead-*-x64.exe"
           if ($files.Count -lt 1) { throw "Windows NSIS installer was not generated" }
           $files | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: origread-windows-x64
           path: release/OrigRead-*-x64.exe
           if-no-files-found: error
+      - name: Upload runtime failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-desktop-windows-x64-test-results
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
 
   macos:
-    name: macOS arm64
+    name: macOS Universal (Intel + Apple Silicon)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -66,24 +71,38 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - name: Electron renderer smoke
-        run: npx playwright test tests/e2e/platform-smoke.spec.ts
-      - name: Build unsigned DMG arm64
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Electron runtime suite
+        run: npx playwright test
+      - name: Build unsigned Universal DMG
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --mac dmg --arm64 --publish never
+        run: npx electron-builder --mac --publish never
       - name: Verify macOS package
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: |
-          ls -lh release/OrigRead-*-arm64.dmg
-          test -f $(find release -maxdepth 1 -name 'OrigRead-*-arm64.dmg' -print -quit)
+          version=$(node -p "require('./package.json').version")
+          dmg="release/OrigRead-${version}-universal.dmg"
+          mount_dir=$(mktemp -d)
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
+          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
+          contents="$mount_dir/OrigRead.app/Contents"
+          lipo "$contents/MacOS/OrigRead" -verify_arch x86_64 arm64
+          lipo "$contents/Frameworks/Electron Framework.framework/Electron Framework" -verify_arch x86_64 arm64
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
-          name: origread-macos-arm64
-          path: release/OrigRead-*-arm64.dmg
+          name: origread-macos-universal
+          path: release/OrigRead-*-universal.dmg
           if-no-files-found: error
+      - name: Upload runtime failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-desktop-macos-test-results
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
 
   linux:
     name: Ubuntu x64
@@ -103,28 +122,36 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - name: Electron renderer smoke under Xvfb
-        run: xvfb-run -a npx playwright test tests/e2e/platform-smoke.spec.ts
+      - name: Electron runtime suite under Xvfb
+        run: xvfb-run -a npx playwright test
       - name: Build AppImage and DEB x64
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npx electron-builder --linux AppImage deb --x64 --publish never
       - name: Verify Linux packages
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         run: |
           ls -lh release/OrigRead-*-x64.AppImage
           ls -lh release/OrigRead-*-x64.deb
           test -n "$(find release -maxdepth 1 -name 'OrigRead-*-x64.AppImage' -print -quit)"
           test -n "$(find release -maxdepth 1 -name 'OrigRead-*-x64.deb' -print -quit)"
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: origread-linux-x64
           path: |
             release/OrigRead-*-x64.AppImage
             release/OrigRead-*-x64.deb
           if-no-files-found: error
+      - name: Upload runtime failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-desktop-linux-x64-test-results
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
 
   release:
     name: Publish tagged installers
@@ -142,6 +169,9 @@ jobs:
           pattern: origread-*
           path: release-assets
           merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | sort -z | xargs -0 sha256sum -- > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           name: OrigRead Desktop ${{ github.ref_name }}

@@ -1,6 +1,8 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import { writeDurableFile } from './durable-file'
 import { requireSecureStorageBackend } from './secure-storage-backend'
+import { backupCorruptFileAndThrow, writeAtomicTextFile } from '../storage/atomic-json-file'
+import { redactSensitiveText } from './sensitive-text'
 import { safeStorage } from 'electron'
 
 export interface SecretStore {
@@ -17,15 +19,14 @@ export class ElectronSecretStore implements SecretStore {
 
   get(key: string): string {
     const encoded = this.load()[key]
-        if (!encoded && this.requireSlot && existsSync(this.file)) throw new Error('Existing Sync witness file is missing its ciphertext')
+    if (!encoded && this.requireSlot && existsSync(this.file)) throw new Error('Existing Sync witness file is missing its ciphertext')
     if (!encoded) return ''
-    requireSecureStorageBackend()
     try {
+      requireSecureStorageBackend()
       return safeStorage.decryptString(Buffer.from(encoded, 'base64'))
     } catch (error) {
-      // 同步见证不能把解密失败当作空值，否则设备与操作序号会被静默重置。
-      if (this.strict) throw error
-      return ''
+      // 只暴露脱敏后的后端错误，不把解密故障解释成凭据缺失。
+      throw new Error(`无法解密已保存凭据：${redactSensitiveText(error instanceof Error ? error.message : String(error))}`)
     }
   }
 
@@ -61,28 +62,31 @@ export class ElectronSecretStore implements SecretStore {
   }
 
   private load(): Record<string, string> {
+    if (!existsSync(this.file)) return {}
+    const raw = readFileSync(this.file, 'utf8')
     try {
-      if (!existsSync(this.file)) return {}
-      const value = JSON.parse(readFileSync(this.file, 'utf8')) as unknown
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        if (this.strict && (this.requireSlot && Object.keys(value).length === 0 ||
-          Object.values(value).some(encoded => typeof encoded !== 'string' || !encoded.trim()))) {
-          throw new Error('Invalid encrypted Sync witness content')
-        }
-        return value as Record<string, string>
+      const value: unknown = JSON.parse(raw)
+      if (!value || typeof value !== 'object' || Array.isArray(value)
+        || Object.getPrototypeOf(value) !== Object.prototype
+        || Object.values(value).some((item) => typeof item !== 'string')) {
+        throw new Error('密钥存储必须是字符串值的 plain object')
       }
-      if (this.strict) throw new Error('Invalid encrypted Sync witness file')
-      return {}
+      if (this.strict && ((this.requireSlot && Object.keys(value).length === 0)
+        || Object.values(value).some(item => !item.trim()))) {
+        throw new Error('Invalid encrypted Sync witness content')
+      }
+      return value as Record<string, string>
     } catch (error) {
-      // 见证专用读取保留 I/O 和 JSON 错误；其他已有凭据调用保持原行为。
+      // 见证文件损坏时保留原件，阻止设备身份重建。
       if (this.strict) throw error
-      return {}
+      backupCorruptFileAndThrow(this.file, '密钥存储文件', error)
     }
   }
 
   private write(value: Record<string, string>): void {
     // 只保留已成功读取的上一代密文；恢复必须显式核验，不能自动回退并重置身份。
-    if (this.strict && existsSync(this.file)) writeDurableFile(this.file + '.previous', readFileSync(this.file))
+    if (!this.strict) return writeAtomicTextFile(this.file, JSON.stringify(value, null, 2), 0o600)
+    if (existsSync(this.file)) writeDurableFile(this.file + '.previous', readFileSync(this.file))
     writeDurableFile(this.file, JSON.stringify(value, null, 2))
     try { chmodSync(this.file, 0o600) } catch { /* safeStorage ciphertext remains protected if chmod is unsupported */ }
   }

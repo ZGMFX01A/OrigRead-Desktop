@@ -4,6 +4,7 @@ import type { WebsiteInspectionResult, WebsiteParsedArticle } from '../../../sha
 import { LibraryRepository } from '../../database/library-repository'
 import { WebsiteSourceService } from './website-source-service'
 import type { ArticleFilterRepository } from '../../filter/article-filter-repository'
+import { ConfigurableWebsiteParser } from './configurable-website-parser'
 
 export class WebsiteSubscriptionService {
   constructor(
@@ -41,45 +42,70 @@ export class WebsiteSubscriptionService {
       updatedAt: now
     }
     const candidates = inspection.candidate.articles
-      .map((item) => toWebsiteArticleRecord(feed.id, item, now, feed.accountId))
+      .map((item) => toWebsiteArticleRecord(feed.id, item, { now, accountId: feed.accountId }))
     const archivedLinks = this.repository.archivedLinks(feed.id, candidates.map((article) => article.url))
     const candidateArticles = candidates.filter((article) => !article.url || !archivedLinks.has(article.url))
     const articles = this.articleFilters?.filterArticles(feed.id, candidateArticles).kept ?? candidateArticles
-    this.repository.upsertFeedWithArticles(feed, articles)
-    if (this.capturePreferenceMutation) {
-      this.capturePreferenceMutation(
-        feedId,
-        () => this.sourceService.setDynamicRenderingEnabled(feedId, dynamicRendering)
-      )
-    } else {
-      this.sourceService.setDynamicRenderingEnabled(feedId, dynamicRendering)
-    }
+    this.repository.transaction(() => {
+      this.repository.upsertFeedWithArticles(feed, articles)
+      if (this.capturePreferenceMutation) {
+        this.capturePreferenceMutation(
+          feedId,
+          () => this.sourceService.setDynamicRenderingEnabled(feedId, dynamicRendering)
+        )
+      } else {
+        this.sourceService.setDynamicRenderingEnabled(feedId, dynamicRendering)
+      }
+    })
     return { feedId, insertedArticles: articles.length }
   }
 
+  /** 刷新前固定账户，回包后校验来源身份并保留用户最新偏好，再原子更新文章。 */
   async refresh(
     feedId: string,
-    fetchedAt = Date.now()
+    fetchedAt = Date.now(),
+    accountId = this.repository.getCurrentAccountId()
   ): Promise<{ feedId: string; fetchedArticles: number; insertedArticles: number; deletedArticles: number }> {
-    const feed = this.repository.getFeedById(feedId)
+    const feed = this.repository.getFeedByIdForAccount(accountId, feedId)
     if (!feed) throw new Error(`来源不存在：${feedId}`)
     if (feed.sourceType !== 'website') throw new Error(`来源不是网站：${feed.name}`)
-    const parsed = await this.sourceService.fetchArticles(feed, fetchedAt)
+    // 来源身份必须在解析偏好写入前检查；回到订阅层后再次取当前值以保留用户修改。
+    const batch = await this.sourceService.fetchArticleBatch(feed, fetchedAt, () => { this.requireCurrentSource(feed, accountId) })
+    const current = this.requireCurrentSource(feed, accountId)
+
+    const parsed = batch.articles
     const candidates = parsed
-      .map((item) => toWebsiteArticleRecord(feed.id, item, fetchedAt, feed.accountId))
+      .map((item) => toWebsiteArticleRecord(feed.id, item, { now: fetchedAt, accountId: feed.accountId }))
     const archivedLinks = this.repository.archivedLinks(feed.id, candidates.map((article) => article.url))
     const candidateArticles = candidates.filter((article) => !article.url || !archivedLinks.has(article.url))
     const articles = this.articleFilters?.filterArticles(feed.id, candidateArticles).kept ?? candidateArticles
     const existingIds = this.repository.existingArticleIds(articles.map((article) => article.id), feed.accountId)
     const insertedArticles = articles.length - existingIds.size
-    const existing = this.repository.listArticlesByFeed(feed.id)
-    const obsolete = this.sourceService.findObsoleteArticleIds(feed, existing, parsed)
-    this.repository.upsertWebsiteFeedWithArticles({ ...feed, updatedAt: fetchedAt }, articles, obsolete)
+    // 自动与非范围规则不查询历史正文；收藏保护仍由规则和删除 SQL 双重保留。
+    const obsolete = batch.cleanupRule
+      ? new ConfigurableWebsiteParser(batch.cleanupRule).findObsoleteArticleIds(
+        this.repository.listArticleCleanupMetadata(accountId, feed.id), parsed)
+      : []
+    this.repository.upsertWebsiteFeedWithArticles({ ...current, updatedAt: fetchedAt }, articles, obsolete)
+
     return { feedId, fetchedArticles: articles.length, insertedArticles, deletedArticles: obsolete.length }
+  }
+
+  /** 网络期间允许修改普通偏好；删除来源或改变地址、类型及解析方式时拒绝旧响应。 */
+  private requireCurrentSource(before: FeedRecord, accountId: number): FeedRecord {
+    const current = this.repository.getFeedByIdForAccount(accountId, before.id)
+    if (!current) throw new Error('来源已删除，已忽略本次刷新结果')
+    if (current.url !== before.url || current.sourceType !== before.sourceType
+      || current.sourcePageUrl !== before.sourcePageUrl || current.dynamicRendering !== before.dynamicRendering) {
+      throw new Error('来源地址或解析方式已变化，请重新刷新')
+    }
+    return current
   }
 }
 
-function toWebsiteArticleRecord(feedId: string, item: WebsiteParsedArticle, now: number, accountId?: number): ArticleRecord {
+/** 同一网站来源按文章链接去重，更新内容时保留本地状态。 */
+function toWebsiteArticleRecord(feedId: string, item: WebsiteParsedArticle, options: { now: number; accountId?: number }): ArticleRecord {
+  const { now, accountId } = options
   return {
     id: `website-${createHash('sha256').update(feedId).update('\u0000').update(item.link).digest('hex')}`,
     accountId,
@@ -98,4 +124,3 @@ function toWebsiteArticleRecord(feedId: string, item: WebsiteParsedArticle, now:
     updatedAt: now
   }
 }
-

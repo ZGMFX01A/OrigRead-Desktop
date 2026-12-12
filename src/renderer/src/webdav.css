@@ -1,0 +1,21 @@
+.dav-settings {
+  margin: 0; border: 0; padding: 16px; min-width: 0;
+  display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr);
+  font-size: calc(12px * var(--ui-font-scale, 1)); line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.dav-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 16px; }
+.dav-fields label { display: grid; gap: 5px; min-width: 0; font-weight: 600; }
+.dav-settings .setting-control :is(input,select) { min-width: 0; max-width: 100%; }
+.dav-fields :is(input,select) { width: 100%; }
+.dav-settings > span { opacity: .78; }
+.dav-settings [role=status]:empty, .dav-files:empty { display: none; }
+.dav-actions, .dav-file, .dav-check { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dav-check input { margin: 0; accent-color: #6758cc; }
+.dav-settings button { margin: 0; }
+.dav-settings button:disabled { opacity: .52; cursor: default; }
+.dav-settings .dav-error { color: #d4534b; }
+.dav-box { padding: 12px; display: grid; gap: 8px; border-radius: 10px; background: #7767d610; }
+.dav-files { max-height: 300px; overflow: auto; }
+.dav-file { padding: 10px 4px; justify-content: space-between; border-top: 1px solid #8882; }
+.dav-file > div:first-child { flex: 1 1 260px; }

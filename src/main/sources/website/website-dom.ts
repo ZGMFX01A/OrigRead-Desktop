@@ -1,3 +1,4 @@
+import { compileSafeRegex } from '../../security/safe-regex'
 import * as cheerio from 'cheerio'
 import type { AnyNode, Element } from 'domhandler'
 
@@ -91,3 +92,15 @@ export function javaStringHash(value: string): number {
 export function unsignedHex(value: number): string {
   return (value >>> 0).toString(16)
 }
+
+export function compileAndroidRegex(pattern: string): RegExp {
+  let source = pattern
+  let flags = ''
+  const inline = source.match(/^\(\?([ims]+)\)/)
+  if (inline) {
+    flags = inline[1]!.replace('s', 's')
+    source = source.slice(inline[0].length)
+  }
+  return compileSafeRegex(source, flags)
+}
+

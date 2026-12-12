@@ -1,8 +1,8 @@
-import type { ArticleRecord, ArticleSearchResult, FeedArticleStats, FeedRecord, GroupRecord, LibrarySnapshot } from './library'
+import type { ArticleRecord, ArticleSearchResult, FeedArticleStats, FeedRecord, GroupRecord, LibrarySnapshot, RecentArticleRecord } from './library'
 import type { DesktopSettings, DesktopSettingsPatch } from './settings'
 import type { RssSubscriptionResult } from './rss'
 import type { RssHubSettings } from './rsshub'
-import type { JsonRule } from './json-source'
+import type { JsonRule, JsonBindingProbe } from './json-source'
 import type { WebsiteInspectionResult, WebsiteParseCandidate, WebsiteRule } from './website'
 import type { SourceDiscoveryProgress, SourceDiscoveryResult, SourceSubscriptionResult } from './source-discovery'
 import type { SourceSyncBatchResult, SourceSyncItemResult } from './source-sync'
@@ -15,7 +15,7 @@ import type {
   OriginalViewBounds
 } from './original-view'
 import type { AiProviderPatch, AiProviderTestResult, AiSettings, AiSettingsPatch, AiSummaryDocument, AiSummaryProgress, AiSummaryRequestOptions, AiSummaryStreamUpdate } from './ai'
-import type { DeepLUsage, TranslationDocument, TranslationProviderPatch, TranslationProviderTestResult, TranslationSettings, TranslationSettingsPatch, TranslationTarget } from './translation'
+import type { DeepLUsage, TranslationDocument, TranslationProviderPatch, TranslationProviderTestResult, TranslationSettings, TranslationSettingsPatch, TranslationTarget, ListTranslationRequest, ListTranslationProgress, ListTranslationSnapshot } from './translation'
 import type { ArticleFilterRule, ArticleFilterSnapshot, ArticleFilterRuleType } from './filter-rules'
 import type { ConfigurationBackupFileResult } from './configuration-backup'
 import type { FeedCatalogSnapshot } from './source-catalog'
@@ -39,6 +39,8 @@ import type {
   McpRemoteSettings,
   McpToolCatalogSnapshot
 } from './mcp'
+
+export type { RecentArticleRecord } from './library'
 
 export interface WebsiteSourceRuleSettings {
   feedId: string
@@ -65,17 +67,29 @@ export interface FeedSettingsPatch {
   isBrowser?: boolean
 }
 
+export interface ArticleListOptions {
+  limit?: number
+  isUnread?: boolean
+}
+
 export interface OrigReadDesktopApi extends LlmChatDataApi {
   getAppInfo(): Promise<AppInfo>
   getLibrarySnapshot(): Promise<LibrarySnapshot>
   listFeeds(): Promise<FeedRecord[]>
   listGroups(): Promise<GroupRecord[]>
-  listArticles(limit?: number): Promise<ArticleRecord[]>
+  /** List APIs return metadata with null body fields. Reader loads content through getReaderContent. */
+  listArticles(options?: ArticleListOptions): Promise<ArticleRecord[]>
+  listArticles(limit?: number, options?: ArticleListOptions): Promise<ArticleRecord[]>
   getArticleById(articleId: string): Promise<ArticleRecord | null>
+  getArticleSummaryById(articleId: string): Promise<ArticleRecord | null>
   searchArticles(query: string, limit?: number): Promise<ArticleSearchResult[]>
+  /** Metadata only, including null contentHtml/fullContentHtml. No per-source row limit. */
   listArticlesByFeed(feedId: string): Promise<ArticleRecord[]>
   listArticlesByGroup(groupId: string): Promise<ArticleRecord[]>
   listFeedArticleStats(): Promise<FeedArticleStats[]>
+  recordArticleOpened(articleId: string): Promise<void>
+  listRecentArticles(limit?: number): Promise<RecentArticleRecord[]>
+  clearReadingHistory(): Promise<void>
   setArticleUnread(articleId: string, unread: boolean): Promise<void>
   setArticleStarred(articleId: string, starred: boolean): Promise<void>
   getAccounts(): Promise<AccountSnapshot>
@@ -87,7 +101,9 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   clearAccountArticles(accountId: number): Promise<void>
   importAccountClientCertificate(accountId: number, passphrase: string): Promise<AccountRecord | null>
   clearAccountClientCertificate(accountId: number): Promise<AccountRecord>
-  addGroup(name: string): Promise<GroupRecord[]>
+  addGroup(name: string, parentId?: string | null): Promise<GroupRecord[]>
+  renameGroup(groupId: string, name: string): Promise<GroupRecord>
+  moveGroup(groupId: string, parentId?: string | null): Promise<GroupRecord>
   updateFeedSettings(feedId: string, patch: FeedSettingsPatch): Promise<FeedRecord>
   clearFeedArticles(feedId: string): Promise<void>
   deleteFeed(feedId: string): Promise<void>
@@ -112,6 +128,9 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   restoreDefaultRssHubSettings(): Promise<RssHubSettings>
   getSourceCatalog(): Promise<FeedCatalogSnapshot>
   listJsonRules(): Promise<JsonRule[]>
+  probeJsonSourceBinding(feedId: string, url: string, requestId: string): Promise<JsonBindingProbe>
+  confirmJsonSourceBinding(feedId: string, requestId: string, candidateId: string): Promise<FeedRecord>
+  cancelJsonSourceBindingProbe(requestId: string): Promise<boolean>
   listJsonRulesForUrl(url: string): Promise<JsonRule[]>
   importJsonRules(content: string): Promise<number>
   exportJsonRules(): Promise<string>
@@ -141,6 +160,7 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   subscribeSource(discoveryId: string, candidateIds: string[]): Promise<SourceSubscriptionResult[]>
   refreshJsonSource(feedId: string): Promise<{ feedId: string; fetchedArticles: number; insertedArticles: number }>
   refreshSource(feedId: string): Promise<SourceSyncItemResult>
+  refreshGroup(groupId: string): Promise<SourceSyncBatchResult>
   refreshAllSources(): Promise<SourceSyncBatchResult>
   getSyncRuntimeState(): Promise<SyncRuntimeState>
   onSyncRuntimeStateChanged(listener: (state: SyncRuntimeState) => void): () => void
@@ -165,7 +185,8 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   getSyncDiagnostics(): Promise<SyncNetworkDiagnostics>
   onSyncPairingUpdated(listener: (session: any) => void): () => void
   getReaderContent(articleId: string, preferFull?: boolean): Promise<ReaderArticleContent>
-  fetchFullContent(articleId: string): Promise<FullContentFetchResult>
+  fetchFullContent(articleId: string, requestId?: string): Promise<FullContentFetchResult>
+  cancelFullContent(articleId: string, requestId?: string): Promise<boolean>
   getAiSettings(): Promise<AiSettings>
   revealAiApiKey(providerId: string): Promise<string>
   updateAiSettings(patch: AiSettingsPatch): Promise<AiSettings>
@@ -227,8 +248,15 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   updateTranslationProvider(patch: TranslationProviderPatch): Promise<TranslationSettings>
   testTranslationProvider(type: TranslationProviderPatch['type']): Promise<TranslationProviderTestResult>
   getDeepLUsage(): Promise<DeepLUsage>
-  translateArticle(articleId: string, target?: TranslationTarget, forceRefresh?: boolean): Promise<TranslationDocument>
-  stopTranslation(articleId: string): Promise<boolean>
+  translateArticle(articleId: string, target?: TranslationTarget, forceRefresh?: boolean, requestId?: string): Promise<TranslationDocument>
+  stopTranslation(articleId: string, requestId?: string): Promise<boolean>
+  restoreArticleTranslation(articleId: string): Promise<TranslationDocument | null>
+  restoreListTranslations(accountId: number, articleIds: string[]): Promise<ListTranslationSnapshot>
+  translateList(request: ListTranslationRequest): Promise<ListTranslationProgress>
+  stopListTranslation(requestId: string): Promise<boolean>
+  setTranslationVisible(accountId: number, articleId: string, kind: 'LIST' | 'FULL', key: string, show: boolean): Promise<boolean>
+  onListTranslationProgress(listener: (progress: ListTranslationProgress) => void): () => void
+  onTranslationChanged(listener: () => void): () => void
   getArticleFilters(): Promise<ArticleFilterSnapshot>
   addArticleFilter(keyword: string, type: ArticleFilterRuleType, feedId?: string | null): Promise<ArticleFilterSnapshot>
   setArticleFilterEnabled(id: string, enabled: boolean): Promise<ArticleFilterSnapshot>
@@ -239,6 +267,8 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   setWebsiteSourceDynamicRendering(feedId: string, enabled: boolean): Promise<WebsiteSourceRuleSettings>
   importOpml(): Promise<OpmlImportFileResult>
   exportOpml(attachInfo?: boolean): Promise<OpmlExportFileResult>
+  onWebDavChanged(listener: (settings: import('./webdav').DavSettings) => void): () => void
+  webdav(action: import('./webdav').DavAction): Promise<import('./webdav').DavResult>
   exportConfigurationBackup(password?: string): Promise<ConfigurationBackupFileResult>
   restoreConfigurationBackup(password?: string): Promise<ConfigurationBackupFileResult>
   importRuleFile(kind: 'website' | 'json' | 'filter'): Promise<{ ok:boolean;cancelled:boolean;count:number;error:string|null }>
@@ -259,10 +289,14 @@ export const IPC_CHANNELS = {
   listGroups: 'library:list-groups',
   listArticles: 'library:list-articles',
   getArticleById: 'library:get-article-by-id',
+  getArticleSummaryById: 'library:get-article-summary-by-id',
   searchArticles: 'library:search-articles',
   listArticlesByFeed: 'library:list-articles-by-feed',
   listArticlesByGroup: 'library:list-articles-by-group',
   listFeedArticleStats: 'library:list-feed-article-stats',
+  recordArticleOpened: 'library:record-article-opened',
+  listRecentArticles: 'library:list-recent-articles',
+  clearReadingHistory: 'library:clear-reading-history',
   setArticleUnread: 'library:set-article-unread',
   setArticleStarred: 'library:set-article-starred',
   getAccounts: 'account:list',
@@ -275,6 +309,8 @@ export const IPC_CHANNELS = {
   importAccountClientCertificate: 'account:client-certificate:import',
   clearAccountClientCertificate: 'account:client-certificate:clear',
   addGroup: 'library:add-group',
+  renameGroup: 'library:rename-group',
+  moveGroup: 'library:move-group',
   updateFeedSettings: 'library:feed:update-settings',
   clearFeedArticles: 'library:feed:clear-articles',
   deleteFeed: 'library:feed:delete',
@@ -299,6 +335,9 @@ export const IPC_CHANNELS = {
   restoreDefaultRssHubSettings: 'rsshub:settings:restore-default',
   getSourceCatalog: 'source:catalog:get',
   listJsonRules: 'json:rules:list',
+  probeJsonSourceBinding: 'json:source:probe-binding',
+  confirmJsonSourceBinding: 'json:source:confirm-binding',
+  cancelJsonSourceBindingProbe: 'json:source:cancel-binding-probe',
   listJsonRulesForUrl: 'json:rules:list-for-url',
   importJsonRules: 'json:rules:import',
   exportJsonRules: 'json:rules:export',
@@ -328,6 +367,7 @@ export const IPC_CHANNELS = {
   subscribeSource: 'source:subscribe',
   refreshJsonSource: 'json:refresh-source',
   refreshSource: 'source:refresh',
+  refreshGroup: 'source:refresh-group',
   refreshAllSources: 'source:refresh-all',
   getSyncRuntimeState: 'sync:get-runtime-state',
   syncRuntimeStateChanged: 'sync:runtime-state-changed',
@@ -353,6 +393,7 @@ export const IPC_CHANNELS = {
   listSyncPairingSessions: 'sync:pairing:list',
   getReaderContent: 'reader:get-content',
   fetchFullContent: 'reader:fetch-full-content',
+  cancelFullContent: 'reader:cancel-full-content',
   getAiSettings: 'ai:settings:get',
   revealAiApiKey: 'ai:provider:reveal-api-key',
   updateAiSettings: 'ai:settings:update',
@@ -435,6 +476,13 @@ export const IPC_CHANNELS = {
   getDeepLUsage: 'translation:deepl:usage',
   translateArticle: 'translation:article:translate',
   stopTranslation: 'translation:article:stop',
+  restoreArticleTranslation: 'translation:article:restore',
+  restoreListTranslations: 'translation:list:restore',
+  translateList: 'translation:list:translate',
+  stopListTranslation: 'translation:list:stop',
+  setTranslationVisible: 'translation:visible',
+  listTranslationProgress: 'translation:list:progress',
+  translationChanged: 'translation:changed',
   getArticleFilters: 'rules:filter:list',
   addArticleFilter: 'rules:filter:add',
   setArticleFilterEnabled: 'rules:filter:set-enabled',
@@ -445,6 +493,8 @@ export const IPC_CHANNELS = {
   setWebsiteSourceDynamicRendering: 'rules:source:set-dynamic',
   importOpml: 'opml:import',
   exportOpml: 'opml:export',
+  webdavChanged: 'backup:webdav-changed',
+  webdav: 'backup:webdav',
   exportConfigurationBackup: 'backup:export',
   restoreConfigurationBackup: 'backup:restore',
   importRuleFile: 'rules:file:import',

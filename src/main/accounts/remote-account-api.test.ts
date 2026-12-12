@@ -1,8 +1,15 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { FeverApi, GoogleReaderApi, STREAM_READ, STREAM_STARRED, type AccountFetch } from './remote-account-api'
+import { FeverApi, GoogleReaderApi, GoogleReaderHttpError, isTagListUnsupportedError, STREAM_READ, STREAM_STARRED, type AccountFetch } from './remote-account-api'
 
 describe('GoogleReaderApi Android protocol parity', () => {
+  it('uses HTTP status rather than error text to identify unsupported tag-list endpoints', () => {
+    expect(isTagListUnsupportedError(new GoogleReaderHttpError(404, 'unsupported'))).toBe(true)
+    expect(isTagListUnsupportedError(new GoogleReaderHttpError(501, 'unsupported'))).toBe(true)
+    expect(isTagListUnsupportedError(new GoogleReaderHttpError(500, 'Storage not found; upstream 404'))).toBe(false)
+    expect(isTagListUnsupportedError(new Error('Network not found'))).toBe(false)
+  })
+
   it('uses Android ClientLogin fields, GoogleLogin authorization and optional action token', async () => {
     const calls:CapturedCall[]=[]
     const fetcher=mockFetch(calls,(url)=>{
@@ -79,9 +86,93 @@ describe('GoogleReaderApi Android protocol parity', () => {
     expect(lists[0]?.headers.authorization).toBe('GoogleLogin auth=token-1')
     expect(lists[1]?.headers.authorization).toBe('GoogleLogin auth=token-2')
   })
+
+  it('single-flights concurrent initial authentication', async () => {
+    let logins=0
+    const api=new GoogleReaderApi('https://reader.example/','u','p',async input=>{
+      if(String(input).endsWith('/ClientLogin')){logins++;return json({Auth:'t'})}
+      return new Response('action')
+    })
+    await Promise.all(Array.from({length:8},()=>api.authenticate()))
+    expect(logins).toBe(1)
+  })
+
+  it('single-flights eight concurrent expired-token requests', async () => {
+    let logins=0
+    const headers:string[]=[]
+    const api=new GoogleReaderApi('https://reader.example/','u','p',async (input,init)=>{
+      const url=String(input)
+      if(url.endsWith('/ClientLogin'))return json({Auth:`token-${++logins}`})
+      const auth=new Headers(init?.headers).get('Authorization')!
+      headers.push(auth)
+      if(url.endsWith('/token'))return new Response('action')
+      if(auth==='GoogleLogin auth=token-1')return new Response('expired',{status:401})
+      expect(auth).toBe('GoogleLogin auth=token-2')
+      return json({subscriptions:[],userName:'u',itemRefs:[]})
+    })
+    await api.authenticate()
+    await Promise.all(Array.from({length:8},(_,i)=>i%3===0?api.getSubscriptionList():i%3===1?api.getUserInfo():api.getUnreadItemIds()))
+    expect(logins).toBe(2)
+    expect(headers.filter(h=>h==='GoogleLogin auth=token-1')).toHaveLength(9)
+    expect(headers.every(h=>/^GoogleLogin auth=token-[12]$/.test(h))).toBe(true)
+    expect(headers.filter(h=>h==='GoogleLogin auth=token-2')).toHaveLength(9)
+  })
+
+  it('reuses a refreshed token when another old-token 401 arrives late', async () => {
+    let logins=0
+    let release!:()=>void
+    const gate=new Promise<void>(resolve=>{release=resolve})
+    const api=new GoogleReaderApi('https://reader.example/','u','p',async (input,init)=>{
+      const url=String(input)
+      if(url.endsWith('/ClientLogin'))return json({Auth:`token-${++logins}`})
+      if(url.endsWith('/token'))return new Response('action')
+      const auth=new Headers(init?.headers).get('Authorization')
+      if(auth==='GoogleLogin auth=token-1'){
+        if(url.includes('/user-info'))await gate
+        return new Response('expired',{status:401})
+      }
+      expect(auth).toBe('GoogleLogin auth=token-2')
+      return json({subscriptions:[],userName:'u'})
+    })
+    await api.authenticate()
+    const late=api.getUserInfo()
+    await api.getSubscriptionList()
+    release()
+    await expect(late).resolves.toEqual({subscriptions:[],userName:'u'})
+    expect(logins).toBe(2)
+  })
+
+  it.each([{value:null},{value:[]}])('rejects non-object JSON %j in GET and POST responses', async ({value}) => {
+    const api=new GoogleReaderApi('https://reader.example/','u','p',async input=>{
+      if(String(input).endsWith('/ClientLogin'))return json({Auth:'t'})
+      if(String(input).endsWith('/token'))return new Response('action')
+      return json(value)
+    })
+    await expect(api.getSubscriptionList()).rejects.toThrow('Google Reader')
+    await expect(api.getItemsContents(['1'])).rejects.toThrow('Google Reader')
+  })
+
+  it('fetches tag list with reader/api/0/tag/list?output=json', async () => {
+    const calls: CapturedCall[] = []
+    const api = new GoogleReaderApi('https://reader.example/', 'u', 'p', mockFetch(calls, (url) => {
+      if (url.endsWith('/accounts/ClientLogin')) return json({ Auth: 'token' })
+      if (url.endsWith('/reader/api/0/token')) return new Response('action', { status: 200 })
+      if (url.includes('/reader/api/0/tag/list')) return json({ tags: [{ id: 'user/1000/label/Tech' }] })
+      return new Response('missing', { status: 404 })
+    }))
+    const result = await api.getTagList()
+    expect(result).toEqual({ tags: [{ id: 'user/1000/label/Tech' }] })
+    const call = calls.find(c => c.url.includes('/tag/list'))!
+    expect(call.url).toBe('https://reader.example/reader/api/0/tag/list?output=json')
+  })
 })
 
 describe('FeverApi Android protocol parity', () => {
+  it.each([{value:null},{value:[]}])('rejects non-object JSON %j', async ({value}) => {
+    const api=new FeverApi('https://fever.example/','u','p',async()=>json(value))
+    await expect(api.getGroups()).rejects.toThrow('Unable to parse response')
+  })
+
   it('uses the exact Fever endpoint and md5(username:password) api_key', async () => {
     const calls:CapturedCall[]=[]
     const api=new FeverApi('https://fever.example/api/fever.php','alice','secret',mockFetch(calls,()=>json({auth:1})))
@@ -110,3 +201,18 @@ function mockFetch(calls:CapturedCall[],handler:(url:string,init?:RequestInit)=>
   }
 }
 function json(value:unknown,status=200):Response{return new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}})}
+
+
+ describe('credential failure classification', () => {
+  for (const Api of [GoogleReaderApi, FeverApi]) {
+    it.each([401,403])(`${Api.name} rejects HTTP %i credentials`, async status => {
+      const api = new Api('https://example.com/', 'u', 'p', async () => new Response('', {status}))
+      expect(await api.validCredentials()).toBe(false)
+    })
+    it.each(['DNS', 'TLS certificate', 'timeout'])(`${Api.name} propagates %s failure`, async message => {
+      const error = new Error(message)
+      const api = new Api('https://example.com/', 'u', 'p', async () => { throw error })
+      await expect(api.validCredentials()).rejects.toBe(error)
+    })
+  }
+})

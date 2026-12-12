@@ -1,10 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ArticleRecord, FeedRecord } from '../../shared/library'
 import { DesktopDatabase } from './database'
 import { LibraryRepository } from './library-repository'
+import { AccountRepository } from '../accounts/account-repository'
+import { MemorySecretStore } from '../security/secret-store'
 import { CURRENT_SCHEMA_VERSION, DEFAULT_GROUP_ID } from './migrations'
 import { ORIGREAD_DESKTOP_RELEASE_FEED_URL } from '../../shared/origread-release'
 import type { LibrarySyncMutationCapture } from '../sync/library-sync-mutation-capture'
@@ -133,13 +135,149 @@ describe('LibraryRepository', () => {
     } finally { database.close() }
   })
 
+  it('constrains article deletion to the captured account even for an identical feed reference', () => {
+    const database = new DesktopDatabase(':memory:')
+    const repository = new LibraryRepository(database.connection)
+    const accounts = new AccountRepository(database.connection, new MemorySecretStore())
+    try {
+      const feed = { ...createFeed(), accountId: 1 }
+      repository.upsertFeed(feed)
+      repository.upsertArticle({ ...createArticle(feed.id), id: 'owned', accountId: 1 })
+      const other = accounts.add({ type: 'local' })
+      // Legacy/inconsistent rows may share a feed_id: DELETE must still include account_id.
+      repository.upsertArticle({ ...createArticle(feed.id), id: 'foreign', accountId: other.id })
+      repository.deleteArticlesByFeed(feed.id, true)
+      expect(repository.getArticleByIdForAccount(1, 'owned')).not.toBeNull()
+      expect(repository.getArticleByIdForAccount(other.id, 'foreign')).toBeNull()
+      repository.upsertArticle({ ...createArticle(feed.id), id: 'foreign', accountId: other.id })
+      repository.deleteArticlesByFeed(feed.id, true, 1)
+      expect(repository.getArticleByIdForAccount(1, 'owned')).toBeNull()
+      expect(repository.getArticleByIdForAccount(other.id, 'foreign')).not.toBeNull()
+      repository.upsertWebsiteFeedWithArticles(feed, [], ['foreign'])
+      expect(repository.getArticleByIdForAccount(other.id, 'foreign')).not.toBeNull()
+      const otherFeed = { ...createFeed('other-feed'), accountId: other.id, groupId: repository.getCurrentDefaultGroup().id }
+      repository.upsertFeed(otherFeed)
+      repository.upsertArticle({ ...createArticle(otherFeed.id), id: 'other-owned', accountId: other.id })
+      repository.upsertWebsiteFeedWithArticles(otherFeed, [], ['other-owned'])
+      expect(repository.getArticleByIdForAccount(other.id, 'other-owned')).toBeNull()
+    } finally { database.close() }
+  })
+
+  it('keeps list payloads small while retaining full bodies for reading and synchronization', () => {
+    const database = new DesktopDatabase(':memory:')
+    const repository = new LibraryRepository(database.connection)
+    const feed = createFeed()
+    repository.upsertFeed(feed)
+    const article = { ...createArticle(feed.id), contentHtml: 'body'.repeat(25_000), fullContentHtml: 'full'.repeat(25_000) }
+    repository.upsertArticle(article)
+    try {
+      for (const scope of [{ kind: 'all' }, { kind: 'feed', id: feed.id }, { kind: 'group', id: feed.groupId }] as const) {
+        const summaries = repository.listArticleSummaries(scope)
+        expect(summaries).toHaveLength(1)
+        expect(summaries[0]).toMatchObject({ id: article.id, title: article.title, contentHtml: null, fullContentHtml: null })
+        expect(JSON.stringify(summaries).length).toBeLessThan(1_000)
+      }
+      expect(repository.getArticleById(article.id)).toMatchObject({ contentHtml: article.contentHtml, fullContentHtml: article.fullContentHtml })
+      const summaryById = repository.getArticleSummaryById(article.id)
+      expect(summaryById).toMatchObject({ id: article.id, title: article.title, contentHtml: null, fullContentHtml: null })
+      expect(JSON.stringify(summaryById).length).toBeLessThan(1_000)
+
+      const idsOnly = repository.listArticleIdsByFeedForAccount(1, feed.id)
+      expect(idsOnly).toEqual([article.id])
+
+      const notificationSummaries = repository.listArticleSummariesByFeedForAccount(1, feed.id)
+      expect(notificationSummaries).toHaveLength(1)
+      expect(notificationSummaries[0]).toMatchObject({ id: article.id, contentHtml: null, fullContentHtml: null })
+      expect(JSON.stringify(notificationSummaries).length).toBeLessThan(1_000)
+
+      const cleanupMetadata = repository.listArticleCleanupMetadata(1, feed.id)
+      expect(cleanupMetadata).toEqual([{ id: article.id, url: article.url, isStarred: false }])
+
+      expect(repository.listArticlesByFeedForAccount(1, feed.id)[0]?.contentHtml).toBe(article.contentHtml)
+    } finally { database.close() }
+  })
+
+  it('filters unread status in SQL before applying limit and keeps summaries lightweight with account isolation', () => {
+    const database = new DesktopDatabase(':memory:')
+    const repository = new LibraryRepository(database.connection)
+    try {
+      const feed1 = createFeed('feed-1')
+      repository.upsertFeed(feed1)
+
+      database.connection.prepare(
+        "INSERT INTO accounts (id, name, type, sync_interval_minutes, sync_on_start, created_at) VALUES (2, 'Account 2', 'local', 30, 0, 0)"
+      ).run()
+      database.connection.prepare(
+        "INSERT INTO groups (id, account_id, name, sort_order, is_default) VALUES ('group-2', 2, 'Group 2', 0, 1)"
+      ).run()
+      const feed2 = { ...createFeed('feed-2'), accountId: 2, groupId: 'group-2' }
+      repository.upsertFeed(feed2)
+
+      const olderReadArticle = {
+        ...createArticle(feed1.id),
+        id: 'older-read-1',
+        title: 'Older Read Article',
+        isUnread: false,
+        publishedAt: 10_000,
+        contentHtml: '<p>Very large older body</p>'.repeat(500),
+        fullContentHtml: '<p>Full content</p>'.repeat(500)
+      }
+      repository.upsertArticle(olderReadArticle)
+
+      for (let i = 0; i < 205; i++) {
+        repository.upsertArticle({
+          ...createArticle(feed1.id),
+          id: `unread-${i}`,
+          title: `Unread Article ${i}`,
+          isUnread: true,
+          publishedAt: 20_000 + i,
+          contentHtml: '<p>Unread body</p>',
+          fullContentHtml: null
+        })
+      }
+
+      repository.upsertArticle({
+        ...createArticle(feed2.id),
+        id: 'account2-read-1',
+        accountId: 2,
+        title: 'Account 2 Read Article',
+        isUnread: false,
+        publishedAt: 5_000
+      })
+
+      const defaultList = repository.listArticleSummaries({ kind: 'all' }, 200)
+      expect(defaultList).toHaveLength(200)
+      expect(defaultList.some((item) => item.id === olderReadArticle.id)).toBe(false)
+      expect(defaultList.every((item) => item.isUnread)).toBe(true)
+
+      const readSummaries = repository.listArticleSummaries({ kind: 'all' }, 200, { isUnread: false })
+      expect(readSummaries).toHaveLength(1)
+      expect(readSummaries[0]?.id).toBe(olderReadArticle.id)
+      expect(readSummaries[0]?.title).toBe('Older Read Article')
+      expect(readSummaries[0]?.isUnread).toBe(false)
+      expect(readSummaries[0]?.contentHtml).toBeNull()
+      expect(readSummaries[0]?.fullContentHtml).toBeNull()
+
+      expect(readSummaries.some((item) => item.id === 'account2-read-1')).toBe(false)
+
+      const fullReadArticles = repository.listArticles(200, { isUnread: false })
+      expect(fullReadArticles).toHaveLength(1)
+      expect(fullReadArticles[0]?.id).toBe(olderReadArticle.id)
+      expect(fullReadArticles[0]?.contentHtml).toBe(olderReadArticle.contentHtml)
+
+      const unreadSummaries = repository.listArticleSummaries({ kind: 'all' }, 200, { isUnread: true })
+      expect(unreadSummaries).toHaveLength(200)
+      expect(unreadSummaries.every((item) => item.isUnread)).toBe(true)
+    } finally { database.close() }
+  })
+
   it('creates schema and default group', () => {
     const database = new DesktopDatabase(':memory:')
     const repository = new LibraryRepository(database.connection)
 
     expect(database.schemaVersion).toBe(CURRENT_SCHEMA_VERSION)
     expect(repository.listGroups()).toEqual([
-      { id: DEFAULT_GROUP_ID, accountId: 1, name: 'Default', sortOrder: 0, isDefault: true }
+      { id: DEFAULT_GROUP_ID, accountId: 1, name: 'Default', sortOrder: 0, isDefault: true, parentId: null }
     ])
     expect(repository.snapshot()).toEqual({ groups: 1, feeds: 1, articles: 0, unread: 0, starred: 0 })
     expect(repository.findFeedByUrl(ORIGREAD_DESKTOP_RELEASE_FEED_URL)).toMatchObject({ name: 'OrigRead Desktop Releases', sourceType: 'rss' })
@@ -156,9 +294,8 @@ describe('LibraryRepository', () => {
     }
     repository.upsertFeed(feed)
 
-    expect(repository.findFeedByUrl('https://example.com/feed/?utm_source=campaign&a=1#other')).toMatchObject({ id: feed.id })
+    expect(repository.findFeedByUrl('https://example.com/feed/?a=1')).toMatchObject({ id: feed.id })
     expect(repository.findFeedByUrl('https://example.com/feed?a=1')).toBeNull()
-    expect(repository.findFeedByUrl('https://example.com/feed/?a=1')).toBeNull()
     expect(repository.findFeedByUrl('https://example.com/feed/?a=2')).toBeNull()
     database.close()
   })
@@ -238,15 +375,15 @@ describe('LibraryRepository', () => {
     const feed = createFeed()
     const now = 1_786_000_000_000
     repository.upsertFeed(feed)
-    repository.upsertArticle({ ...createArticle(feed.id), id:'expired', url:'https://example.com/expired', isUnread:false, isStarred:false, updatedAt:now-2*86_400_000 })
-    repository.upsertArticle({ ...createArticle(feed.id), id:'starred', url:'https://example.com/starred', isUnread:false, isStarred:true, updatedAt:now-2*86_400_000 })
-    repository.upsertArticle({ ...createArticle(feed.id), id:'unread', url:'https://example.com/unread', isUnread:true, isStarred:false, updatedAt:now-2*86_400_000 })
-    repository.upsertArticle({ ...createArticle(feed.id), id:'recent', url:'https://example.com/recent', isUnread:false, isStarred:false, updatedAt:now })
+    repository.upsertArticle({ ...createArticle(feed.id), id: 'expired', url: 'https://example.com/expired', isUnread: false, isStarred: false, publishedAt: now - 2 * 86_400_000, updatedAt: now })
+    repository.upsertArticle({ ...createArticle(feed.id), id: 'starred', url: 'https://example.com/starred', isUnread: false, isStarred: true, publishedAt: now - 2 * 86_400_000, updatedAt: now })
+    repository.upsertArticle({ ...createArticle(feed.id), id: 'unread', url: 'https://example.com/unread', isUnread: true, isStarred: false, publishedAt: now - 2 * 86_400_000, updatedAt: now })
+    repository.upsertArticle({ ...createArticle(feed.id), id: 'recent', url: 'https://example.com/recent', isUnread: false, isStarred: false, publishedAt: now, updatedAt: now })
 
-    expect(repository.archiveExpiredArticlesForAccount(1,86_400_000,now)).toBe(1)
-    expect(repository.listArticles().map((article)=>article.id).sort()).toEqual(['recent','starred','unread'])
-    expect(repository.isArchivedLink(feed.id,'https://example.com/expired')).toBe(true)
-    expect(repository.isArchivedLink(feed.id,'https://example.com/starred')).toBe(false)
+    expect(repository.archiveExpiredArticlesForAccount(1, 86_400_000, now)).toBe(1)
+    expect(repository.listArticles().map((article) => article.id).sort()).toEqual(['recent', 'starred', 'unread'])
+    expect(repository.isArchivedLink(feed.id, 'https://example.com/expired')).toBe(true)
+    expect(repository.isArchivedLink(feed.id, 'https://example.com/starred')).toBe(false)
     database.close()
   })
 
@@ -306,6 +443,9 @@ describe('LibraryRepository', () => {
     expect(repository.listArticles()).toHaveLength(200)
     expect(repository.listArticlesByFeed(feed.id)).toHaveLength(470)
     expect(repository.listArticlesByGroup(secondGroupId)).toHaveLength(470)
+    expect(repository.listArticleSummaries()).toHaveLength(200)
+    expect(repository.listArticleSummaries({ kind: 'feed', id: feed.id })).toHaveLength(470)
+    expect(repository.listArticleSummaries({ kind: 'group', id: secondGroupId })).toHaveLength(470)
     expect(repository.listFeedArticleStats()).toEqual([
       { feedId: feed.id, total: 470, unread: 469, starred: 1 }
     ])
@@ -432,11 +572,13 @@ describe('LibraryRepository', () => {
     const repository = new LibraryRepository(database.connection)
     const feed = createFeed()
     repository.upsertFeedWithArticles(feed, [createArticle(feed.id)], {
-      feedId: feed.id,
-      feedUrl: feed.url,
-      etag: '"etag-v1"',
-      lastModified: 'Tue, 18 Aug 2026 12:00:00 GMT',
-      updatedAt: 1234
+      rssHttpCache: {
+        feedId: feed.id,
+        feedUrl: feed.url,
+        etag: '"etag-v1"',
+        lastModified: 'Tue, 18 Aug 2026 12:00:00 GMT',
+        updatedAt: 1234
+      }
     })
 
     expect(repository.getRssHttpCache(feed.id)).toEqual({
@@ -451,10 +593,10 @@ describe('LibraryRepository', () => {
   })
 })
 
-function createFeed(): FeedRecord {
+function createFeed(id = 'feed-1'): FeedRecord {
   const now = Date.now()
   return {
-    id: 'feed-1',
+    id,
     groupId: DEFAULT_GROUP_ID,
     name: 'Example',
     url: 'https://example.com/feed.xml',
@@ -490,3 +632,29 @@ function createArticle(feedId: string): ArticleRecord {
   }
 }
 
+
+describe('P2 article boundaries', () => {
+  it('limits all scopes and never transfers an existing article to another account', () => {
+    const database = new DesktopDatabase(':memory:')
+    try {
+      const library = new LibraryRepository(database.connection)
+      const accounts = new AccountRepository(database.connection, new MemorySecretStore())
+      const feed = createFeed()
+      library.upsertFeed(feed)
+      for (let i = 0; i < 5; i++) library.upsertArticle({ ...createArticle(feed.id), id: `bounded-${i}`, title: 'needle', description: 'needle', contentHtml: 'needle' })
+      for (const scope of [{ kind: 'all' }, { kind: 'feed', id: feed.id }, { kind: 'group', id: feed.groupId }] as const) {
+        expect(library.listArticleSummaries(scope, 2)).toHaveLength(2)
+      }
+      const prepare = vi.spyOn(database.connection, 'prepare')
+      expect(library.searchArticles('needle')).toHaveLength(5)
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes('LIKE'))).toHaveLength(1)
+      prepare.mockRestore()
+      expect(new Set(library.searchArticles('needle').map(row => row.id)).size).toBe(5)
+      const original = library.getArticleById('bounded-0')!
+      const other = accounts.add({ type: 'local' })
+      library.upsertArticle({ ...original, accountId: other.id, title: 'stolen' })
+      expect(library.getArticleByIdForAccount(1, original.id)).toEqual(original)
+      expect(library.getArticleByIdForAccount(other.id, original.id)).toBeNull()
+    } finally { database.close() }
+  })
+})

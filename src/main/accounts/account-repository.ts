@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { libraryTransaction } from '../database/library-transaction'
 import type { AccountCreateInput, AccountPatch, AccountRecord, AccountSnapshot, AccountType } from '../../shared/account'
 import type { SecretStore } from '../security/secret-store'
 import { CURRENT_ACCOUNT_SETTING_KEY, DEFAULT_LOCAL_ACCOUNT_ID, defaultGroupId } from '../database/migrations'
@@ -20,7 +21,7 @@ interface AccountRow {
 }
 
 export class AccountRepository {
-  constructor(private readonly database: DatabaseSync, private readonly secrets: SecretStore) {}
+  constructor(private readonly database: DatabaseSync, private readonly secrets: SecretStore, private readonly accountId?: number) {}
 
   snapshot(): AccountSnapshot {
     return { currentAccountId: this.currentId(), accounts: this.list() }
@@ -36,6 +37,7 @@ export class AccountRepository {
   }
 
   currentId(): number {
+    if (this.accountId !== undefined) return this.accountId
     const row = this.database.prepare('SELECT value FROM app_settings WHERE key = ?').get(CURRENT_ACCOUNT_SETTING_KEY) as { value:string } | undefined
     const id = Number(row?.value ?? DEFAULT_LOCAL_ACCOUNT_ID)
     if (Number.isSafeInteger(id) && id > 0 && this.get(id)) return id
@@ -139,11 +141,17 @@ export class AccountRepository {
     if (accounts.length <= 1) throw new Error('OrigRead 至少需要保留一个账户')
     const account = this.get(id)
     if (!account) throw new Error('账户不存在')
-    this.database.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+    libraryTransaction(this.database, () => {
+      this.database.prepare('DELETE FROM articles WHERE account_id = ?').run(id)
+      this.database.prepare('DELETE FROM feeds WHERE account_id = ?').run(id)
+      this.database.prepare('UPDATE groups SET parent_id = NULL WHERE account_id = ?').run(id)
+      this.database.prepare('DELETE FROM groups WHERE account_id = ?').run(id)
+      this.database.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+      if (this.currentIdUnsafe() === id) this.switchTo(this.list()[0]!.id)
+    })
     this.secrets.delete(passwordKey(id))
     this.secrets.delete(clientCertificateKey(id))
     this.secrets.delete(clientCertificatePassphraseKey(id))
-    if (this.currentIdUnsafe() === id) this.switchTo(this.list()[0]!.id)
     return account
   }
 
@@ -179,8 +187,10 @@ export class AccountRepository {
   }
 
   private toRecord(row: AccountRow): AccountRecord {
-    let blockList: string[] = []
-    try { const parsed=JSON.parse(row.sync_block_list);if(Array.isArray(parsed))blockList=parsed.map(String) } catch { blockList=[] }
+    const blockList: unknown = JSON.parse(row.sync_block_list)
+    if (!Array.isArray(blockList) || !blockList.every((item): item is string => typeof item === 'string')) {
+      throw new TypeError(`账户 ${row.id} 的 sync_block_list 已损坏`)
+    }
     return {
       id: row.id, name: row.name, type: row.type, updatedAt: row.updated_at,
       lastArticleId: row.last_article_id, syncIntervalMinutes: row.sync_interval_minutes,

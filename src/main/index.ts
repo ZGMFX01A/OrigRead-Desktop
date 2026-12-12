@@ -1,16 +1,26 @@
 import { SqliteConfigDocument } from './sources/config-document'
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, Notification, powerMonitor, shell, Tray, type IpcMainInvokeEvent } from 'electron'
+import { withShutdownTimeout } from './shutdown-timeout'
+import { redactErrorForBoundary, redactSensitiveText } from './security/sensitive-text'
+
+function formatIpcErrorMessage(error: unknown): string {
+  return redactSensitiveText(error instanceof Error ? error.message : String(error))
+}
+
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, Notification, powerMonitor, protocol, shell, Tray, type IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { IPC_CHANNELS, type AppInfo, type FeedSettingsPatch } from '../shared/contracts'
 import type { SyncEndpointInput, SyncPeerRegistration } from '../shared/sync-control'
 import { resolveBrandName } from '../shared/locale'
 import { DesktopDatabase } from './database/database'
 import { LibraryRepository } from './database/library-repository'
+import { parseArticleListArgs } from './database/article-list-args'
 import { SettingsRepository } from './database/settings-repository'
 import { normalizeDesktopSettingsPatch } from '../shared/settings'
+import { bindMainWindowChrome, mainWindowChromeOptions, type MainWindowChrome } from './window-chrome'
 import { RssSubscriptionService } from './sources/rss/rss-subscription-service'
 import { RssDiscoveryService } from './sources/rss/rss-discovery-service'
 import { BestIconFinder, extractIconDomain } from './sources/rss/best-icon-finder'
@@ -22,6 +32,7 @@ import { JsonArticleParser } from './sources/json/json-article-parser'
 import { JsonRuleRepository } from './sources/json/json-rule-repository'
 import { JsonSourceService } from './sources/json/json-source-service'
 import { JsonSubscriptionService } from './sources/json/json-subscription-service'
+import { JsonSourceRepairService } from './sources/json/json-source-repair-service'
 import { WebsiteRuleRepository } from './sources/website/website-rule-repository'
 import { WebsiteParsePreferenceRepository } from './sources/website/website-parse-preference-repository'
 import { WebsiteSourceService } from './sources/website/website-source-service'
@@ -83,12 +94,15 @@ import { SyncSnapshotPageWriter } from './sync/sync-snapshot-page-writer'
 import { SyncPagedSnapshotCapture } from './sync/sync-paged-snapshot-capture'
 import { DesktopSnapshotInstallService } from './sync/desktop-snapshot-install-service'
 import { DesktopSyncService } from './sync/desktop-sync-service'
-import { isAllowedRendererUrl } from './security/renderer-trust'
+import { isAllowedRendererUrl, isTrustedIpcSender, resolveRuntimeOverrides } from './security/renderer-trust'
+import { setE2eLoopbackFetchEnabled } from './network/safe-fetch'
 import { AiSettingsRepository } from './ai/ai-settings-repository'
 import { AiSummaryService } from './ai/ai-summary-service'
 import { TranslationSettingsRepository } from './translation/translation-settings-repository'
-import { TranslationService } from './translation/translation-service'
+import { TranslationService, validateTranslationTarget } from './translation/translation-service'
+import { registerTranslationIpc } from './translation/translation-ipc'
 import { ArticleFilterRepository } from './filter/article-filter-repository'
+import { WebDavService } from './backup/webdav-service'
 import { ConfigurationBackupService } from './backup/configuration-backup-service'
 import { OpmlService } from './import-export/opml-service'
 import { FeedDiscoveryCatalog } from './discovery/feed-discovery-catalog'
@@ -98,7 +112,7 @@ import type { AiGeneratedRuleKind, AiRuleGenerationOptions } from '../shared/ai-
 import type { TranslationProviderPatch, TranslationProviderType, TranslationSettingsPatch, TranslationTarget } from '../shared/translation'
 import type { ArticleFilterRuleType } from '../shared/filter-rules'
 import type { UpdateCheckResult } from '../shared/update'
-import { ReleaseUpdateService } from './update/release-update-service'
+import { ReleaseUpdateService, verifyDownloadedFileIntegrity } from './update/release-update-service'
 import { DESKTOP_BROWSER_USER_AGENT } from './network/user-agent-policy'
 import { AccountRepository } from './accounts/account-repository'
 import { RemoteAccountSyncService } from './accounts/remote-account-sync-service'
@@ -159,10 +173,12 @@ import { McpLocalClientManager, createSdkMcpLocalConnectorFactory } from './mcp/
 import { McpCombinedRuntime } from './mcp/mcp-combined-runtime'
 import type { McpLocalServerPatch, McpRemoteServerPatch } from '../shared/mcp'
 
-const isDevelopment = Boolean(process.env.ELECTRON_RENDERER_URL)
+const runtimeOverrides = resolveRuntimeOverrides(app.isPackaged, process.env)
+setE2eLoopbackFetchEnabled(runtimeOverrides.allowE2eLoopbackFetch)
+const isDevelopment = runtimeOverrides.isDevelopment
 const productionRendererUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).toString()
-if (process.env.ORIGREAD_E2E_USER_DATA_DIR) {
-  app.setPath('userData', process.env.ORIGREAD_E2E_USER_DATA_DIR)
+if (runtimeOverrides.e2eUserDataDir) {
+  app.setPath('userData', runtimeOverrides.e2eUserDataDir)
 }
 
 function validateOriginalNavigationAction(value: unknown): OriginalNavigationAction {
@@ -170,12 +186,13 @@ function validateOriginalNavigationAction(value: unknown): OriginalNavigationAct
   throw new TypeError('Unsupported original article navigation action')
 }
 let mainWindow: BrowserWindow | null = null
+let mainWindowChrome: MainWindowChrome | null = null
 let desktopDatabase: DesktopDatabase | null = null
 let libraryRepository: LibraryRepository | null = null
 let settingsRepository: SettingsRepository | null = null
 let releaseUpdateService: ReleaseUpdateService | null = null
 let lastUpdateCheck: UpdateCheckResult | null = null
-let lastDownloadedUpdatePath: string | null = null
+let lastDownloadedUpdate: { path: string; sha256: string; size: number } | null = null
 let readerFontRepository: ReaderFontRepository | null = null
 let rssSubscriptionService: RssSubscriptionService | null = null
 let rssHubSettingsRepository: RssHubSettingsRepository | null = null
@@ -183,6 +200,7 @@ let rssHubResolver: RssHubResolver | null = null
 let jsonRuleRepository: JsonRuleRepository | null = null
 let jsonSourceService: JsonSourceService | null = null
 let jsonSubscriptionService: JsonSubscriptionService | null = null
+let jsonSourceRepairService: JsonSourceRepairService | null = null
 let websiteRuleRepository: WebsiteRuleRepository | null = null
 let websitePreferenceRepository: WebsiteParsePreferenceRepository | null = null
 let websiteSourceService: WebsiteSourceService | null = null
@@ -208,12 +226,16 @@ let mcpLocalClientManager: McpLocalClientManager | null = null
 let mcpCombinedRuntime: McpCombinedRuntime | null = null
 let mcpToolCatalogService: McpToolCatalogService | null = null
 let mcpToolRuntimeBridge: McpToolRuntimeBridge | null = null
+let activeFullContentRequest: { articleId: string; requestId?: string; senderId: number; controller: AbortController } | null = null
 let activeAiSummaryRequest: { articleId: string; controller: AbortController } | null = null
 let translationSettingsRepository: TranslationSettingsRepository | null = null
 let translationService: TranslationService | null = null
-let activeTranslationRequest: { articleId: string; controller: AbortController } | null = null
+let activeTranslationRequest: { articleId: string; requestId?: string; senderId: number; controller: AbortController } | null = null
+let stopListTranslationRequests = (): void => {}
 let articleFilterRepository: ArticleFilterRepository | null = null
 let librarySyncMutations: DesktopLibrarySyncMutationCapture | null = null
+let webdavService: WebDavService | null = null
+let webdavStartupError = 'WebDAV service is not ready'
 let configurationBackupService: ConfigurationBackupService | null = null
 let opmlService: OpmlService | null = null
 let feedDiscoveryCatalog: FeedDiscoveryCatalog | null = null
@@ -328,6 +350,18 @@ function cleanupDeletedFeedSidecars(feedIds: Set<string>, accountId: number): vo
   }
   for (const feedId of feedIds) websitePreferenceRepository.delete(feedId)
 }
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'origread-font',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true
+    }
+  }
+])
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
@@ -362,8 +396,10 @@ function validateUrlInput(value: unknown): string {
 }
 
 function assertTrustedSender(event: IpcMainInvokeEvent): void {
-  const senderUrl = event.senderFrame?.url ?? ''
-  if (!isTrustedRendererUrl(senderUrl)) {
+  if (!isTrustedIpcSender(event, mainWindow?.webContents ?? null, {
+    developmentUrl: runtimeOverrides.rendererUrl,
+    productionUrl: productionRendererUrl
+  })) {
     throw new Error('Rejected IPC request from an untrusted renderer')
   }
 }
@@ -378,7 +414,7 @@ function showSaveDialog(options: Electron.SaveDialogOptions): Promise<Electron.S
 
 function isTrustedRendererUrl(url: string): boolean {
   return isAllowedRendererUrl(url, {
-    developmentUrl: isDevelopment ? process.env.ELECTRON_RENDERER_URL : null,
+    developmentUrl: isDevelopment ? runtimeOverrides.rendererUrl : null,
     productionUrl: productionRendererUrl
   })
 }
@@ -432,12 +468,15 @@ function createMainWindow(): BrowserWindow {
   const window = new BrowserWindow({
     width: 1440,
     height: 900,
+    // macOS CI has a small display; isolated E2E windows must honor requested test sizes.
+    enableLargerThanScreen: !app.isPackaged && Boolean(runtimeOverrides.e2eUserDataDir),
     minWidth: 960,
     minHeight: 640,
     show: false,
     title: localizedAppName(),
     backgroundColor: '#f5f5f7',
     icon: join(__dirname, '../../resources/icon.png'),
+    ...mainWindowChromeOptions(process.platform, settingsRepository?.current().theme ?? 'system', nativeTheme.shouldUseDarkColors),
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
       nodeIntegration: false,
@@ -448,6 +487,9 @@ function createMainWindow(): BrowserWindow {
     }
   })
   mainWindow = window
+  mainWindowChrome?.dispose()
+  const chrome = bindMainWindowChrome(window, nativeTheme, () => settingsRepository?.current().theme ?? 'system', process.platform)
+  mainWindowChrome = chrome
   // Renderer 本身加载本地 UI，但正文中的远程图片/媒体仍属于普通网页资源请求。
   // 统一使用 Desktop Chrome UA，避免这些子资源继续暴露 Electron 默认 UA。
   window.webContents.setUserAgent(DESKTOP_BROWSER_USER_AGENT)
@@ -470,6 +512,10 @@ function createMainWindow(): BrowserWindow {
     }
   })
 
+  window.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
+  window.webContents.on('will-redirect', (event, url) => {
+    if (!isTrustedRendererUrl(url)) event.preventDefault()
+  })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   const llmOwnerId = String(window.webContents.id)
   window.webContents.once('destroyed', () => {
@@ -497,12 +543,13 @@ function createMainWindow(): BrowserWindow {
   })
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null
+    if (mainWindowChrome === chrome) mainWindowChrome = null
     originalArticleViewController?.dispose()
     originalArticleViewController = null
   })
 
-  if (isDevelopment && process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  if (isDevelopment && runtimeOverrides.rendererUrl) {
+    void window.loadURL(runtimeOverrides.rendererUrl)
   } else {
     void window.loadFile(join(__dirname, '../renderer/index.html'))
   }
@@ -601,13 +648,11 @@ function registerIpcHandlers(): void {
     if (!libraryRepository) throw new Error('OrigRead database is not ready')
     return libraryRepository.listGroups()
   })
-  ipcMain.handle(IPC_CHANNELS.listArticles, (event, limit?: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.listArticles, (event, arg1?: unknown, arg2?: unknown) => {
     assertTrustedSender(event)
     if (!libraryRepository) throw new Error('OrigRead database is not ready')
-    if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit))) {
-      throw new TypeError('Article limit must be a finite number')
-    }
-    return libraryRepository.listArticles(limit === undefined ? 200 : limit)
+    const { limit, options } = parseArticleListArgs(arg1, arg2)
+    return libraryRepository.listArticleSummaries({ kind: 'all' }, limit === undefined ? 200 : limit, options)
   })
   ipcMain.handle(IPC_CHANNELS.getArticleById, (event, articleId: unknown) => {
     assertTrustedSender(event)
@@ -627,17 +672,35 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.listArticlesByFeed, (event, feedId: unknown) => {
     assertTrustedSender(event)
     if (!libraryRepository) throw new Error('OrigRead database is not ready')
-    return libraryRepository.listArticlesByFeed(validateId(feedId, 'feedId'))
+    return libraryRepository.listArticleSummaries({ kind: 'feed', id: validateId(feedId, 'feedId') })
   })
   ipcMain.handle(IPC_CHANNELS.listArticlesByGroup, (event, groupId: unknown) => {
     assertTrustedSender(event)
     if (!libraryRepository) throw new Error('OrigRead database is not ready')
-    return libraryRepository.listArticlesByGroup(validateId(groupId, 'groupId'))
+    return libraryRepository.listArticleSummaries({ kind: 'group', id: validateId(groupId, 'groupId') })
   })
   ipcMain.handle(IPC_CHANNELS.listFeedArticleStats, (event) => {
     assertTrustedSender(event)
     if (!libraryRepository) throw new Error('OrigRead database is not ready')
     return libraryRepository.listFeedArticleStats()
+  })
+  ipcMain.handle(IPC_CHANNELS.recordArticleOpened, (event, articleId: unknown) => {
+    assertTrustedSender(event)
+    if (!libraryRepository) throw new Error('OrigRead database is not ready')
+    libraryRepository.recordArticleOpened(validateId(articleId, 'articleId'))
+  })
+  ipcMain.handle(IPC_CHANNELS.listRecentArticles, (event, limit?: unknown) => {
+    assertTrustedSender(event)
+    if (!libraryRepository) throw new Error('OrigRead database is not ready')
+    if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit))) {
+      throw new TypeError('Recent articles limit must be a finite number')
+    }
+    return libraryRepository.listRecentArticles(limit)
+  })
+  ipcMain.handle(IPC_CHANNELS.clearReadingHistory, (event) => {
+    assertTrustedSender(event)
+    if (!libraryRepository) throw new Error('OrigRead database is not ready')
+    libraryRepository.clearReadingHistory()
   })
   ipcMain.handle(IPC_CHANNELS.setArticleUnread, async (event, articleId: unknown, unread: unknown) => {
     assertTrustedSender(event)
@@ -683,14 +746,20 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.switchAccount, (event, accountId: unknown) => {
     assertTrustedSender(event)
     if (!accountService) throw new Error('Account service is not ready')
-    const result = accountService.switchTo(validateAccountId(accountId))
+    const id = validateAccountId(accountId)
+    cancelAccountTasks()
+    const result = accountService.switchTo(id)
     periodicSyncScheduler?.reconfigure()
     return result
   })
   ipcMain.handle(IPC_CHANNELS.deleteAccount, (event, accountId: unknown) => {
     assertTrustedSender(event)
     if (!accountService) throw new Error('Account service is not ready')
-    const result = accountService.delete(validateAccountId(accountId))
+    const id = validateAccountId(accountId)
+    if (accountService.current().id === id) cancelAccountTasks()
+    const result = accountService.delete(id)
+    void translationService?.maintain().catch(error => console.warn('Translation cleanup failed', error))
+    event.sender.send(IPC_CHANNELS.translationChanged)
     periodicSyncScheduler?.reconfigure()
     return result
   })
@@ -703,6 +772,8 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event)
     if (!accountService) throw new Error('Account service is not ready')
     accountService.clearArticles(validateAccountId(accountId))
+    void translationService?.maintain().catch(error => console.warn('Translation cleanup failed', error))
+    event.sender.send(IPC_CHANNELS.translationChanged)
   })
   ipcMain.handle(IPC_CHANNELS.importAccountClientCertificate, async (event, accountId: unknown, passphrase: unknown) => {
     assertTrustedSender(event)
@@ -722,15 +793,27 @@ function registerIpcHandlers(): void {
     if (!accountRepository) throw new Error('Account repository is not ready')
     return accountRepository.clearClientCertificate(validateAccountId(accountId))
   })
-  ipcMain.handle(IPC_CHANNELS.addGroup, async (event, name: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.addGroup, async (event, name: unknown, parentId?: unknown) => {
     assertTrustedSender(event)
     if (!accountService || !libraryRepository) throw new Error('Account service is not ready')
     const normalizedName = validateText(name, 'groupName', 200).trim()
-    const groups = libraryRepository.listGroups()
-    if (!groups.some((group) => group.name === normalizedName)) {
-      await accountService.addGroup(normalizedName)
-    }
+    const normalizedParentId = normalizeOptionalId(parentId, 'parentId')
+    await accountService.addGroup(normalizedName, { parentId: normalizedParentId })
     return libraryRepository.listGroups()
+  })
+  ipcMain.handle(IPC_CHANNELS.renameGroup, async (event, groupId: unknown, name: unknown) => {
+    assertTrustedSender(event)
+    if (!accountService) throw new Error('Account service is not ready')
+    const validGroupId = validateId(groupId, 'groupId')
+    const normalizedName = validateText(name, 'groupName', 200).trim()
+    return accountService.renameGroup(validGroupId, normalizedName)
+  })
+  ipcMain.handle(IPC_CHANNELS.moveGroup, async (event, groupId: unknown, parentId?: unknown) => {
+    assertTrustedSender(event)
+    if (!accountService) throw new Error('Account service is not ready')
+    const validGroupId = validateId(groupId, 'groupId')
+    const normalizedParentId = normalizeOptionalId(parentId, 'parentId')
+    return accountService.moveGroup(validGroupId, normalizedParentId)
   })
   ipcMain.handle(IPC_CHANNELS.updateFeedSettings, async (event, feedId: unknown, patch: unknown) => {
     assertTrustedSender(event)
@@ -753,6 +836,8 @@ function registerIpcHandlers(): void {
     const id = validateId(feedId, 'feedId')
     if (!libraryRepository.getFeedById(id)) throw new Error('来源不存在')
     libraryRepository.deleteArticlesByFeed(id, false)
+    void translationService?.maintain().catch(error => console.warn('Translation cleanup failed', error))
+    event.sender.send(IPC_CHANNELS.translationChanged)
   })
   ipcMain.handle(IPC_CHANNELS.deleteFeed, async (event, feedId: unknown) => {
     assertTrustedSender(event)
@@ -764,6 +849,8 @@ function registerIpcHandlers(): void {
     if (!libraryRepository.getFeedById(id)) {
       cleanupDeletedFeedSidecars(new Set([id]), accountId)
     }
+    void translationService?.maintain().catch(error => console.warn('Translation cleanup failed', error))
+    event.sender.send(IPC_CHANNELS.translationChanged)
   })
   ipcMain.handle(IPC_CHANNELS.reloadFeedIcon, async (event, feedId: unknown) => {
     assertTrustedSender(event)
@@ -786,6 +873,7 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event)
     if (!settingsRepository) throw new Error('OrigRead settings are not ready')
     const next = settingsRepository.update(normalizeDesktopSettingsPatch(patch))
+    mainWindowChrome?.refresh()
     periodicSyncScheduler?.reconfigure()
     return next
   })
@@ -797,7 +885,7 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event)
     if (!releaseUpdateService) throw new Error('更新服务尚未初始化')
     if (language !== 'zh' && language !== 'en') throw new TypeError('language must be zh or en')
-    if (process.env.ORIGREAD_DISABLE_AUTO_UPDATE_CHECK === '1') {
+    if (runtimeOverrides.disableAutoUpdateCheck) {
       lastUpdateCheck = {
         status: 'unavailable',
         currentVersion: app.getVersion(),
@@ -823,9 +911,10 @@ function registerIpcHandlers(): void {
     if (typeof assetId !== 'number' || !Number.isSafeInteger(assetId)) throw new TypeError('assetId must be an integer')
     const asset = lastUpdateCheck?.release?.asset
     if (!asset || asset.id !== assetId) throw new Error('当前没有可下载的安装包，请重新检查更新')
+    lastDownloadedUpdate = null
     const safeName = asset.name.replace(/[<>:"/\\|?*]/g, '_')
-    const selected = process.env.ORIGREAD_E2E_DOWNLOAD_DIR
-      ? { canceled: false, filePath: join(process.env.ORIGREAD_E2E_DOWNLOAD_DIR, safeName) }
+    const selected = runtimeOverrides.e2eDownloadDir
+      ? { canceled: false, filePath: join(runtimeOverrides.e2eDownloadDir, safeName) }
       : await showSaveDialog({
           title: '下载 OrigRead Desktop 更新',
           defaultPath: join(app.getPath('downloads'), safeName),
@@ -833,17 +922,24 @@ function registerIpcHandlers(): void {
         })
     if (selected.canceled || !selected.filePath) return { cancelled: true, path: null, error: null }
     try {
-      await releaseUpdateService.downloadAsset(asset, selected.filePath, app.getLocale())
-      lastDownloadedUpdatePath = selected.filePath
+      const verified = await releaseUpdateService.downloadAsset(asset, selected.filePath, app.getLocale())
+      lastDownloadedUpdate = { path: selected.filePath, ...verified }
       return { cancelled: false, path: selected.filePath, error: null }
     } catch (error) {
-      return { cancelled: false, path: null, error: error instanceof Error ? error.message : String(error) }
+      return { cancelled: false, path: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.launchDownloadedUpdate, async (event) => {
     assertTrustedSender(event)
-    if (!lastDownloadedUpdatePath) throw new Error('当前没有已下载的安装包')
-    const error = await shell.openPath(lastDownloadedUpdatePath)
+    if (!lastDownloadedUpdate) throw new Error('当前没有已下载的安装包')
+    const downloaded = lastDownloadedUpdate
+    try {
+      await verifyDownloadedFileIntegrity(downloaded.path, downloaded.sha256, downloaded.size)
+    } catch (error) {
+      lastDownloadedUpdate = null
+      throw redactErrorForBoundary(error)
+    }
+    const error = await shell.openPath(downloaded.path)
     if (error) throw new Error(error)
   })
   ipcMain.handle(IPC_CHANNELS.listReaderFonts, (event) => {
@@ -863,7 +959,7 @@ function registerIpcHandlers(): void {
       if (selected.canceled || !selected.filePaths[0]) return { ok: false, cancelled: true, font: null, error: null }
       return { ok: true, cancelled: false, font: readerFontRepository.importFile(selected.filePaths[0]), error: null }
     } catch (error) {
-      return { ok: false, cancelled: false, font: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, cancelled: false, font: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.deleteReaderFont, (event, id: unknown) => {
@@ -932,7 +1028,7 @@ function registerIpcHandlers(): void {
       await rssHubResolver.testConnection(validateUrlInput(url))
       return { ok: true, error: null }
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.restoreDefaultRssHubSettings, (event) => {
@@ -1015,8 +1111,8 @@ function registerIpcHandlers(): void {
         ? await aiRuleGenerationService.generateWebsiteRule(sourceUrl, options, sendProgress)
         : await aiRuleGenerationService.generateJsonRule(sourceUrl, options, sendProgress)
     } catch (error) {
-      sendProgress('FAILED', 1, error instanceof Error ? error.message : String(error))
-      throw error
+      sendProgress('FAILED', 1, formatIpcErrorMessage(error))
+      throw redactErrorForBoundary(error)
     }
   })
   ipcMain.handle(IPC_CHANNELS.saveAiGeneratedRule, (event, previewId: unknown) => {
@@ -1041,10 +1137,10 @@ function registerIpcHandlers(): void {
         filters: [{ name: 'JSON', extensions: ['json'] }]
       })
       if (selected.canceled || !selected.filePath) return { ok:false,cancelled:true,path:null,error:null }
-      writeFileSync(selected.filePath, content, 'utf8')
+      await writeFile(selected.filePath, content, 'utf8')
       return { ok:true,cancelled:false,path:selected.filePath,error:null }
     } catch (error) {
-      return { ok:false,cancelled:false,path:null,error:error instanceof Error ? error.message : String(error) }
+      return { ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.inspectWebsiteStatic, async (event, url: unknown) => {
@@ -1108,7 +1204,7 @@ function registerIpcHandlers(): void {
       const result = await websiteSourceService.inspect(validateUrlInput(url))
       return { ok:true,articleCount:result.candidate.articles.length,error:null }
     } catch (error) {
-      return { ok:false,articleCount:0,error:error instanceof Error ? error.message : String(error) }
+      return { ok:false,articleCount:0,error:formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.discoverSource, async (event, url: unknown, requestId: unknown) => {
@@ -1159,6 +1255,22 @@ function registerIpcHandlers(): void {
     if (!jsonSubscriptionService) throw new Error('JSON subscription service is not ready')
     return jsonSubscriptionService.refresh(validateId(feedId, 'feedId'))
   })
+  // 来源修复仅接受已校验身份；主进程保留成功探测结果，确认时不信任界面提供的规则。
+  ipcMain.handle(IPC_CHANNELS.probeJsonSourceBinding, (event, feedId: unknown, url: unknown, requestId: unknown) => {
+    assertTrustedSender(event)
+    if (!jsonSourceRepairService) throw new Error('JSON source repair service is not ready')
+    return jsonSourceRepairService.probe({ feedId: validateId(feedId, 'feedId'), url: validateExternalHttpUrl(url), requestId: validateId(requestId, 'requestId') })
+  })
+  ipcMain.handle(IPC_CHANNELS.confirmJsonSourceBinding, (event, feedId: unknown, requestId: unknown, candidateId: unknown) => {
+    assertTrustedSender(event)
+    if (!jsonSourceRepairService) throw new Error('JSON source repair service is not ready')
+    return jsonSourceRepairService.confirm({ feedId: validateId(feedId, 'feedId'), requestId: validateId(requestId, 'requestId'), candidateId: validateId(candidateId, 'candidateId') })
+  })
+  ipcMain.handle(IPC_CHANNELS.cancelJsonSourceBindingProbe, (event, requestId: unknown) => {
+    assertTrustedSender(event)
+    if (!jsonSourceRepairService) throw new Error('JSON source repair service is not ready')
+    return jsonSourceRepairService.cancel(validateId(requestId, 'requestId'))
+  })
   ipcMain.handle(IPC_CHANNELS.refreshSource, async (event, feedId: unknown) => {
     assertTrustedSender(event)
     if (!accountService || !libraryRepository) throw new Error('Account service is not ready')
@@ -1172,6 +1284,16 @@ function registerIpcHandlers(): void {
     if (!sourceSyncService) throw new Error('Source sync service is not ready')
     return sourceSyncService.refreshSource(id)
   })
+  ipcMain.handle(IPC_CHANNELS.refreshGroup, async (event, groupId: unknown) => {
+    assertTrustedSender(event)
+    if (!accountService || !libraryRepository) throw new Error('Account service is not ready')
+    const id = validateId(groupId, 'groupId')
+    const currentAccount = accountService.current()
+    const groups = libraryRepository.listGroupsForAccount(currentAccount.id)
+    const exists = groups.some((item) => item.id === id)
+    if (!exists) throw new Error(`分组不存在或不属于当前账户：${id}`)
+    return accountService.refreshGroup(id)
+  })
   ipcMain.handle(IPC_CHANNELS.refreshAllSources, async (event) => {
     assertTrustedSender(event)
     if (periodicSyncScheduler) return periodicSyncScheduler.runNow('manual')
@@ -1183,6 +1305,11 @@ function registerIpcHandlers(): void {
     if (!periodicSyncScheduler) throw new Error('Periodic sync scheduler is not ready')
     return periodicSyncScheduler.currentState()
   })
+  ipcMain.handle(IPC_CHANNELS.getArticleSummaryById, (event, articleId: unknown) => {
+    assertTrustedSender(event)
+    if (!libraryRepository) throw new Error('Library repository is not ready')
+    return libraryRepository.getArticleSummaryById(validateId(articleId, 'articleId'))
+  })
   ipcMain.handle(IPC_CHANNELS.getReaderContent, (event, articleId: unknown, preferFull?: unknown) => {
     assertTrustedSender(event)
     if (!readerContentService) throw new Error('Reader content service is not ready')
@@ -1191,10 +1318,67 @@ function registerIpcHandlers(): void {
       preferFull === undefined ? true : validateBoolean(preferFull, 'preferFull')
     )
   })
-  ipcMain.handle(IPC_CHANNELS.fetchFullContent, async (event, articleId: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.fetchFullContent, async (event, articleId: unknown, requestId?: unknown) => {
     assertTrustedSender(event)
     if (!articleFullContentService) throw new Error('Full content service is not ready')
-    return articleFullContentService.readOrFetch(validateId(articleId, 'articleId'), true)
+    const validatedArticleId = validateId(articleId, 'articleId')
+    const validatedRequestId = requestId === undefined || requestId === null ? undefined : validateId(requestId, 'requestId')
+
+    if (activeFullContentRequest && activeFullContentRequest.senderId === event.sender.id) {
+      activeFullContentRequest.controller.abort()
+      activeFullContentRequest = null
+    }
+
+    const controller = new AbortController()
+    const request = {
+      articleId: validatedArticleId,
+      requestId: validatedRequestId,
+      senderId: event.sender.id,
+      controller
+    }
+    activeFullContentRequest = request
+
+    const onSenderDestroyed = (): void => {
+      controller.abort()
+      if (activeFullContentRequest === request) {
+        activeFullContentRequest = null
+      }
+    }
+    if (event.sender.isDestroyed()) {
+      controller.abort()
+      if (activeFullContentRequest === request) {
+        activeFullContentRequest = null
+      }
+      throw new Error('Sender is destroyed')
+    }
+    event.sender.once('destroyed', onSenderDestroyed)
+
+    try {
+      return await articleFullContentService.readOrFetch(validatedArticleId, true, controller.signal)
+    } finally {
+      if (!event.sender.isDestroyed()) {
+        event.sender.removeListener('destroyed', onSenderDestroyed)
+      }
+      if (activeFullContentRequest === request) {
+        activeFullContentRequest = null
+      }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.cancelFullContent, (event, articleId: unknown, requestId?: unknown) => {
+    assertTrustedSender(event)
+    const validatedArticleId = validateId(articleId, 'articleId')
+    const active = activeFullContentRequest
+    if (!active || active.articleId !== validatedArticleId || active.senderId !== event.sender.id) {
+      return false
+    }
+    if (requestId !== undefined && requestId !== null && active.requestId !== undefined && active.requestId !== null) {
+      if (active.requestId !== validateId(requestId, 'requestId')) {
+        return false
+      }
+    }
+    active.controller.abort()
+    activeFullContentRequest = null
+    return true
   })
   ipcMain.handle(IPC_CHANNELS.getAiSettings, (event) => {
     assertTrustedSender(event); if (!aiSettingsRepository) throw new Error('AI settings are not ready'); return aiSettingsRepository.current()
@@ -1226,7 +1410,7 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event); if (!aiSummaryService) throw new Error('AI service is not ready'); return aiSummaryService.refreshModels(validateId(providerId, 'providerId'), draftApiKey === undefined ? undefined : validateOptionalText(draftApiKey, 'apiKey', 16_384))
   })
   ipcMain.handle(IPC_CHANNELS.testAiProvider, async (event, providerId: unknown) => {
-    assertTrustedSender(event); if (!aiSummaryService) throw new Error('AI service is not ready'); try { await aiSummaryService.testProvider(validateId(providerId, 'providerId')); return { ok:true,error:null } } catch(error) { return { ok:false,error:error instanceof Error?error.message:String(error) } }
+    assertTrustedSender(event); if (!aiSummaryService) throw new Error('AI service is not ready'); try { await aiSummaryService.testProvider(validateId(providerId, 'providerId')); return { ok:true,error:null } } catch(error) { return { ok:false,error:formatIpcErrorMessage(error) } }
   })
   ipcMain.handle(IPC_CHANNELS.getWebSearchSettings, (event) => {
     assertTrustedSender(event)
@@ -1264,7 +1448,7 @@ function registerIpcHandlers(): void {
     try {
       return { ok: true, result: await webSearchService.checkHealth(validateId(providerId, 'providerId')), error: null }
     } catch (error) {
-      return { ok: false, result: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, result: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.getMcpRemoteSettings, (event) => {
@@ -1312,7 +1496,7 @@ function registerIpcHandlers(): void {
     try {
       return { ok: true, result: await mcpRemoteClientManager.checkHealth(validateId(serverId, 'serverId')), error: null }
     } catch (error) {
-      return { ok: false, result: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, result: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.connectMcpRemoteServer, async (event, serverId: unknown) => {
@@ -1379,7 +1563,7 @@ function registerIpcHandlers(): void {
     try {
       return { ok: true, result: await mcpLocalClientManager.checkHealth(validateId(serverId, 'serverId')), error: null }
     } catch (error) {
-      return { ok: false, result: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, result: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.connectMcpLocalServer, async (event, serverId: unknown) => {
@@ -1490,7 +1674,7 @@ function registerIpcHandlers(): void {
         replaced: false,
         skillId: null,
         snapshot: toLlmSkillManagementSnapshot(llmSkillRepository.current()),
-        error: error instanceof Error ? error.message : String(error)
+        error: formatIpcErrorMessage(error)
       }
     }
   })
@@ -1514,7 +1698,7 @@ function registerIpcHandlers(): void {
         replaced: false,
         skillId: null,
         snapshot: toLlmSkillManagementSnapshot(llmSkillRepository.current()),
-        error: error instanceof Error ? error.message : String(error)
+        error: formatIpcErrorMessage(error)
       }
     }
   })
@@ -1731,6 +1915,7 @@ function registerIpcHandlers(): void {
     if (!llmChatRepository || !llmExecutionService) throw new Error('LLM runtime is not ready')
     const value = validateLlmStartExecutionRequest(request)
     if (llmExecutionRegistry.get(value.requestId)) throw new Error('LLM requestId 已存在')
+    if (llmExecutionRegistry.hasActiveConversation(value.conversationId)) throw new Error('当前会话已有正在进行的请求')
     const conversation = llmChatRepository.getConversation(value.conversationId)
     if (!conversation) throw new Error('会话不存在')
     const context = buildMainLlmArticleContext(conversation)
@@ -1754,6 +1939,12 @@ function registerIpcHandlers(): void {
         item.evidenceBlocks = [{ stableLocatorKey: block.stableLocatorKey, content: block.content }]
         context.evidenceGroups.push({ contextId: item.id, blocks: [block] })
       }
+    }
+    if (value.manualToolContextIds && value.manualToolContextIds.length > 0) {
+      if (!manualToolContextService) throw new Error('Manual MCP Tool context runtime is not ready')
+      const manual = manualToolContextService.consume(value.conversationId, value.manualToolContextIds)
+      context.contextItems.push(...manual.contextItems)
+      context.evidenceGroups.push(...manual.evidenceGroups)
     }
     const assistant = value.regenerateAssistantMessageId
       ? llmChatRepository.appendRegeneratedAssistant(
@@ -1797,12 +1988,7 @@ function registerIpcHandlers(): void {
         executionProfile.skillId = llmSkillRepository.boundSkill('ARTICLE_ANALYSIS')?.id ?? null
       }
     }
-    if (value.manualToolContextIds && value.manualToolContextIds.length > 0) {
-      if (!manualToolContextService) throw new Error('Manual MCP Tool context runtime is not ready')
-      const manual = manualToolContextService.consume(value.conversationId, value.manualToolContextIds)
-      context.contextItems.push(...manual.contextItems)
-      context.evidenceGroups.push(...manual.evidenceGroups)
-    }
+    let nextExecutionSequence = 0
     void llmExecutionService.execute({
       ...identity,
       ownerId,
@@ -1811,8 +1997,22 @@ function registerIpcHandlers(): void {
       evidenceGroups: context.evidenceGroups,
       ...(webSearch ? { webSearch } : {})
     }, (executionEvent) => {
+      nextExecutionSequence = executionEvent.sequence + 1
       if (!event.sender.isDestroyed()) event.sender.send(IPC_CHANNELS.llmExecutionEvent, executionEvent)
-    }).catch(() => undefined)
+    }).catch((error) => {
+      console.error('[LLM] Execution failed outside terminal handling', error)
+      try {
+        llmExecutionRegistry.finish(identity.requestId)
+        if (!event.sender.isDestroyed()) {
+          event.sender.send(IPC_CHANNELS.llmExecutionEvent, {
+            ...identity, type: 'ERROR', sequence: nextExecutionSequence, emittedAt: Date.now(),
+            error: { code: 'INTERNAL_ERROR', message: 'LLM 请求失败', retryable: false }
+          })
+        }
+      } catch (cleanupError) {
+        console.error('[LLM] Failed to clean up or report execution failure', cleanupError)
+      }
+    })
     return identity
   })
   ipcMain.handle(IPC_CHANNELS.cancelLlmExecution, (event, requestId: unknown) => {
@@ -1823,6 +2023,7 @@ function registerIpcHandlers(): void {
       cancelled: llmExecutionRegistry.cancelOwned(id, String(event.sender.id))
     }
   })
+  stopListTranslationRequests = registerTranslationIpc(ipcMain, () => translationService, assertTrustedSender)
   ipcMain.handle(IPC_CHANNELS.getTranslationSettings, (event) => {
     assertTrustedSender(event); if (!translationSettingsRepository) throw new Error('Translation settings are not ready'); return translationSettingsRepository.current()
   })
@@ -1832,13 +2033,19 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.updateTranslationSettings, (event, patch: unknown) => {
     assertTrustedSender(event); if (!translationSettingsRepository) throw new Error('Translation settings are not ready')
     const value = validateRecord(patch, 'translation settings patch') as TranslationSettingsPatch; let result=translationSettingsRepository.current()
-    if(value.defaultTarget!==undefined) result=translationSettingsRepository.setDefaultTarget(validateRecord(value.defaultTarget,'translation target') as unknown as TranslationTarget)
+    if(value.defaultTarget!==undefined) result=translationSettingsRepository.setDefaultTarget(validateTranslationTarget(value.defaultTarget))
     if(value.targetLanguage!==undefined) result=translationSettingsRepository.setTargetLanguage(validateText(value.targetLanguage,'targetLanguage',64))
     if(value.displayMode!==undefined) result=translationSettingsRepository.setDisplayMode(value.displayMode)
+    if(value.targetLanguage!==undefined || value.defaultTarget!==undefined) { activeTranslationRequest?.controller.abort(); stopListTranslationRequests() }
+    event.sender.send(IPC_CHANNELS.translationChanged)
     return result
   })
   ipcMain.handle(IPC_CHANNELS.updateTranslationProvider, (event, patch: unknown) => {
-    assertTrustedSender(event); if(!translationSettingsRepository)throw new Error('Translation settings are not ready');return translationSettingsRepository.updateProvider(validateRecord(patch,'translation provider patch') as unknown as TranslationProviderPatch)
+    assertTrustedSender(event); if(!translationSettingsRepository)throw new Error('Translation settings are not ready')
+    const result = translationSettingsRepository.updateProvider(validateRecord(patch,'translation provider patch') as unknown as TranslationProviderPatch)
+    activeTranslationRequest?.controller.abort(); stopListTranslationRequests()
+    event.sender.send(IPC_CHANNELS.translationChanged)
+    return result
   })
   ipcMain.handle(IPC_CHANNELS.testTranslationProvider, async (event, type: unknown) => {
     assertTrustedSender(event); if(!translationService)throw new Error('Translation service is not ready');return translationService.testProvider(validateTranslationProviderType(type))
@@ -1846,17 +2053,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.getDeepLUsage, async (event) => {
     assertTrustedSender(event); if(!translationService)throw new Error('Translation service is not ready');return translationService.getDeepLUsage()
   })
-  ipcMain.handle(IPC_CHANNELS.translateArticle, async (event, articleId: unknown, target?: unknown, forceRefresh?: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.translateArticle, async (event, articleId: unknown, target?: unknown, forceRefresh?: unknown, requestId?: unknown) => {
     assertTrustedSender(event)
     if(!translationService)throw new Error('Translation service is not ready')
     const validatedArticleId=validateId(articleId,'articleId')
     activeTranslationRequest?.controller.abort()
-    const request={articleId:validatedArticleId,controller:new AbortController()}
+    const request={articleId:validatedArticleId,requestId:requestId===undefined?undefined:validateId(requestId,'requestId'),senderId:event.sender.id,controller:new AbortController()}
     activeTranslationRequest=request
     try{
       return await translationService.translateArticle(
         validatedArticleId,
-        target===undefined?undefined:validateRecord(target,'translation target') as unknown as TranslationTarget,
+        target===undefined?undefined:validateTranslationTarget(target),
         forceRefresh===undefined?false:validateBoolean(forceRefresh,'forceRefresh'),
         request.controller.signal
       )
@@ -1864,11 +2071,12 @@ function registerIpcHandlers(): void {
       if(activeTranslationRequest===request)activeTranslationRequest=null
     }
   })
-  ipcMain.handle(IPC_CHANNELS.stopTranslation, (event, articleId: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.stopTranslation, (event, articleId: unknown, requestId?: unknown) => {
     assertTrustedSender(event)
     const validatedArticleId=validateId(articleId,'articleId')
     const active=activeTranslationRequest
-    if(!active||active.articleId!==validatedArticleId)return false
+    if(!active||active.articleId!==validatedArticleId||active.senderId!==event.sender.id)return false
+    if(requestId!==undefined&&active.requestId!==validateId(requestId,'requestId'))return false
     active.controller.abort()
     activeTranslationRequest=null
     return true
@@ -1897,10 +2105,12 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.setWebsiteSourceDynamicRendering, (event, feedId: unknown, enabled: unknown) => {
     assertTrustedSender(event);const id=validateId(feedId,'feedId');if(!websitePreferenceRepository)throw new Error('Website preferences are not ready');captureWebsiteParsePreferenceMutation(id,()=>websitePreferenceRepository!.setDynamicRenderingEnabled(id,validateBoolean(enabled,'enabled')));return websiteSourceRuleSettings(id)!
   })
+  // 用户文档使用异步文件 I/O，主进程仍可处理其它 IPC；读写关闭完成后才报告成功。
   ipcMain.handle(IPC_CHANNELS.importOpml, async (event) => {
     assertTrustedSender(event)
     if (!opmlService || !accountService) throw new Error('OPML/account service is not ready')
-    if (accountService.current().type !== 'local') {
+    const targetAccount = accountService.current()
+    if (targetAccount.type !== 'local') {
       return { ok: false, cancelled: false, path: null, error: '当前远端账户不支持从客户端导入 OPML；请在服务端管理订阅，或切换到 Local 账户。' }
     }
     try {
@@ -1911,7 +2121,10 @@ function registerIpcHandlers(): void {
       })
       if (selected.canceled || !selected.filePaths[0]) return { ok: false, cancelled: true, path: null, error: null }
       const path = selected.filePaths[0]
-      const importResult = opmlService.importFromString(readFileSync(path, 'utf8'))
+      const content = await readFile(path, 'utf8')
+      // 文档读取期间允许其它 IPC；账户变更后不能把原账户导入写入新账户。
+      if (accountService.current().id !== targetAccount.id) throw new Error('账户已切换，请重新导入 OPML')
+      const importResult = opmlService.importFromString(content)
       try {
         if (periodicSyncScheduler) await periodicSyncScheduler.runNow('manual')
         else if (sourceSyncService) await sourceSyncService.refreshAllSources()
@@ -1920,7 +2133,7 @@ function registerIpcHandlers(): void {
       }
       return { ok: true, cancelled: false, path, importResult, error: null }
     } catch (error) {
-      return { ok: false, cancelled: false, path: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, cancelled: false, path: null, error: formatIpcErrorMessage(error) }
     }
   })
   ipcMain.handle(IPC_CHANNELS.exportOpml, async (event, attachInfo?: unknown) => {
@@ -1935,29 +2148,44 @@ function registerIpcHandlers(): void {
         filters: [{ name: 'OPML', extensions: ['opml'] }]
       })
       if (selected.canceled || !selected.filePath) return { ok: false, cancelled: true, path: null, error: null }
-      writeFileSync(selected.filePath, content, 'utf8')
+      await writeFile(selected.filePath, content, 'utf8')
       return { ok: true, cancelled: false, path: selected.filePath, error: null }
     } catch (error) {
-      return { ok: false, cancelled: false, path: null, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, cancelled: false, path: null, error: formatIpcErrorMessage(error) }
     }
   })
+  async function refreshAfterRestore() {
+    mainWindowChrome?.refresh()
+    await Promise.allSettled([mcpRemoteClientManager?.disconnectAll(),mcpLocalClientManager?.disconnectAll()])
+    mcpToolCatalogService?.invalidateAll()
+    mcpToolRuntimeBridge?.sync()
+    periodicSyncScheduler?.reconfigure()
+  }
+  ipcMain.handle(IPC_CHANNELS.webdav, async (event, action: import('../shared/webdav').DavAction) => {
+    assertTrustedSender(event)
+    if (!webdavService) throw new Error(webdavStartupError)
+    const result = await webdavService.run(action)
+    if (result.restored) await refreshAfterRestore()
+    return result
+  })
   ipcMain.handle(IPC_CHANNELS.exportConfigurationBackup, async (event, password?: unknown) => {
-    assertTrustedSender(event);if(!configurationBackupService)throw new Error('Backup service is not ready');try{const content=configurationBackupService.exportBackup(password===undefined?'':validateOptionalText(password,'password',1_024));const selected=await showSaveDialog({title:'导出 OrigRead 配置备份',defaultPath:`OrigRead-Configuration-${new Date().toISOString().slice(0,10)}.json`,filters:[{name:'OrigRead JSON Backup',extensions:['json']}]});if(selected.canceled||!selected.filePath)return{ok:false,cancelled:true,path:null,error:null};writeFileSync(selected.filePath,content,'utf8');return{ok:true,cancelled:false,path:selected.filePath,error:null}}catch(error){return{ok:false,cancelled:false,path:null,error:error instanceof Error?error.message:String(error)}}
+    assertTrustedSender(event);if(!configurationBackupService)throw new Error('Backup service is not ready');try{const content=await configurationBackupService.exportBackup(password===undefined?'':validateOptionalText(password,'password',1_024));const selected=await showSaveDialog({title:'导出 OrigRead 配置备份',defaultPath:`OrigRead-Configuration-${new Date().toISOString().slice(0,10)}.json`,filters:[{name:'OrigRead JSON Backup',extensions:['json']}]});if(selected.canceled||!selected.filePath)return{ok:false,cancelled:true,path:null,error:null};await writeFile(selected.filePath,content,'utf8');return{ok:true,cancelled:false,path:selected.filePath,error:null}}catch(error){return{ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error)}}
   })
   ipcMain.handle(IPC_CHANNELS.restoreConfigurationBackup, async (event, password?: unknown) => {
     assertTrustedSender(event)
-    if(!configurationBackupService)throw new Error('Backup service is not ready')
+    if(!configurationBackupService || !accountService)throw new Error('Backup/account service is not ready')
+    const targetAccountId = accountService.current().id
     try{
       const selected=await showOpenDialog({title:'恢复 OrigRead 配置备份',properties:['openFile'],filters:[{name:'OrigRead JSON Backup',extensions:['json']}]})
       if(selected.canceled||!selected.filePaths[0])return{ok:false,cancelled:true,path:null,error:null}
       const path=selected.filePaths[0]
-      const restoreResult=configurationBackupService.restoreBackup(readFileSync(path,'utf8'),password===undefined?'':validateOptionalText(password,'password',1_024))
-      await Promise.allSettled([mcpRemoteClientManager?.disconnectAll(),mcpLocalClientManager?.disconnectAll()])
-      mcpToolCatalogService?.invalidateAll()
-      mcpToolRuntimeBridge?.sync()
-      periodicSyncScheduler?.reconfigure()
+      const content = await readFile(path,'utf8')
+      // 恢复的来源和账户配置必须仍属于开始操作时的目标账户。
+      if (accountService.current().id !== targetAccountId) throw new Error('账户已切换，请重新恢复配置')
+      const restoreResult=await configurationBackupService.restoreBackup(content,password===undefined?'':validateOptionalText(password,'password',1_024))
+      await refreshAfterRestore()
       return{ok:true,cancelled:false,path,restoreResult,error:null}
-    }catch(error){return{ok:false,cancelled:false,path:null,error:error instanceof Error?error.message:String(error)}}
+    }catch(error){return{ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error)}}
   })
   ipcMain.handle(IPC_CHANNELS.importRuleFile, async (event, kind: unknown) => {
     assertTrustedSender(event)
@@ -1971,7 +2199,7 @@ function registerIpcHandlers(): void {
       if (selected.canceled || !selected.filePaths[0]) {
         return { ok: false, cancelled: true, count: 0, error: null }
       }
-      const content = readFileSync(selected.filePaths[0], 'utf8')
+      const content = await readFile(selected.filePaths[0], 'utf8')
       const count = ruleKind === 'website'
         ? captureWebsiteRuleMutation(() => websiteRuleRepository!.importRules(content))
         : ruleKind === 'json'
@@ -1983,12 +2211,12 @@ function registerIpcHandlers(): void {
         ok: false,
         cancelled: false,
         count: 0,
-        error: error instanceof Error ? error.message : String(error)
+        error: formatIpcErrorMessage(error)
       }
     }
   })
   ipcMain.handle(IPC_CHANNELS.exportRuleFile, async (event, kind: unknown) => {
-    assertTrustedSender(event);const ruleKind=validateRuleKind(kind);try{const content=ruleKind==='website'?websiteRuleRepository!.exportRules():ruleKind==='json'?jsonRuleRepository!.exportRules():articleFilterRepository!.exportRules();const selected=await showSaveDialog({title:'导出 OrigRead 规则',defaultPath:`OrigRead-${ruleKind}-rules.json`,filters:[{name:'JSON',extensions:['json']}]});if(selected.canceled||!selected.filePath)return{ok:false,cancelled:true,path:null,error:null};writeFileSync(selected.filePath,content,'utf8');return{ok:true,cancelled:false,path:selected.filePath,error:null}}catch(error){return{ok:false,cancelled:false,path:null,error:error instanceof Error?error.message:String(error)}}
+    assertTrustedSender(event);const ruleKind=validateRuleKind(kind);try{const content=ruleKind==='website'?websiteRuleRepository!.exportRules():ruleKind==='json'?jsonRuleRepository!.exportRules():articleFilterRepository!.exportRules();const selected=await showSaveDialog({title:'导出 OrigRead 规则',defaultPath:`OrigRead-${ruleKind}-rules.json`,filters:[{name:'JSON',extensions:['json']}]});if(selected.canceled||!selected.filePath)return{ok:false,cancelled:true,path:null,error:null};await writeFile(selected.filePath,content,'utf8');return{ok:true,cancelled:false,path:selected.filePath,error:null}}catch(error){return{ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error)}}
   })
   ipcMain.handle(IPC_CHANNELS.openOriginalArticle, (event, url: unknown, bounds: unknown) => {
     assertTrustedSender(event)
@@ -2137,6 +2365,19 @@ function validateId(value: unknown, field: string): string {
     throw new TypeError(`${field} must be a non-empty string`)
   }
   return value
+}
+
+function normalizeOptionalId(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string') {
+    throw new TypeError(`${field} must be a string or null`)
+  }
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (trimmed.length > 512) {
+    throw new TypeError(`${field} must not exceed 512 characters`)
+  }
+  return trimmed
 }
 
 function validateOptionalText(value: unknown, field: string, maxLength: number): string {
@@ -2710,9 +2951,36 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   settingsRepository = new SettingsRepository(desktopDatabase.connection)
   releaseUpdateService = new ReleaseUpdateService(
     (input, init) => net.fetch(input, init),
-    process.env.ORIGREAD_UPDATE_API_BASE || 'https://api.github.com'
+    runtimeOverrides.updateApiBase
   )
-  readerFontRepository = new ReaderFontRepository(join(userDataPath, 'reader-fonts'))
+  readerFontRepository = new ReaderFontRepository(join(app.getPath('userData'), 'reader-fonts'))
+  protocol.handle('origread-font', async (request: Request) => {
+    try {
+      const url = new URL(request.url)
+      if (url.hostname !== 'custom') {
+        return new Response('Forbidden host', { status: 403 })
+      }
+      let fontId: string
+      try {
+        fontId = decodeURIComponent(url.pathname.replace(/^\//, '').trim())
+      } catch {
+        return new Response('Invalid font path', { status: 400 })
+      }
+      if (!fontId || !readerFontRepository) {
+        return new Response('Not found', { status: 404 })
+      }
+      const resolved = readerFontRepository.resolveFontFilePath(fontId)
+      if (!resolved) {
+        return new Response('Font not found', { status: 404 })
+      }
+      const response = await net.fetch(pathToFileURL(resolved.filePath).toString())
+      const headers = new Headers(response.headers)
+      headers.set('Content-Type', resolved.mime)
+      return new Response(response.body, { status: response.status, headers })
+    } catch {
+      return new Response('Internal error', { status: 500 })
+    }
+  })
   accountRepository = new AccountRepository(desktopDatabase.connection, secretStore)
   const legacySettings = settingsRepository.current()
   accountRepository.migrateLegacySyncSettings(legacySettings.syncIntervalMinutes, legacySettings.syncOnStart)
@@ -2730,6 +2998,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       (server) => mcpRemoteRepository!.runtimeAuth(server.id),
       (server) => createMcpOAuthProviderSession({
         serverId: server.id,
+        serverUrl: server.url,
         clientName: 'OrigRead Desktop',
         secrets: secretStore,
         openExternal: (url) => shell.openExternal(validateExternalHttpUrl(url))
@@ -2779,11 +3048,13 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     webSearchRouter
   )
   translationSettingsRepository = new TranslationSettingsRepository(desktopDatabase.connection, secretStore, systemLanguage)
-  articleFilterRepository = new ArticleFilterRepository(join(app.getPath('userData'), 'article-filter-rules.json'), desktopDatabase.connection)
+  const configurationChanged = () => webdavService?.configurationChanged()
+  articleFilterRepository = new ArticleFilterRepository(join(app.getPath('userData'), 'article-filter-rules.json'), desktopDatabase.connection, configurationChanged)
+  feedDiscoveryCatalog = new FeedDiscoveryCatalog()
   rssHubSettingsRepository = new RssHubSettingsRepository(desktopDatabase.connection)
-  jsonRuleRepository = new JsonRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'json-source-rules.json') }))
-  websiteRuleRepository = new WebsiteRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-rules.json') }))
-  websitePreferenceRepository = new WebsiteParsePreferenceRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-parse-preferences.json') }))
+  jsonRuleRepository = new JsonRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'json-source-rules.json') }), configurationChanged)
+  websiteRuleRepository = new WebsiteRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-rules.json') }), configurationChanged)
+  websitePreferenceRepository = new WebsiteParsePreferenceRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-parse-preferences.json') }), configurationChanged)
   const syncStateRepository = new SyncStateRepository(desktopDatabase.connection)
   const syncOperationBuilder = new DesktopOperationBuilder(syncRuntimeRepository)
   const syncSigningKeys = new DesktopSyncDeviceSigningKeyStore(
@@ -3006,17 +3277,16 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   rssSubscriptionService = new RssSubscriptionService(
     libraryRepository,
     new RssDiscoveryService(),
-    rssHubResolver,
-    articleFilterRepository
+    { resolver: rssHubResolver, articleFilters: articleFilterRepository }
   )
   jsonSourceService = new JsonSourceService(jsonRuleRepository, new JsonArticleParser())
   jsonSubscriptionService = new JsonSubscriptionService(libraryRepository, jsonSourceService, articleFilterRepository)
+  jsonSourceRepairService = new JsonSourceRepairService(libraryRepository, jsonSourceService, jsonSubscriptionService)
   const dynamicWebsiteRenderer = new ElectronDynamicWebsiteRenderer()
   websiteSourceService = new WebsiteSourceService(
     websiteRuleRepository,
     websitePreferenceRepository,
-    undefined,
-    dynamicWebsiteRenderer
+    { dynamicRenderer: dynamicWebsiteRenderer }
   )
   const contentExtractionService = new ContentExtractionService([
     new WeChatArticleContentExtractor(),
@@ -3057,17 +3327,36 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     new OpenAiCompatibleProvider(),
     llmTaskPromptCustomizer
   )
-  configurationBackupService = new ConfigurationBackupService(
-    app.getVersion(), libraryRepository, settingsRepository, websiteRuleRepository, jsonRuleRepository,
-    articleFilterRepository, websitePreferenceRepository, rssHubSettingsRepository, translationSettingsRepository, aiSettingsRepository,
-    accountRepository, llmSkillRepository, llmQuickMessageRepository, llmCustomizationSettingsRepository, webSearchRepository,
-    mcpRemoteRepository, mcpLocalRepository, desktopDatabase.connection, secretStore, librarySyncMutations
-  )
+  translationService.startMaintenance()
+  const connection = desktopDatabase.connection
+  const backupDependencies = [
+    settingsRepository, websiteRuleRepository, jsonRuleRepository, articleFilterRepository,
+    websitePreferenceRepository, rssHubSettingsRepository, translationSettingsRepository, aiSettingsRepository
+  ] as const
+  const backupMutations = librarySyncMutations
+  const extensions = [
+    llmSkillRepository, llmQuickMessageRepository, llmCustomizationSettingsRepository, webSearchRepository,
+    mcpRemoteRepository, mcpLocalRepository, connection, secretStore, librarySyncMutations
+  ] as const
+  const makeBackup = (library: LibraryRepository, accounts: AccountRepository) =>
+    new ConfigurationBackupService(app.getVersion(), library, ...backupDependencies, accounts, ...extensions)
+  configurationBackupService = makeBackup(libraryRepository, accountRepository)
+  try {
+    webdavService = new WebDavService(
+      app.getPath('userData'), connection, secretStore, accountRepository,
+      id => makeBackup(new LibraryRepository(connection, backupMutations, id), new AccountRepository(connection, secretStore, id)),
+      () => net.isOnline(), {
+        changed: settings => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.webdavChanged, settings)
+        }
+      }
+    )
+  } catch (error) {
+    webdavStartupError = formatIpcErrorMessage(error)
+  }
   sourceSyncService = new SourceSyncService(
     libraryRepository,
-    rssSubscriptionService,
-    jsonSubscriptionService,
-    websiteSubscriptionService,
+    { rss: rssSubscriptionService, json: jsonSubscriptionService, website: websiteSubscriptionService },
     (feed, articles) => {
       if (!Notification.isSupported() || articles.length === 0) return
       const first = articles[0]!
@@ -3085,24 +3374,18 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     }
   )
   const remoteAccountSyncService = new RemoteAccountSyncService(accountRepository, libraryRepository)
-  accountService = new DesktopAccountService(
-    accountRepository,
-    libraryRepository,
-    remoteAccountSyncService,
-    sourceSyncService,
-    syncRuntimeCoordinator
-  )
+  accountService = new DesktopAccountService(accountRepository, libraryRepository, { remote: remoteAccountSyncService, localSync: sourceSyncService, syncRuntime: syncRuntimeCoordinator })
   sourceDiscoveryService = new SourceDiscoveryService(
-    new RssDiscoveryService(),
-    rssSubscriptionService,
-    rssHubResolver,
-    rssHubSubscriptionService,
-    jsonSourceService,
-    jsonSubscriptionService,
-    websiteSourceService,
-    websiteSubscriptionService,
-    accountService,
-    feedDiscoveryCatalog
+    { rssDiscovery: new RssDiscoveryService(),
+      rssSubscription: rssSubscriptionService,
+      rssHubResolver: rssHubResolver,
+      rssHubSubscription: rssHubSubscriptionService,
+      jsonSource: jsonSourceService,
+      jsonSubscription: jsonSubscriptionService,
+      websiteSource: websiteSourceService,
+      websiteSubscription: websiteSubscriptionService,
+      accountCoordinator: accountService,
+      feedDiscoveryCatalog: feedDiscoveryCatalog }
   )
   periodicSyncScheduler = new PeriodicSyncScheduler(
     new AccountSyncSettingsProvider(accountRepository),
@@ -3115,7 +3398,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     () => {
       const account = accountRepository?.current()
       return !account?.syncOnlyWhenCharging || !powerMonitor.isOnBatteryPower()
-    }
+    },
+    () => accountRepository?.currentId() ?? 1
   )
   registerIpcHandlers()
   createMainWindow()
@@ -3136,7 +3420,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       console.warn('[OrigRead] failed to resume LAN Sync after system wake', error)
     })
   })
-  if (process.env.ORIGREAD_DISABLE_PERIODIC_SYNC !== '1') periodicSyncScheduler.start()
+  if (!runtimeOverrides.disablePeriodicSync) periodicSyncScheduler.start()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -3159,73 +3443,91 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   app.quit()
 })
 
+function cancelAccountTasks(): void {
+  activeFullContentRequest?.controller.abort()
+  activeFullContentRequest = null
+  activeTranslationRequest?.controller.abort()
+  activeTranslationRequest = null
+  stopListTranslationRequests()
+  activeAiSummaryRequest?.controller.abort()
+  activeAiSummaryRequest = null
+  for (const controller of activeSourceDiscoveryRequests.values()) controller.abort()
+  activeSourceDiscoveryRequests.clear()
+  llmExecutionRegistry.cancelAll('Account changed or application shutting down')
+}
+
 let applicationShutdownStarted = false
 app.on('before-quit', (event) => {
   isAppQuitting = true
   if (applicationShutdownStarted) return
   event.preventDefault()
   applicationShutdownStarted = true
+  webdavService?.stop()
   void (async () => {
-    await Promise.allSettled([
-      mcpRemoteClientManager?.disconnectAll(),
-      mcpLocalClientManager?.disconnectAll()
-    ])
-    manualToolContextService = null
-    mcpToolRuntimeBridge = null
-    mcpToolCatalogService = null
-    mcpCombinedRuntime = null
-    mcpLocalClientManager = null
-    mcpLocalRepository = null
-    mcpRemoteClientManager = null
-    mcpRemoteRepository = null
-    periodicSyncScheduler?.stop()
-    periodicSyncScheduler = null
     try {
-      await desktopSyncService?.close()
-    } catch {
-      // 容错处理
+      periodicSyncScheduler?.stop()
+      cancelAccountTasks()
+      const results = await Promise.allSettled([
+        withShutdownTimeout(() => mcpRemoteClientManager?.disconnectAll(), 4_000),
+        withShutdownTimeout(() => mcpLocalClientManager?.disconnectAll(), 4_000),
+        desktopSyncService?.close(),
+        withShutdownTimeout(() => translationService?.dispose(), 4_000)
+      ])
+      for (const result of results) {
+        if (result.status === 'rejected') console.warn('Application shutdown cleanup failed', result.reason)
+      }
+    } finally {
+      try {
+        manualToolContextService = null
+        mcpToolRuntimeBridge = null
+        mcpToolCatalogService = null
+        mcpCombinedRuntime = null
+        mcpLocalClientManager = null
+        mcpLocalRepository = null
+        mcpRemoteClientManager = null
+        mcpRemoteRepository = null
+        periodicSyncScheduler?.stop()
+        periodicSyncScheduler = null
+        desktopSyncService = null
+        appTray?.destroy()
+        appTray = null
+        originalArticleViewController?.dispose()
+        originalArticleViewController = null
+        mainWindow = null
+      } finally {
+        desktopDatabase?.close()
+      }
+      desktopDatabase = null
+      libraryRepository = null
+      settingsRepository = null
+      readerFontRepository = null
+      rssSubscriptionService = null
+      rssHubSettingsRepository = null
+      rssHubResolver = null
+      jsonSubscriptionService = null
+      jsonSourceRepairService = null
+      jsonSourceService = null
+      jsonRuleRepository = null
+      websiteSubscriptionService = null
+      websiteSourceService = null
+      websitePreferenceRepository = null
+      websiteRuleRepository = null
+      sourceDiscoveryService = null
+      sourceSyncService = null
+      readerContentService = null
+      articleFullContentService = null
+      rssHubSubscriptionService = null
+      aiSettingsRepository = null
+      aiSummaryService = null
+      translationSettingsRepository = null
+      translationService = null
+      articleFilterRepository = null
+      configurationBackupService = null
+      opmlService = null
+      feedDiscoveryCatalog = null
+      aiRuleGenerationService = null
     }
-    desktopSyncService = null
-    try {
-      appTray?.destroy()
-    } catch {
-      // 容错处理
-    }
-    appTray = null
-    originalArticleViewController?.dispose()
-    originalArticleViewController = null
-    mainWindow = null
-    desktopDatabase?.close()
-    desktopDatabase = null
-    libraryRepository = null
-    settingsRepository = null
-    readerFontRepository = null
-    rssSubscriptionService = null
-    rssHubSettingsRepository = null
-    rssHubResolver = null
-    jsonSubscriptionService = null
-    jsonSourceService = null
-    jsonRuleRepository = null
-    websiteSubscriptionService = null
-    websiteSourceService = null
-    websitePreferenceRepository = null
-    websiteRuleRepository = null
-    sourceDiscoveryService = null
-    sourceSyncService = null
-    readerContentService = null
-    articleFullContentService = null
-    rssHubSubscriptionService = null
-    aiSettingsRepository = null
-    aiSummaryService = null
-    translationSettingsRepository = null
-    translationService = null
-    articleFilterRepository = null
-    configurationBackupService = null
-    opmlService = null
-    feedDiscoveryCatalog = null
-    aiRuleGenerationService = null
-    app.quit()
-  })()
+  })().catch(error => console.error('Application shutdown failed', error)).finally(() => app.quit())
 })
 
 app.on('window-all-closed', () => {
@@ -3233,4 +3535,3 @@ app.on('window-all-closed', () => {
     app.quit()
   }
 })
-

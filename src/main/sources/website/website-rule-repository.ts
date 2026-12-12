@@ -5,7 +5,7 @@ import {
   type WebsiteRule,
   type WebsiteRuleBundle
 } from '../../../shared/website'
-import { configDocument, type ConfigDocument } from '../config-document'
+import { configDocument, readConfigItems, type ConfigDocument } from '../config-document'
 import { compileAndroidRegex } from './website-rule-identity'
 
 const HOST_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
@@ -14,7 +14,14 @@ export class WebsiteRuleRepository {
   private readonly document: ConfigDocument
 
   /** 生产传入 SQLite 文档，文件参数仅用于独立导入/规则工具。 */
-  constructor(input: string | ConfigDocument) { this.document = configDocument(input) }
+  constructor(input: string | ConfigDocument, private readonly onChanged?: () => void) {
+    this.document = configDocument(input)
+  }
+
+  exportRawState(): string | null { return this.document.read() }
+
+  // 备份失败时恢复原始文档，不生成新一轮变更通知。
+  restoreRawState(raw: string | null): void { this.document.write(raw) }
 
   listRules(): WebsiteRule[] {
     const merged = new Map<string, WebsiteRule>()
@@ -141,6 +148,7 @@ export class WebsiteRuleRepository {
   }
 
   private validateRule(rule: WebsiteRule): void {
+    if (typeof rule.enabled !== 'boolean') throw new Error('规则 enabled 必须是布尔值')
     if (!rule.id.trim()) throw new Error('规则 id 不能为空')
     if (!rule.name.trim()) throw new Error('规则名称不能为空')
     if (rule.hosts.length === 0) throw new Error('规则至少需要一个 hosts')
@@ -163,18 +171,21 @@ export class WebsiteRuleRepository {
     const schemaVersion = parsed.schemaVersion ?? WEBSITE_RULE_SCHEMA_VERSION
     if (schemaVersion !== WEBSITE_RULE_SCHEMA_VERSION) throw new Error(`不支持的规则版本：${schemaVersion}`)
     if (!Array.isArray(parsed.rules)) throw new Error('网站规则文件缺少 rules')
-    return { schemaVersion: WEBSITE_RULE_SCHEMA_VERSION, rules: parsed.rules.map((rule) => normalizeWebsiteRule(rule)) }
+    return { schemaVersion: WEBSITE_RULE_SCHEMA_VERSION, rules: parsed.rules.map((rule) => {
+      if (rule && 'enabled' in rule && typeof rule.enabled !== 'boolean') throw new Error('规则 enabled 必须是布尔值')
+      return normalizeWebsiteRule(rule)
+    }) }
   }
 
   private loadCustomRules(): WebsiteRule[] {
-    const content = this.document.read()
-    return content == null ? [] : this.decodeBundle(content).rules
+    return readConfigItems(this.document, '网站规则文件', content => this.decodeBundle(content).rules)
   }
 
   private writeCustomRules(rules: WebsiteRule[]): void {
     this.document.write(
       JSON.stringify({ schemaVersion: WEBSITE_RULE_SCHEMA_VERSION, rules }, null, 2)
     )
+    this.onChanged?.()
   }
 }
 

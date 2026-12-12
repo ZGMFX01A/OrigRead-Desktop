@@ -1,4 +1,4 @@
-import type { DesktopLanguage } from './locale'
+import { isDesktopLanguage, type DesktopLanguage } from './locale'
 
 export type DesktopLanguagePreference = 'system' | DesktopLanguage
 export type AiSummaryPlacement = 'left' | 'right'
@@ -9,6 +9,9 @@ export type DesktopLayoutMode = 'two-pane' | 'three-pane'
 
 export const SYNC_INTERVAL_OPTIONS = [0, 15, 30, 60, 120, 180, 360, 720, 1440] as const
 export type SyncIntervalMinutes = typeof SYNC_INTERVAL_OPTIONS[number]
+
+export const UI_FONT_SCALE_OPTIONS = [100, 110, 125, 150] as const
+export type UiFontScale = typeof UI_FONT_SCALE_OPTIONS[number]
 
 /** Source Pane 的持久化宽度边界，后续拖拽与 Settings normalize 共用同一组约束。 */
 export const SOURCE_PANE_WIDTH_MIN = 220
@@ -26,6 +29,9 @@ export const READER_AI_PANEL_WIDTH_MAX = 640
 export interface DesktopSettings {
   language: DesktopLanguagePreference
   theme: ThemePreference
+  uiFontScale: UiFontScale
+  showArticleThumbnails: boolean
+  showArticleSummaries: boolean
   layoutMode: DesktopLayoutMode
   workspaceCollapsed: boolean
   workspaceWidth: number
@@ -37,6 +43,7 @@ export interface DesktopSettings {
   readerFontId: string
   readerLineHeight: number
   readerContentWidth: number
+  readerIndentParagraphs: boolean
   readerBackground: ReaderBackgroundPreference
   readerBackgroundCustom: string
   ttsVoiceURI: string
@@ -57,6 +64,9 @@ export type DesktopSettingsPatch = Partial<DesktopSettings>
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   language: 'system',
   theme: 'system',
+  uiFontScale: 100,
+  showArticleThumbnails: false,
+  showArticleSummaries: true,
   layoutMode: 'three-pane',
   workspaceCollapsed: false,
   workspaceWidth: 420,
@@ -68,6 +78,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   readerFontId: 'system',
   readerLineHeight: 1.85,
   readerContentWidth: 760,
+  readerIndentParagraphs: false,
   readerBackground: 'theme',
   readerBackgroundCustom: '#eef7ee',
   ttsVoiceURI: '',
@@ -88,6 +99,9 @@ export function normalizeDesktopSettings(value: unknown): DesktopSettings {
   return {
     language: normalizeLanguage(input.language),
     theme: normalizeTheme(input.theme),
+    uiFontScale: isUiFontScale(input.uiFontScale) ? input.uiFontScale : DEFAULT_DESKTOP_SETTINGS.uiFontScale,
+    showArticleThumbnails: input.showArticleThumbnails === true,
+    showArticleSummaries: typeof input.showArticleSummaries === 'boolean' ? input.showArticleSummaries : DEFAULT_DESKTOP_SETTINGS.showArticleSummaries,
     layoutMode: normalizeLayoutMode(input.layoutMode),
     workspaceCollapsed: input.workspaceCollapsed === true,
     workspaceWidth: normalizeWorkspaceWidth(input.workspaceWidth),
@@ -99,6 +113,7 @@ export function normalizeDesktopSettings(value: unknown): DesktopSettings {
     readerFontId: normalizeStringSetting(input.readerFontId, DEFAULT_DESKTOP_SETTINGS.readerFontId, 500),
     readerLineHeight: normalizeReaderLineHeight(input.readerLineHeight),
     readerContentWidth: normalizeReaderContentWidth(input.readerContentWidth),
+    readerIndentParagraphs: input.readerIndentParagraphs === true,
     readerBackground: normalizeReaderBackground(input.readerBackground),
     readerBackgroundCustom: normalizeHexColor(input.readerBackgroundCustom, DEFAULT_DESKTOP_SETTINGS.readerBackgroundCustom),
     ttsVoiceURI: normalizeStringSetting(input.ttsVoiceURI, '', 2_000),
@@ -118,9 +133,47 @@ export function normalizeDesktopSettings(value: unknown): DesktopSettings {
 export function normalizeDesktopSettingsPatch(value: unknown): DesktopSettingsPatch {
   if (!isRecord(value)) throw new TypeError('Settings patch must be an object')
 
+  // Patch input is an IPC write contract. Legacy stored-value recovery belongs only to normalizeDesktopSettings.
+  const ranges: Record<string, [number, number]> = {
+    workspaceWidth: [WORKSPACE_PANE_WIDTH_MIN, WORKSPACE_PANE_WIDTH_MAX],
+    sourcePaneWidth: [SOURCE_PANE_WIDTH_MIN, SOURCE_PANE_WIDTH_MAX],
+    articlePaneWidth: [ARTICLE_PANE_WIDTH_MIN, ARTICLE_PANE_WIDTH_MAX],
+    readerFontSize: [14, 22], readerLineHeight: [1.5, 2.2], readerContentWidth: [600, 1000],
+    aiSummaryPanelSize: [READER_AI_PANEL_WIDTH_MIN, READER_AI_PANEL_WIDTH_MAX]
+  }
+  const choices: Record<string, readonly unknown[]> = {
+    theme: ['system', 'light', 'dark'], readerBackground: ['theme', 'paper', 'warm', 'sepia', 'mint', 'custom'],
+    aiSummaryPlacement: ['left', 'right']
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (!Object.hasOwn(DEFAULT_DESKTOP_SETTINGS, key)) throw new TypeError(`Unknown setting: ${key}`)
+    if (ranges[key]) {
+      const [min, max] = ranges[key]
+      if (typeof item !== 'number' || !Number.isFinite(item) || item < min || item > max) throw new TypeError(`${key} must be between ${min} and ${max}`)
+    }
+    if (choices[key] && !choices[key].includes(item)) throw new TypeError(`Invalid ${key}`)
+    if (key === 'language' && item !== 'system' && !isDesktopLanguage(item)) throw new TypeError('Invalid language')
+    if (key === 'readerFontId' || key === 'ttsVoiceURI') {
+      if (typeof item !== 'string' || item.length > (key === 'readerFontId' ? 500 : 2000) || (key === 'readerFontId' && !item.trim())) throw new TypeError(`Invalid ${key}`)
+    }
+    if (key === 'readerBackgroundCustom' && (typeof item !== 'string' || !/^#[0-9a-f]{6}$/i.test(item.trim()))) throw new TypeError('Invalid readerBackgroundCustom')
+  }
+
   const patch: DesktopSettingsPatch = {}
   if ('language' in value) patch.language = normalizeLanguage(value.language)
   if ('theme' in value) patch.theme = normalizeTheme(value.theme)
+  if ('uiFontScale' in value) {
+    if (!isUiFontScale(value.uiFontScale)) throw new TypeError('uiFontScale must be 100, 110, 125, or 150')
+    patch.uiFontScale = value.uiFontScale
+  }
+  if ('showArticleThumbnails' in value) {
+    if (typeof value.showArticleThumbnails !== 'boolean') throw new TypeError('showArticleThumbnails must be a boolean')
+    patch.showArticleThumbnails = value.showArticleThumbnails
+  }
+  if ('showArticleSummaries' in value) {
+    if (typeof value.showArticleSummaries !== 'boolean') throw new TypeError('showArticleSummaries must be a boolean')
+    patch.showArticleSummaries = value.showArticleSummaries
+  }
   if ('layoutMode' in value) {
     if (value.layoutMode !== 'two-pane' && value.layoutMode !== 'three-pane') {
       throw new TypeError('layoutMode must be two-pane or three-pane')
@@ -152,6 +205,12 @@ export function normalizeDesktopSettingsPatch(value: unknown): DesktopSettingsPa
   if ('readerFontId' in value) patch.readerFontId = normalizeStringSetting(value.readerFontId, DEFAULT_DESKTOP_SETTINGS.readerFontId, 500)
   if ('readerLineHeight' in value) patch.readerLineHeight = normalizeReaderLineHeight(value.readerLineHeight)
   if ('readerContentWidth' in value) patch.readerContentWidth = normalizeReaderContentWidth(value.readerContentWidth)
+  if ('readerIndentParagraphs' in value) {
+    if (typeof value.readerIndentParagraphs !== 'boolean') {
+      throw new TypeError('readerIndentParagraphs must be a boolean')
+    }
+    patch.readerIndentParagraphs = value.readerIndentParagraphs
+  }
   if ('readerBackground' in value) patch.readerBackground = normalizeReaderBackground(value.readerBackground)
   if ('readerBackgroundCustom' in value) patch.readerBackgroundCustom = normalizeHexColor(value.readerBackgroundCustom, DEFAULT_DESKTOP_SETTINGS.readerBackgroundCustom)
   if ('ttsVoiceURI' in value) patch.ttsVoiceURI = normalizeStringSetting(value.ttsVoiceURI, '', 2_000)
@@ -195,7 +254,7 @@ export function normalizeDesktopSettingsPatch(value: unknown): DesktopSettingsPa
 }
 
 function normalizeLanguage(value: unknown): DesktopLanguagePreference {
-  return value === 'zh' || value === 'en' || value === 'system' ? value : 'system'
+  return value === 'system' || isDesktopLanguage(value) ? value : 'system'
 }
 
 function normalizeTheme(value: unknown): ThemePreference {
@@ -277,6 +336,10 @@ function normalizeStringSetting(value: unknown, fallback: string, maxLength: num
 
 function normalizeSyncInterval(value: unknown): SyncIntervalMinutes {
   return isSyncInterval(value) ? value : DEFAULT_DESKTOP_SETTINGS.syncIntervalMinutes
+}
+
+export function isUiFontScale(value: unknown): value is UiFontScale {
+  return typeof value === 'number' && UI_FONT_SCALE_OPTIONS.includes(value as UiFontScale)
 }
 
 function isSyncInterval(value: unknown): value is SyncIntervalMinutes {

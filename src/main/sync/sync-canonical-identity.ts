@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { SourceType } from '../../shared/library'
 import type { SyncEntityType } from '../../shared/sync-identity'
-import { sourceUrlComparisonKey, legacySourceUrlComparisonKey } from '../../shared/source-url-normalizer'
+import { syncCandidateKey, legacySourceUrlComparisonKey } from '../../shared/source-url-normalizer'
 
 /** 历史 v1 算法及签名 fixture 保持固定。 */
 export const SYNC_CANONICAL_KEY_VERSION = 1
@@ -33,13 +33,13 @@ export function articleCanonicalKey(feedKey: string | null | undefined, articleL
 
 /** 新 Feed 身份的 v2 候选；旧映射不重算。 */
 export function feedCandidateKey(sourceType: SourceType, sourceUrl: string): string {
-  return `feed:v${SYNC_CANDIDATE_KEY_VERSION}:${sha256Framed(sourceType.trim().toLowerCase(), sourceUrlComparisonKey(sourceUrl))}`
+  return `feed:v${SYNC_CANDIDATE_KEY_VERSION}:${sha256Framed(sourceType.trim().toLowerCase(), syncCandidateKey(sourceUrl))}`
 }
 
 /** 新 Article 的 link-only 候选不能独自证明实体等价。 */
 export function articleCandidateKey(feedKey: string | null | undefined, link: string | null | undefined): string | null {
   if (!feedKey?.trim() || !link?.trim()) return null
-  return `article:v${SYNC_CANDIDATE_KEY_VERSION}:${sha256Framed(feedKey, 'link', sourceUrlComparisonKey(link))}`
+  return `article:v${SYNC_CANDIDATE_KEY_VERSION}:${sha256Framed(feedKey, 'link', syncCandidateKey(link))}`
 }
 
 export function newSyncId(): string {

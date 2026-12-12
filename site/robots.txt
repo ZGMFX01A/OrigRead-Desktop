@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://zgmfx01a.github.io/OrigRead-Desktop/sitemap.xml

@@ -6,7 +6,7 @@ import type {
   McpToolCatalogServerSnapshot,
   McpToolCatalogSnapshot
 } from '../../shared/mcp'
-const SETTINGS_KEY = 'llm.mcp.tool-catalog'
+export const MCP_TOOL_CATALOG_KEY = 'llm.mcp.tool-catalog'
 const MAX_CACHED_SERVERS = 100
 const MAX_TOOLS_PER_SERVER = 2_000
 const MAX_TOOL_NAME_LENGTH = 512
@@ -106,7 +106,7 @@ export class McpToolCatalogService {
   }
 
   private read(): StoredCatalog {
-    const row = this.database.prepare('SELECT value FROM app_settings WHERE key=?').get(SETTINGS_KEY) as { value: string } | undefined
+    const row = this.database.prepare('SELECT value FROM app_settings WHERE key=?').get(MCP_TOOL_CATALOG_KEY) as { value: string } | undefined
     if (!row) return { servers: [] }
     try { return normalizeStoredCatalog(JSON.parse(row.value) as unknown) } catch { return { servers: [] } }
   }
@@ -115,7 +115,7 @@ export class McpToolCatalogService {
     this.database.prepare(`
       INSERT INTO app_settings (key,value,updated_at) VALUES (?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-    `).run(SETTINGS_KEY, JSON.stringify(catalog), Date.now())
+    `).run(MCP_TOOL_CATALOG_KEY, JSON.stringify(catalog), Date.now())
   }
 }
 
