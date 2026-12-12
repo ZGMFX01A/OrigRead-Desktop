@@ -5,6 +5,9 @@ import { randomUUID } from 'node:crypto'
 import { makeAuth } from './server-auth-fixture'
 import { describe, expect, it, afterEach } from 'vitest'
 import { SyncServerHttp } from './sync-server-http'
+import { syncPathSegment } from '../sync-endpoint-url'
+import { cloudAddress, provisionServer } from '../sync-cloud-endpoint'
+import { setupProof } from '../sync-http-auth'
 import { SyncHttpEndpointSession } from '../sync-http-session'
 import { DesktopSyncDeviceSigningKeyStore } from '../sync-device-signing-key-store'
 import { MemorySecretStore } from '../../security/secret-store'
@@ -20,6 +23,26 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
       server = null
     }
     rmSync(rootDirectory, { recursive: true })
+  })
+
+  it('accepts self-hosted HTTP without disclosing a reusable setup credential', async () => {
+    rootDirectory = mkdtempSync(join(tmpdir(), 'origread-nas-'))
+    const adminToken = randomUUID()
+    const host = '127.0.0.2'
+    server = new SyncServerHttp({ databasePath: join(rootDirectory, 'server.db'), host, adminToken, port: 0 })
+    const url = cloudAddress(`http://${host}:${(await server.listen()).port}/`)
+    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+    const root = makeAuth(keys, { syncSpaceId: 'nas', authEpoch: 0, objectType: 'SPACE_ROOT',
+      authorDeviceId: 'desktop', ownerDeviceId: 'desktop', payload: {} })
+    // 同一份证明不能被替换正文重用；验证通过后仍须校验 OWNER 的签名根。
+    const proof = setupProof(adminToken, JSON.stringify({ root }))
+    expect(proof).not.toContain(adminToken)
+    const replaced = await fetch(url + '/v1/spaces/nas/members/desktop', {
+      method: 'PUT', headers: { authorization: proof }, body: JSON.stringify({ root, changed: true })
+    })
+    expect(replaced.status).toBe(403)
+    await provisionServer({ url, root, token: adminToken })
+    expect(server.store.findMember('nas', 'desktop')?.status).toBe('ACTIVE')
   })
 
   it('allows authenticated requests and rejects replay, expired, or forged requests', async () => {
@@ -142,5 +165,20 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
     expect(expiredRes.status).toBe(401)
     const expiredBody = await expiredRes.json() as { error?: string }
     expect(expiredBody.error).toBe('REQUEST_EXPIRED')
+  })
+})
+
+
+describe('self-hosted sync addresses', () => {
+  it('keeps snapshot separators stable without turning data into path or query delimiters', () => {
+    expect(syncPathSegment('snapshot:source:merge:one/two?')).toBe('snapshot:source:merge:one%2Ftwo%3F')
+  })
+
+  it('keeps explicit HTTP on NAS and VPS addresses and uses HTTPS for bare hosts', () => {
+    expect(cloudAddress('http://192.168.1.10:18787/')).toBe('http://192.168.1.10:18787')
+    expect(cloudAddress('http://sync.example.org')).toBe('http://sync.example.org')
+    expect(cloudAddress('nas.local:8443')).toBe('https://nas.local:8443')
+    expect(() => cloudAddress('ftp://nas.local')).toThrow()
+    expect(() => cloudAddress('http://account@nas.local')).toThrow()
   })
 })

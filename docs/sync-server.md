@@ -1,6 +1,6 @@
 # OrigRead Sync Server · 协议 v1
 
-同一空间的设备可以在局域网直接交换，也可以在不同时间访问服务器。业务冲突、删除和已读状态始终由两端按同一组 Dot、版本与因果关系裁决。服务只保存原作者签名的日志、快照、授权和附件。服务器可读内容，连接必须使用 HTTPS 或受保护的本机隧道。首版不提供端到端加密。
+同一空间的设备可以在局域网直接交换，也可以在不同时间访问服务器。业务冲突、删除和已读状态始终由两端按同一组 Dot、版本与因果关系裁决。服务只保存原作者签名的日志、快照、授权和附件。自建 NAS 可以直接填写 `http://IP:端口`，公网推荐 HTTPS。服务器可读内容，首版不提供端到端加密。
 
 ## 初始化与请求
 
@@ -38,7 +38,20 @@ docker compose -f deploy/sync/compose.yaml up -d --wait
 curl -fsS http://127.0.0.1:18787/healthz
 ```
 
-容器以非 root 用户运行，程序目录只读，端口仅发布到宿主机回环。需要远程访问时使用 SSH 本地转发或受信任的 HTTPS 反向代理。代理应原样保留请求路径、参数、签名头与 Range，不记录请求正文和授权值，不要重定向。直接使用 Node 运行的部署示例为 `deploy/sync/origread-sync.service`，本次 ARM64 服务器使用此方式。
+容器以非 root 用户运行，程序目录只读。未设置监听地址时，宿主机仅开放回环 18787，适合在同机反代。直接运行 Node 的部署示例为 `deploy/sync/origread-sync.service`。
+
+### NAS、家用服务器或 VPS 直接连接
+
+在 Compose 的环境文件中填入宿主机实际网卡地址和可用端口，例如：
+
+```dotenv
+SYNC_HTTP_BIND=192.168.1.10
+SYNC_HTTP_PORT=18787
+```
+
+执行 `docker compose -f deploy/sync/compose.yaml up -d --wait`。在另一台设备打开 `http://192.168.1.10:18787/healthz`，看到 `ok: true` 后，两端都填 **`http://192.168.1.10:18787`**。要监听所有 IPv4 接口可将绑定地址设为 `0.0.0.0`；客户端填写实际可达的 IP 或域名。直接运行 Node 时在服务环境中设置 `SYNC_SERVER_HOST` 与 `SYNC_SERVER_PORT`。公网直连还需要对应的入站端口可达。
+
+HTTP 不加密文章、附件和代理令牌。非回环 HTTP 初始化时，桌面端使用随机设置令牌对本次签名根的原始请求体生成 HMAC-SHA256 证明，不传递原令牌；该方式须使用支持 `OrigRead-Setup` 的服务端。已有 HTTPS、回环隧道保留 Bearer 初始化方式。两种方式都要求 OWNER 的签名根，后续同步使用设备签名。
 
 ## 启用 HTTPS（独立域名）
 
@@ -48,13 +61,15 @@ curl -fsS http://127.0.0.1:18787/healthz
 docker compose -f deploy/sync/compose.yaml -f deploy/sync/compose.https.yaml up -d --wait
 ```
 
-HTTPS 默认监听宿主机回环的 18443。对外部署时将 `SYNC_HTTPS_BIND` 指向本机预留的服务地址，`SYNC_HTTPS_PORT` 设为专用 TLS 端口。已有 443 服务时不要占用同一地址与端口。DNS 和安全组必须由部署者指向该入口。使用 `https://域名:端口`，不要附加路径、查询参数或任何密钥。证书轮换后使用同一组 Compose 文件重建 https 容器。不要把明文后端 8787 直接发布给外部设备。
+HTTPS 默认监听宿主机回环的 18443。对外部署时将 `SYNC_HTTPS_BIND` 指向本机预留的服务地址，`SYNC_HTTPS_PORT` 设为专用 TLS 端口。已有 443 服务时不要占用同一地址与端口。DNS 和安全组必须由部署者指向该入口。独立域名使用 `https://域名:端口`。不要在地址中附加查询参数或凭据。证书轮换后使用同一组 Compose 文件重建 https 容器。不要把明文后端 8787 直接发布给外部设备。
 
 使用已有网关时可参考 [nginx.conf](../deploy/sync/nginx.conf)。设备签名包含原始请求目标，按照 [Nginx 的 proxy_pass 规则](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 不附加 URI，避免改变转义、路径或参数顺序。示例在容器内部通过服务名转发；宿主机网关应改用已绑定的回环地址。不要把设置令牌写入代理配置。
 
+已有 HTTPS 网站时也可共用域名。把 [子路径配置](../deploy/sync/origread-sync.location.conf) 放在宿主机 Nginx 的独立片段目录，在目标 `server` 内 `include` 这个文件。先确认 `/origread-sync/` 未被使用，运行 `nginx -t` 后平滑重载。客户端填 `https://域名/origread-sync`，自检路径为 `/origread-sync/healthz`。只去掉该外层前缀，保留签名覆盖的原始路径、参数、请求头与 Range。网关和 CDN 不应缓存或重定向业务请求。
+
 ## 连接设备
 
-在桌面本地账户的「设置 → 多端同步」创建同步空间。已有空间先与创建者配对，不要重复创建。创建者在「云同步」输入服务器地址和初始化令牌，点「连接并同步」。其他已配对设备只填写地址。Android 的可选代理令牌不是服务器初始化令牌。客户端按设备私钥签名，明文 HTTP 仅支持本机回环；手机的 localhost 不指向电脑。
+在桌面本地账户的「设置 → 多端同步」创建同步空间。已有空间先与创建者配对，不要重复创建。创建者在「云同步」输入服务器地址和初始化令牌，点「连接并同步」。其他已配对设备只填写地址。Android 的可选代理令牌不是服务器初始化令牌。省略协议时按 HTTPS 连接；HTTP 地址应写全协议。手机的 localhost 不指向电脑。
 
 桌面应用运行期间按已有维护时钟检查空闲的云端点，也可点「立即同步」。Android 在前台恢复、重要变更与周期补偿时使用 WorkManager，按系统网络和省电策略运行，不保证后台实时。关闭 LAN 保留已配对设备，云同步独立可用。移除连接不等于撤销设备；撤销须由 OWNER 签名。
 

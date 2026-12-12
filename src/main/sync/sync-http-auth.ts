@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
 /** 发送方设备 ID 请求头名称 */
 export const HEADER_DEVICE_ID = 'x-sync-device-id'
@@ -96,4 +96,19 @@ export class SyncNonceCache {
   clear(): void {
     this.cache.clear()
   }
+}
+
+/** 自建 HTTP 只发送与签名根绑定的证明，网络中不能拿到可用于其他空间的设置令牌。 */
+export function setupProof(token: string, body: Buffer | string): string {
+  const mac = createHmac('sha256', token).update('origread-sync-v1:setup\n').update(body).digest('base64')
+  return 'OrigRead-Setup ' + mac
+}
+
+/** 既有 HTTPS 代理和本机客户端仍使用 Bearer；校验失败不切换凭据重试。 */
+export function matchesSetup(input: { token: string; authorization: string; body: Buffer }): boolean {
+  const expected = input.authorization.startsWith('Bearer ')
+    ? 'Bearer ' + input.token : setupProof(input.token, input.body)
+  const actual = Buffer.from(input.authorization)
+  const bytes = Buffer.from(expected)
+  return bytes.length === actual.length && timingSafeEqual(bytes, actual)
 }

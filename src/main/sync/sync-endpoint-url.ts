@@ -20,3 +20,8 @@ export class SyncEndpointUrl extends URL {
     return this.zone ? value.replace(']', `%25${this.zone}]`) : value
   }
 }
+
+/** 快照 ID 用冒号分隔各段。直接发送路径允许的冒号，避免反代将 %3A 还原后导致原始签名失配。 */
+export function syncPathSegment(id: string): string {
+  return encodeURIComponent(id).replace(/%3A/g, ':')
+}

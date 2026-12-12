@@ -2,6 +2,12 @@ import type { SyncCoverageVector, SyncDiscoveredPeer } from './sync-protocol'
 
 export type SyncEndpointKind = 'LAN' | 'SERVER' | 'MANUAL'
 
+/** 输入域名或 IP 时补全协议；显式 HTTP 原样交给本机同步服务。 */
+export function cloudServerUrl(input: string): string {
+  const address = input.trim()
+  return address.includes('://') ? address : 'https://' + address
+}
+
 export interface SyncEndpointConfig {
   endpointId: string
   syncSpaceId: string

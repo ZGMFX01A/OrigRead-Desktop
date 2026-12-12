@@ -11,6 +11,7 @@ import {
   HEADER_TIMESTAMP,
   MAX_CLOCK_SKEW_MS,
   canonicalSigningMaterial,
+  matchesSetup,
   sha256Hex
 } from '../sync-http-auth'
 
@@ -243,9 +244,10 @@ export class SyncServerHttp {
 
   /** 初始化令牌只承认首次签名根；后续增删成员必须追加 OWNER 签名的 AUTH。 */
   private async provision(request: IncomingMessage, response: ServerResponse, scope: { space: string; device: string }): Promise<void> {
-    this.requireAdmin(request)
     if (request.method !== 'PUT') throw new SyncServerError(403, 'AUTH_BYPASS_FORBIDDEN', 'Use a signed AUTH change')
-    const body = parseJson(await readBody(request, MAX_ADMIN_BODY_BYTES))
+    const payload = await readBody(request, MAX_ADMIN_BODY_BYTES)
+    this.requireAdmin(request, payload)
+    const body = parseJson(payload)
     const root = body.root as SyncAuthProtocolObject
     if (root?.objectType !== 'SPACE_ROOT' || root.authorDeviceId !== scope.device || root.syncSpaceId !== scope.space) {
       throw new SyncServerError(400, 'AUTH_ROOT_REQUIRED', 'Setup requires a signed SPACE_ROOT for this owner')
@@ -254,9 +256,11 @@ export class SyncServerHttp {
     this.sendJson(response, 204, null)
   }
 
-  private requireAdmin(request: IncomingMessage): void {
-    const configured = this.options.adminToken ?? ''
-    if (!configured || request.headers.authorization !== `Bearer ${configured}`) {
+  /** 用原始请求字节验证设置证明，防止解析或重排 JSON 后替换签名根。 */
+  private requireAdmin(request: IncomingMessage, body: Buffer): void {
+    const token = this.options.adminToken
+    const authorization = request.headers.authorization
+    if (!token || !authorization || !matchesSetup({ token, authorization, body })) {
       throw new SyncServerError(403, 'ADMIN_REQUIRED', 'Server administrator authorization required')
     }
   }

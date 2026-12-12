@@ -1,6 +1,6 @@
 import { Cloud, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import type { SyncEndpointConfig } from '../../shared/sync-control'
+import { cloudServerUrl, type SyncEndpointConfig } from '../../shared/sync-control'
 
 interface Props {
   space: string
@@ -24,7 +24,7 @@ export function SyncServerSettings({ space, endpoints, refresh, sync, busy }: Pr
     setSaving(true)
     setError('')
     try {
-      const address = url.trim()
+      const address = cloudServerUrl(url)
       const endpoint = await window.origread.configureSyncEndpoint({
         syncSpaceId: space, kind: 'SERVER', displayName: new URL(address).host, url: address,
         setupToken: setup.trim() || undefined
@@ -60,8 +60,11 @@ export function SyncServerSettings({ space, endpoints, refresh, sync, busy }: Pr
       </div>
       {server.lastError && <p role="alert">{server.lastError}</p>}
     </div>)}
-    <input className="input" type="url" aria-label="同步服务器地址" placeholder="https://sync.example.org"
+    <input className="input" type="url" aria-label="同步服务器地址" placeholder="http://192.168.1.10:18787 或 https://sync.example.org"
       value={url} disabled={disabled} onChange={event => setUrl(event.target.value)} />
+    {/^http:\/\//i.test(url.trim()) && <span style={{ fontSize: 13 }}>
+      HTTP 不加密同步内容。公网建议使用 HTTPS。
+    </span>}
     <input className="input" type="password" autoComplete="off" aria-label="服务器初始化令牌"
       placeholder="初始化令牌（已有空间请留空）" value={setup} disabled={disabled} onChange={event => setSetup(event.target.value)} />
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>

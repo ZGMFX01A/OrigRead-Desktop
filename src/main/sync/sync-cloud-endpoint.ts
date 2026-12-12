@@ -1,23 +1,29 @@
 import type { SyncAuthProtocolObject } from '../../shared/sync-protocol'
-import { SyncEndpointUrl } from './sync-endpoint-url'
+import { cloudServerUrl } from '../../shared/sync-control'
+import { setupProof } from './sync-http-auth'
+import { SyncEndpointUrl, syncPathSegment } from './sync-endpoint-url'
 
-/** 与 Android 一致，明文地址只允许本机隧道；凭据不能出现在 URL 中。 */
+/** 地址由部署者指定；省略协议时选择 HTTPS，不因连接失败自动切换。 */
 export function cloudAddress(value: string): string {
-  const url = new SyncEndpointUrl(value.trim())
-  const tunnel = url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
-  if (url.protocol !== 'https:' && !tunnel) throw new Error('云同步需要 HTTPS，只有本机隧道允许 HTTP')
+  const url = new SyncEndpointUrl(cloudServerUrl(value))
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('请输入 HTTP 或 HTTPS 服务器地址')
   if (url.search || url.hash || url.zone) throw new Error('云同步地址不能包含参数、片段或接口标识')
-  return url.toString().replace(/\/$/, '')
+  return url.toString().replace(/\/+$/, '')
 }
 
 /** 仅提交公开的签名根，不上传设备私钥。令牌不能随重定向转发给其他服务。 */
 export async function provisionServer(input: { url: string; root: SyncAuthProtocolObject; token: string }): Promise<void> {
   const { root, token, url } = input
-  const scope = encodeURIComponent(root.syncSpaceId)
-  const device = encodeURIComponent(root.ownerDeviceId)
+  const scope = syncPathSegment(root.syncSpaceId)
+  const device = syncPathSegment(root.ownerDeviceId)
+  const body = JSON.stringify({ root })
+  const endpoint = new URL(url)
+  // 既有回环隧道和 HTTPS 的建库协议不变，新开放的 HTTP 地址不传输原令牌。
+  const cleartext = endpoint.protocol === 'http:' && !['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname)
+  const authorization = cleartext ? setupProof(token, body) : 'Bearer ' + token
   const response = await fetch(`${url}/v1/spaces/${scope}/members/${device}`, {
-    method: 'PUT', redirect: 'error', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-    body: JSON.stringify({ root })
+    method: 'PUT', redirect: 'error', headers: { authorization, 'content-type': 'application/json' },
+    body
   })
   if (!response.ok) throw new Error(`服务器初始化失败（HTTP ${response.status}）`)
 }
