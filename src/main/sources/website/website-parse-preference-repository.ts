@@ -36,7 +36,7 @@ const MAX_HISTORY_COUNTER = 10_000
 const MAX_CONSECUTIVE_MISSES = 20
 
 export class WebsiteParsePreferenceRepository {
-  constructor(private readonly preferenceFile: string) {}
+  constructor(private readonly preferenceFile: string, private readonly onChanged?: () => void) {}
 
   exportRawState(): string | null {
     return existsSync(this.preferenceFile) ? readFileSync(this.preferenceFile, 'utf8') : null
@@ -166,6 +166,7 @@ export class WebsiteParsePreferenceRepository {
 
   private write(items: WebsiteParsePreference[]): void {
     writeAtomicTextFile(this.preferenceFile, JSON.stringify({ items: items.sort((a, b) => a.feedId.localeCompare(b.feedId)) }, null, 2))
+    this.onChanged?.()
   }
 }
 

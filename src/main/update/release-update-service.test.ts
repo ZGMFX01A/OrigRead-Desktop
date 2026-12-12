@@ -48,6 +48,20 @@ describe('release update service', () => {
     expect(selectReleaseAsset(assets, 'linux', 'x64')?.id).toBe(3)
   })
 
+  it('prefers Universal on both Macs without offering an incompatible single-arch build', () => {
+    const base = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v2.0.0/'
+    const assets = ['arm64', 'x64', 'universal'].map((arch, id) => {
+      const name = `OrigRead-2.0.0-${arch}.dmg`
+      return {id, name, size: 11, browser_download_url: base + name}
+    })
+    for (const arch of ['x64', 'arm64']) {
+      expect(selectReleaseAsset(assets, 'darwin', arch)?.id).toBe(2)
+    }
+    expect(selectReleaseAsset([assets[0]!], 'darwin', 'x64')).toBeNull()
+    expect(selectReleaseAsset([assets[1]!], 'darwin', 'arm64')).toBeNull()
+    expect(selectReleaseAsset(assets, 'darwin', 'ia32')).toBeNull()
+  })
+
   it('keeps old platform-labelled release assets compatible', () => {
     const base = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v0.1.0/'
     const assets = [
@@ -167,7 +181,8 @@ describe('release update service', () => {
     )
     expect(releaseTagFromPageUrl('https://github.com/ZGMFX01A/OrigRead-Desktop/releases/tag/v2.0.0')).toBe('v2.0.0')
     expect(releaseTagFromPageUrl('https://example.com/ZGMFX01A/OrigRead-Desktop/releases/tag/v2.0.0')).toBeNull()
-    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'arm64')?.name).toBe('OrigRead-2.0.0-arm64.dmg')
+    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'arm64')?.name).toBe('OrigRead-2.0.0-universal.dmg')
+    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'x64')?.name).toBe('OrigRead-2.0.0-universal.dmg')
     expect(buildFallbackReleaseAsset('v2.0.0', 'linux', 'x64')?.name).toBe('OrigRead-2.0.0-x64.AppImage')
   })
 

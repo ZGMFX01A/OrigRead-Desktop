@@ -499,7 +499,7 @@ const platforms = {
   macos: { label: 'macOS', ext: 'dmg' },
   linux: { label: 'Linux', ext: 'AppImage' }
 };
-const extensions = { exe: 'x64', dmg: 'arm64', AppImage: 'x64', deb: 'x64' };
+const extensions = { exe: 'x64', dmg: 'universal', AppImage: 'x64', deb: 'x64' };
 
 async function detectPlatform() {
   const ua = navigator.userAgent;
@@ -511,8 +511,7 @@ async function detectPlatform() {
   if (navigator.userAgentData?.getHighEntropyValues) {
     try {
       const { architecture, bitness } = await navigator.userAgentData.getHighEntropyValues(['architecture', 'bitness']);
-      if (target === 'macos' && architecture === 'x86') return null;
-      if (target !== 'macos' && (architecture === 'arm' || bitness === '32')) return null;
+      if (bitness === '32' || (target !== 'macos' && architecture === 'arm')) return null;
     } catch { /* Basic OS detection is already available. */ }
   }
   return target;
@@ -554,8 +553,10 @@ async function loadRelease() {
     for (const button of $$('[data-asset]')) button.href = release.links.get(button.dataset.asset) || latest;
     const recommended = platform && release.links.get(platform.ext);
     if (recommended) {
-      const name = platform.label + (visitor === 'macos' ? ' · Apple Silicon' : '');
-      setPrimary(say('下载 ' + name + ' 版', 'Download for ' + name), recommended);
+      const title = visitor === 'macos'
+        ? say('下载 macOS 通用版', 'Download for macOS (Universal)')
+        : say('下载 ' + platform.label + ' 版', 'Download for ' + platform.label);
+      setPrimary(title, recommended);
     } else {
       setPrimary(say('查看下载选项', 'See download options'), '#download');
     }

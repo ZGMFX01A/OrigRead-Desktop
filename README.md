@@ -101,7 +101,7 @@ Choose a package for your system from [GitHub Releases](https://github.com/ZGMFX
 | System | Package |
 | --- | --- |
 | Windows 11 · x64 | `.exe` installer |
-| macOS 13+ · Apple Silicon | `.dmg` |
+| macOS 13+ · Intel / Apple Silicon | `.dmg` |
 | Linux · x64 | `.AppImage`; Ubuntu / Debian can also use `.deb` |
 
 Keep the default Local account, add a source or import OPML, and start reading. The app can check for updates. See [installation and updates](USER_GUIDE.md#installation-and-updates) if you need help installing.
@@ -138,9 +138,11 @@ npm run package:mac
 npm run package:linux
 ```
 
+On macOS, `npm run package:mac` produces a single Universal installer, `release/OrigRead-<version>-universal.dmg`, for both Intel (x86_64) and Apple Silicon (arm64).
+
 See [package.json](package.json) and [electron-builder.yml](electron-builder.yml) for build scripts and package settings.
 
-For a GitHub release, explicitly push a version tag in the existing `vX.Y.Z` format. The [Build Desktop workflow](.github/workflows/build-desktop.yml) runs only for `v*` tag pushes; ordinary branch pushes and pull requests do not start it, and there is no manual dispatch entry. It applies the tag version, runs the Windows, macOS, and Linux checks, builds the installers, and publishes the release after all three platform jobs succeed.
+For a GitHub release, explicitly push a version tag in the existing `vX.Y.Z` format. The [Build Desktop workflow](.github/workflows/build-desktop.yml) applies the tag version and publishes the release once all three platform jobs succeed. You can also run the workflow manually against a branch to build and verify the installers without publishing a release.
 
 For checks without a release, run [Verify Desktop](.github/workflows/verify-desktop.yml) manually from GitHub Actions. It installs dependencies and runs type checks, unit tests, the app build, and the complete Electron runtime suite on the same three platforms, without packaging installers or publishing a release. Ordinary branch pushes and pull requests do not start either workflow. Failed jobs in both workflows upload available `test-results` diagnostics as platform-specific artifacts retained for seven days.
 

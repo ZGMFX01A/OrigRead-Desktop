@@ -18,6 +18,12 @@ describe('OrigRead Desktop release links', () => {
     expect(toOrigReadDesktopReleaseLinks(article, 'linux', 'x64')?.assetName).toBe('OrigRead-1.2.3-x64.AppImage')
   })
 
+  it.each(['x64', 'arm64'])('links %s Macs to the same Universal DMG', arch => {
+    const releases = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases'
+    expect(toOrigReadDesktopReleaseLinks(releases + '/tag/v1.7.1', 'darwin', arch)?.downloadUrl)
+      .toBe(releases + '/download/v1.7.1/OrigRead-1.7.1-universal.dmg')
+  })
+
   it('keeps the Release page available when the current architecture has no published installer', () => {
     expect(toOrigReadDesktopReleaseLinks(
       'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/tag/v1.0.0',

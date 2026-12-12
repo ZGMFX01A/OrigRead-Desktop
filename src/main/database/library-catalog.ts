@@ -10,9 +10,10 @@ import { GroupRow, FeedRow, toSqlBoolean, toGroupRecord, toFeedRecord } from './
 
 /** 按账户与来源职责保留 SQLite 查询；调用方账户由入口显式捕获。 */
 export class SqliteLibraryCatalog {
-  constructor(private readonly database: DatabaseSync, private readonly library: LibraryRepository) {}
+  constructor(private readonly database: DatabaseSync, private readonly library: LibraryRepository, private readonly accountId?: number) {}
 
   getCurrentAccountId(): number {
+    if (this.accountId !== undefined) return this.accountId
     const row = this.database.prepare('SELECT value FROM app_settings WHERE key = ?')
       .get(CURRENT_ACCOUNT_SETTING_KEY) as { value: string } | undefined
     const value = Number(row?.value ?? DEFAULT_LOCAL_ACCOUNT_ID)

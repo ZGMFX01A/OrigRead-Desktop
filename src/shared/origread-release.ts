@@ -55,11 +55,17 @@ function parseReleasePage(articleUrl: string | null | undefined): Omit<OrigReadD
   }
 }
 
-function platformAssetName(version: string, platform: string | null | undefined, arch: string | null | undefined): string | null {
+export function platformAssetName(version: string, platform: string | null | undefined, arch: string | null | undefined): string | null {
   const normalizedPlatform = platform?.trim().toLowerCase()
   const normalizedArch = arch?.trim().toLowerCase()
   if (normalizedPlatform === 'win32' && normalizedArch === 'x64') return `OrigRead-${version}-x64.exe`
-  if (normalizedPlatform === 'darwin' && normalizedArch === 'arm64') return `OrigRead-${version}-arm64.dmg`
+  if (normalizedPlatform === 'darwin' && (normalizedArch === 'x64' || normalizedArch === 'arm64')) {
+    // Release articles have no asset manifest. Tags through v1.7.0 shipped only an ARM build.
+    if (/^1\.(?:[0-6]\.\d+|7\.0)$/.test(version)) {
+      return normalizedArch === 'arm64' ? `OrigRead-${version}-arm64.dmg` : null
+    }
+    return `OrigRead-${version}-universal.dmg`
+  }
   if (normalizedPlatform === 'linux' && normalizedArch === 'x64') return `OrigRead-${version}-x64.AppImage`
   return null
 }

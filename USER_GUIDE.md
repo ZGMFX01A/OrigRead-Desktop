@@ -395,6 +395,14 @@ On the target device, open **Backup & restore**, choose **Restore configuration*
 
 Subscriptions with matching URLs are merged; missing ones are added. Other subscriptions and article history remain. Check sources, services, and reading settings after restoration.
 
+### WebDAV cloud backup
+
+Under **Settings → Backup & restore → WebDAV cloud backup**, enter the HTTPS folder URL, username and app password. Choose the account to back up, then save and test the connection. You can create a missing folder. Once the folder is writable, back up now or enable automatic backups.
+
+While the desktop app is running, it combines changes made within about 30 seconds and skips unchanged configurations. It keeps the latest 10 automatic snapshots from this device by default (adjustable from 1 to 50). Manual snapshots and other devices’ backups are kept. Use a private folder: saved credentials are excluded, but the JSON file is not encrypted.
+
+Connect another device to the same folder, preview a snapshot and select the destination account before restoring. Read-only access is sufficient for restores. Clearing the connection leaves remote snapshots intact.
+
 ### Move between Android and desktop
 
 Compatible configuration backups can transfer subscriptions, rules, and settings supported by both apps. This does not automatically synchronize the whole reading library or make every platform setting identical. Retest services after restoring; local model addresses, font files, and local MCP commands may need reconfiguration on another device.
@@ -415,7 +423,7 @@ Download the matching file from [GitHub Releases](https://github.com/ZGMFX01A/Or
 | System | Installation |
 | --- | --- |
 | Windows 11 x64 | Run the `.exe` installer and choose an installation location |
-| macOS 13+ Apple Silicon | Open the `.dmg` and drag OrigRead into Applications |
+| macOS 13+ · Intel / Apple Silicon | Open the `.dmg` and drag OrigRead into Applications |
 | Linux x64 | Use `.AppImage`, or install `.deb` on Ubuntu / Debian |
 
 If an AppImage will not launch, allow it to run as a program in its file properties.

@@ -21,7 +21,7 @@ interface AccountRow {
 }
 
 export class AccountRepository {
-  constructor(private readonly database: DatabaseSync, private readonly secrets: SecretStore) {}
+  constructor(private readonly database: DatabaseSync, private readonly secrets: SecretStore, private readonly accountId?: number) {}
 
   snapshot(): AccountSnapshot {
     return { currentAccountId: this.currentId(), accounts: this.list() }
@@ -37,6 +37,7 @@ export class AccountRepository {
   }
 
   currentId(): number {
+    if (this.accountId !== undefined) return this.accountId
     const row = this.database.prepare('SELECT value FROM app_settings WHERE key = ?').get(CURRENT_ACCOUNT_SETTING_KEY) as { value:string } | undefined
     const id = Number(row?.value ?? DEFAULT_LOCAL_ACCOUNT_ID)
     if (Number.isSafeInteger(id) && id > 0 && this.get(id)) return id

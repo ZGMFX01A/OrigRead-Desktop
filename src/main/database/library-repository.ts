@@ -32,8 +32,8 @@ export class LibraryRepository {
   private readonly history: SqliteLibraryReadingHistory
   private readonly subscriptions: LibrarySubscriptionMetadata
 
-  constructor(private readonly database: DatabaseSync) {
-    this.catalog = new SqliteLibraryCatalog(database, this)
+  constructor(private readonly database: DatabaseSync, accountId?: number) {
+    this.catalog = new SqliteLibraryCatalog(database, this, accountId)
     this.reader = new SqliteLibraryReader(database, this)
     this.writer = new SqliteLibraryWriter(database, this)
     this.search = new SqliteLibrarySearch(database, this)

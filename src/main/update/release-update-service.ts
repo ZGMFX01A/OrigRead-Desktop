@@ -1,3 +1,4 @@
+import { platformAssetName } from '../../shared/origread-release'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { rename, rm, stat } from 'node:fs/promises'
@@ -392,7 +393,11 @@ export function selectReleaseAsset(assets: GitHubReleaseAssetPayload[], platform
   const supported = parsed.filter((asset) => {
     const name = asset.name.toLowerCase()
     if (platform === 'win32') return name.endsWith('.exe')
-    if (platform === 'darwin') return name.endsWith('.dmg')
+    if (platform === 'darwin') {
+      if (arch !== 'x64' && arch !== 'arm64') return false
+      if (name.endsWith('-universal.dmg')) return true
+      return arch === 'x64' ? /-(x64|amd64|x86_64)\.dmg$/.test(name) : /-(arm64|aarch64)\.dmg$/.test(name)
+    }
     if (platform === 'linux') return name.endsWith('.appimage') || name.endsWith('.deb')
     return false
   })
@@ -443,11 +448,7 @@ export function buildFallbackReleaseAsset(
   arch: string
 ): DesktopReleaseAsset | null {
   const version = normalizeVersion(tagName)
-  const normalizedArch = arch.toLowerCase()
-  let fileName = ''
-  if (platform === 'win32' && normalizedArch === 'x64') fileName = `OrigRead-${version}-x64.exe`
-  if (platform === 'darwin' && normalizedArch === 'arm64') fileName = `OrigRead-${version}-arm64.dmg`
-  if (platform === 'linux' && normalizedArch === 'x64') fileName = `OrigRead-${version}-x64.AppImage`
+  const fileName = platformAssetName(version, platform, arch)
   if (!fileName) return null
   return {
     id: 0,
@@ -553,6 +554,7 @@ function assetScore(asset: DesktopReleaseAsset, platform: NodeJS.Platform, arch:
   let score = 0
   // 平台已经由扩展名筛选，不再依赖 Windows/macOS/Linux 出现在文件名中。
   // 这样新产物可以统一使用 OrigRead-{version}-{arch}.{ext}，同时旧 Release 仍可兼容。
+  if (platform === 'darwin' && name.endsWith('-universal.dmg')) return 40
   if (platform === 'linux' && name.endsWith('.appimage')) score += 30
   if (arch === 'x64' && (name.includes('x64') || name.includes('amd64'))) score += 20
   if (arch === 'arm64' && (name.includes('arm64') || name.includes('aarch64'))) score += 20

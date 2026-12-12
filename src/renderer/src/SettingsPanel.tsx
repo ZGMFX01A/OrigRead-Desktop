@@ -1,5 +1,7 @@
+import { accountTypeLabelKey } from './account-type-label'
+import { WebDavSettings } from './WebDavSettings'
 import { DESKTOP_LANGUAGES, DESKTOP_LANGUAGE_LABELS } from '../../shared/locale'
-import { ArrowDown, ArrowRight, ArrowUp, BookOpenText, Bot, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clock3, Copy, DatabaseBackup, FileJson2, Filter, Globe2, Languages, Link2, ListChecks, MessageSquareText, Pencil, Plus, RefreshCw, Settings2, Trash2, Upload, Download, CircleHelp, Sparkles, FileText, Search, RadioTower, RotateCcw, X, Eye, EyeOff, Save, ExternalLink, Monitor, Smartphone, Keyboard, MessageSquareWarning, UserRound } from 'lucide-react'
+import { Cloud, ArrowDown, ArrowRight, ArrowUp, BookOpenText, Bot, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, Clock3, Copy, DatabaseBackup, FileJson2, Filter, Globe2, Languages, Link2, ListChecks, MessageSquareText, Pencil, Plus, RefreshCw, Settings2, Trash2, Upload, Download, CircleHelp, Sparkles, FileText, Search, RadioTower, RotateCcw, X, Eye, EyeOff, Save, ExternalLink, Monitor, Smartphone, Keyboard, MessageSquareWarning, UserRound } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AiProviderProfile, AiSettings } from '../../shared/ai'
@@ -387,7 +389,6 @@ function AccountDetailsEditor({account,isCurrent,accountCount,syncState,locale,o
   </SettingsSection>
 }
 
-function accountTypeLabelKey(type:AccountType):string{return type==='local'?'accountTypeLocal':type==='fresh_rss'?'accountTypeFreshRSS':type==='google_reader'?'accountTypeGoogleReader':'accountTypeFever'}
 
 const KEEP_ARCHIVED_OPTIONS = [
   { value: 0, labelKey: 'keepArchivedAlways' },
@@ -1484,7 +1485,11 @@ export function BackupSettingsPage({onRestored}:{onRestored?:()=>void}):React.JS
       {includeSecrets&&<SettingRow title={t('backupPassword')} description={t('backupPasswordDescription')}><input aria-label={t('backupPassword')} type="password" value={password} onChange={(e)=>setPassword(e.target.value)}/></SettingRow>}
       <SettingsActionRow icon={<Download size={16}/>} searchId="exportBackup" title={t('exportBackup')} description={t('exportBackupDescription')} disabled={busy||(includeSecrets&&password.length<6)} onClick={async()=>{setBusy(true);try{const r=await window.origread.exportConfigurationBackup(includeSecrets?password:'');if(!r.cancelled)setStatus(r.ok?`${t('backupSaved')}: ${r.path}`:r.error??'Error')}catch(error){setStatus(errorText(error))}finally{setBusy(false)}}}/>
       <SettingsActionRow icon={<Upload size={16}/>} searchId="restoreBackup" title={t('restoreBackup')} description={t('restoreBackupDescription')} disabled={busy} onClick={async()=>{setBusy(true);try{const r=await window.origread.restoreConfigurationBackup(password);if(!r.cancelled){setStatus(r.ok?t('restoreSuccess',{feeds:r.restoreResult?.feedsAdded??0,updated:r.restoreResult?.feedsUpdated??0}):r.error??'Error');if(r.ok)onRestored?.()}}catch(error){setStatus(errorText(error))}finally{setBusy(false)}}}/>
-    </SettingsSection>{status&&<StatusText text={status}/>}</>
+    </SettingsSection>{status&&<StatusText text={status}/>}
+    <SettingsSection icon={<Cloud size={17}/>} title={t('webdav_title')} searchId="webdav_title">
+      <WebDavSettings onRestored={onRestored}/>
+    </SettingsSection>
+  </>
 }
 
 function RuleRepositoryList<T extends {id:string;name:string;enabled:boolean}>({rules,describe,onToggle,onDelete}:{rules:T[];describe:(rule:T)=>string;onToggle:(id:string,value:boolean)=>void;onDelete:(id:string)=>void}){const{t}=useTranslation();return <div className="rule-list">{rules.map((rule)=><div className="rule-row" key={rule.id}><Toggle ariaLabel={rule.name} checked={rule.enabled} onChange={(v)=>onToggle(rule.id,v)}/><div><strong>{rule.name}</strong><span>{describe(rule)}</span></div><button className="icon-button danger" title={t('delete')} aria-label={t('delete')} onClick={()=>onDelete(rule.id)}><Trash2 size={14}/></button></div>)}</div>}

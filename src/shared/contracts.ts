@@ -246,6 +246,8 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   setWebsiteSourceDynamicRendering(feedId: string, enabled: boolean): Promise<WebsiteSourceRuleSettings>
   importOpml(): Promise<OpmlImportFileResult>
   exportOpml(attachInfo?: boolean): Promise<OpmlExportFileResult>
+  onWebDavChanged(listener: (settings: import('./webdav').DavSettings) => void): () => void
+  webdav(action: import('./webdav').DavAction): Promise<import('./webdav').DavResult>
   exportConfigurationBackup(password?: string): Promise<ConfigurationBackupFileResult>
   restoreConfigurationBackup(password?: string): Promise<ConfigurationBackupFileResult>
   importRuleFile(kind: 'website' | 'json' | 'filter'): Promise<{ ok:boolean;cancelled:boolean;count:number;error:string|null }>
@@ -450,6 +452,8 @@ export const IPC_CHANNELS = {
   setWebsiteSourceDynamicRendering: 'rules:source:set-dynamic',
   importOpml: 'opml:import',
   exportOpml: 'opml:export',
+  webdavChanged: 'backup:webdav-changed',
+  webdav: 'backup:webdav',
   exportConfigurationBackup: 'backup:export',
   restoreConfigurationBackup: 'backup:restore',
   importRuleFile: 'rules:file:import',

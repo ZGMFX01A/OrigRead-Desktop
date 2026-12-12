@@ -75,17 +75,17 @@ export class ConfigurationBackupService {
         name: group.name
       }))
     } : undefined
-    const mcpRemoteSecrets=this.mcpRemote?.exportBackupSecrets()
-    const secrets:ConfigurationBackupSecrets={
+    const mcpRemoteSecrets=password ? this.mcpRemote?.exportBackupSecrets() : undefined
+    const secrets:ConfigurationBackupSecrets=password ? {
       translationApiKeys:Object.fromEntries(TRANSLATION_PROVIDER_TYPES.map((type)=>[type,this.translation.getApiKey(type)]).filter(([,value])=>Boolean(value))) as Partial<Record<TranslationProviderType,string>>,
       aiApiKeys:Object.fromEntries(ai.providers.map((provider)=>[provider.id,this.ai.getApiKey(provider.id)]).filter(([,value])=>Boolean(value))),
       ...(this.webSearch?{webSearchApiKeys:this.webSearch.exportApiKeys()}:{}),
       ...(mcpRemoteSecrets&&Object.keys(mcpRemoteSecrets.credentials).length>0?{mcpRemoteCredentials:mcpRemoteSecrets.credentials}:{}),
       ...(mcpRemoteSecrets&&Object.keys(mcpRemoteSecrets.oauth).length>0?{mcpRemoteOAuth:mcpRemoteSecrets.oauth}:{}),
       ...(this.mcpLocal?{mcpLocalEnvironments:this.mcpLocal.exportBackupEnvironments()}:{}),
-    }
+    } : {translationApiKeys:{}, aiApiKeys:{}}
     const editionConfiguration = this.exportEditionConfiguration(ai.reasoningEffort ?? 'AUTO')
-    if (editionConfiguration) secrets.editionSecrets = exportEditionSecrets(secrets,this.mcpRemote?.exportBackupState())
+    if (password && editionConfiguration) secrets.editionSecrets = exportEditionSecrets(secrets,this.mcpRemote?.exportBackupState())
     const hasSecrets=Object.keys(secrets.translationApiKeys).length>0||Object.keys(secrets.aiApiKeys).length>0||Object.keys(secrets.webSearchApiKeys??{}).length>0||Object.keys(secrets.mcpRemoteCredentials??{}).length>0||Object.keys(secrets.mcpRemoteOAuth??{}).length>0||Object.keys(secrets.mcpLocalEnvironments??{}).length>0||hasEditionSecrets(secrets.editionSecrets)
     const includeSecrets=Boolean(password)
     if(includeSecrets&&password.length<6)throw new Error('备份密码至少需要 6 个字符')

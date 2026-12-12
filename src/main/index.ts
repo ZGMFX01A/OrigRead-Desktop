@@ -66,6 +66,7 @@ import { TranslationSettingsRepository } from './translation/translation-setting
 import { TranslationService, validateTranslationTarget } from './translation/translation-service'
 import { registerTranslationIpc } from './translation/translation-ipc'
 import { ArticleFilterRepository } from './filter/article-filter-repository'
+import { WebDavService } from './backup/webdav-service'
 import { ConfigurationBackupService } from './backup/configuration-backup-service'
 import { OpmlService } from './import-export/opml-service'
 import { FeedDiscoveryCatalog } from './discovery/feed-discovery-catalog'
@@ -193,6 +194,8 @@ let translationService: TranslationService | null = null
 let activeTranslationRequest: { articleId: string; requestId?: string; senderId: number; controller: AbortController } | null = null
 let stopListTranslationRequests = (): void => {}
 let articleFilterRepository: ArticleFilterRepository | null = null
+let webdavService: WebDavService | null = null
+let webdavStartupError = 'WebDAV service is not ready'
 let configurationBackupService: ConfigurationBackupService | null = null
 let opmlService: OpmlService | null = null
 let feedDiscoveryCatalog: FeedDiscoveryCatalog | null = null
@@ -1886,6 +1889,20 @@ function registerIpcHandlers(): void {
       return { ok: false, cancelled: false, path: null, error: formatIpcErrorMessage(error) }
     }
   })
+  async function refreshAfterRestore() {
+    mainWindowChrome?.refresh()
+    await Promise.allSettled([mcpRemoteClientManager?.disconnectAll(),mcpLocalClientManager?.disconnectAll()])
+    mcpToolCatalogService?.invalidateAll()
+    mcpToolRuntimeBridge?.sync()
+    periodicSyncScheduler?.reconfigure()
+  }
+  ipcMain.handle(IPC_CHANNELS.webdav, async (event, action: import('../shared/webdav').DavAction) => {
+    assertTrustedSender(event)
+    if (!webdavService) throw new Error(webdavStartupError)
+    const result = await webdavService.run(action)
+    if (result.restored) await refreshAfterRestore()
+    return result
+  })
   ipcMain.handle(IPC_CHANNELS.exportConfigurationBackup, async (event, password?: unknown) => {
     assertTrustedSender(event);if(!configurationBackupService)throw new Error('Backup service is not ready');try{const content=await configurationBackupService.exportBackup(password===undefined?'':validateOptionalText(password,'password',1_024));const selected=await showSaveDialog({title:'导出 OrigRead 配置备份',defaultPath:`OrigRead-Configuration-${new Date().toISOString().slice(0,10)}.json`,filters:[{name:'OrigRead JSON Backup',extensions:['json']}]});if(selected.canceled||!selected.filePath)return{ok:false,cancelled:true,path:null,error:null};await writeFile(selected.filePath,content,'utf8');return{ok:true,cancelled:false,path:selected.filePath,error:null}}catch(error){return{ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error)}}
   })
@@ -1901,11 +1918,7 @@ function registerIpcHandlers(): void {
       // 恢复的来源和账户配置必须仍属于开始操作时的目标账户。
       if (accountService.current().id !== targetAccountId) throw new Error('账户已切换，请重新恢复配置')
       const restoreResult=await configurationBackupService.restoreBackup(content,password===undefined?'':validateOptionalText(password,'password',1_024))
-      mainWindowChrome?.refresh()
-      await Promise.allSettled([mcpRemoteClientManager?.disconnectAll(),mcpLocalClientManager?.disconnectAll()])
-      mcpToolCatalogService?.invalidateAll()
-      mcpToolRuntimeBridge?.sync()
-      periodicSyncScheduler?.reconfigure()
+      await refreshAfterRestore()
       return{ok:true,cancelled:false,path,restoreResult,error:null}
     }catch(error){return{ok:false,cancelled:false,path:null,error:formatIpcErrorMessage(error)}}
   })
@@ -2572,7 +2585,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     webSearchRouter
   )
   translationSettingsRepository = new TranslationSettingsRepository(desktopDatabase.connection, secretStore, systemLanguage)
-  articleFilterRepository = new ArticleFilterRepository(join(app.getPath('userData'), 'article-filter-rules.json'))
+  const configurationChanged = () => webdavService?.configurationChanged()
+  articleFilterRepository = new ArticleFilterRepository(join(app.getPath('userData'), 'article-filter-rules.json'), configurationChanged)
   feedDiscoveryCatalog = new FeedDiscoveryCatalog()
   rssHubSettingsRepository = new RssHubSettingsRepository(desktopDatabase.connection)
   rssHubResolver = new RssHubResolver(
@@ -2584,12 +2598,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     new RssDiscoveryService(),
     { resolver: rssHubResolver, articleFilters: articleFilterRepository }
   )
-  jsonRuleRepository = new JsonRuleRepository(join(app.getPath('userData'), 'json-source-rules.json'))
+  jsonRuleRepository = new JsonRuleRepository(join(app.getPath('userData'), 'json-source-rules.json'), configurationChanged)
   jsonSourceService = new JsonSourceService(jsonRuleRepository, new JsonArticleParser())
   jsonSubscriptionService = new JsonSubscriptionService(libraryRepository, jsonSourceService, articleFilterRepository)
   jsonSourceRepairService = new JsonSourceRepairService(libraryRepository, jsonSourceService, jsonSubscriptionService)
-  websiteRuleRepository = new WebsiteRuleRepository(join(app.getPath('userData'), 'website-rules.json'))
-  websitePreferenceRepository = new WebsiteParsePreferenceRepository(join(app.getPath('userData'), 'website-parse-preferences.json'))
+  websiteRuleRepository = new WebsiteRuleRepository(join(app.getPath('userData'), 'website-rules.json'), configurationChanged)
+  websitePreferenceRepository = new WebsiteParsePreferenceRepository(join(app.getPath('userData'), 'website-parse-preferences.json'), configurationChanged)
   const dynamicWebsiteRenderer = new ElectronDynamicWebsiteRenderer()
   websiteSourceService = new WebsiteSourceService(
     websiteRuleRepository,
@@ -2628,12 +2642,31 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     llmTaskPromptCustomizer
   )
   translationService.startMaintenance()
-  configurationBackupService = new ConfigurationBackupService(
-    app.getVersion(), libraryRepository, settingsRepository, websiteRuleRepository, jsonRuleRepository,
-    articleFilterRepository, websitePreferenceRepository, rssHubSettingsRepository, translationSettingsRepository, aiSettingsRepository,
-    accountRepository, llmSkillRepository, llmQuickMessageRepository, llmCustomizationSettingsRepository, webSearchRepository,
-    mcpRemoteRepository, mcpLocalRepository, desktopDatabase.connection, secretStore
-  )
+  const connection = desktopDatabase.connection
+  const backupDependencies = [
+    settingsRepository, websiteRuleRepository, jsonRuleRepository, articleFilterRepository,
+    websitePreferenceRepository, rssHubSettingsRepository, translationSettingsRepository, aiSettingsRepository
+  ] as const
+  const extensions = [
+    llmSkillRepository, llmQuickMessageRepository, llmCustomizationSettingsRepository, webSearchRepository,
+    mcpRemoteRepository, mcpLocalRepository, connection, secretStore
+  ] as const
+  const makeBackup = (library: LibraryRepository, accounts: AccountRepository) =>
+    new ConfigurationBackupService(app.getVersion(), library, ...backupDependencies, accounts, ...extensions)
+  configurationBackupService = makeBackup(libraryRepository, accountRepository)
+  try {
+    webdavService = new WebDavService(
+      app.getPath('userData'), connection, secretStore, accountRepository,
+      id => makeBackup(new LibraryRepository(connection, id), new AccountRepository(connection, secretStore, id)),
+      () => net.isOnline(), {
+        changed: settings => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.webdavChanged, settings)
+        }
+      }
+    )
+  } catch (error) {
+    webdavStartupError = formatIpcErrorMessage(error)
+  }
   sourceSyncService = new SourceSyncService(
     libraryRepository,
     { rss: rssSubscriptionService, json: jsonSubscriptionService, website: websiteSubscriptionService },
@@ -2721,6 +2754,7 @@ app.on('before-quit', (event) => {
   if (applicationShutdownStarted) return
   event.preventDefault()
   applicationShutdownStarted = true
+  webdavService?.stop()
   void (async () => {
     try {
       periodicSyncScheduler?.stop()

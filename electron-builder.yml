@@ -23,9 +23,10 @@ nsis:
   createStartMenuShortcut: true
 mac:
   target:
-    - dmg
+    - target: dmg
+      arch: [universal]
   category: public.app-category.news
-  artifactName: OrigRead-${version}-arm64.${ext}
+  artifactName: OrigRead-${version}-${arch}.${ext}
 linux:
   target:
     - AppImage

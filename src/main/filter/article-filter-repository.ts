@@ -11,7 +11,7 @@ export class ArticleFilterRepository {
   private cachedRawState: string | null = null
   private cachedBundle: ArticleFilterRuleBundle | null = null
   private readonly compiledPatterns = new Map<string, RegExp>()
-  constructor(private readonly file: string) {}
+  constructor(private readonly file: string, private readonly onChanged?: () => void) {}
 
   exportRawState(): string | null {
     this.load()
@@ -68,6 +68,7 @@ export class ArticleFilterRepository {
   private write(value: ArticleFilterRuleBundle): ArticleFilterRuleBundle {
     const raw = JSON.stringify(value, null, 2)
     writeAtomicTextFile(this.file, raw)
+    this.onChanged?.()
     this.refreshCache(value)
     this.cachedRawState = raw
     return structuredClone(value)

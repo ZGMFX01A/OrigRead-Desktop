@@ -258,6 +258,12 @@ const api: OrigReadDesktopApi = Object.freeze({
   setWebsiteSourceDynamicRendering: (feedId: string, enabled: boolean) => ipcRenderer.invoke(IPC_CHANNELS.setWebsiteSourceDynamicRendering, feedId, enabled),
   importOpml: () => ipcRenderer.invoke(IPC_CHANNELS.importOpml),
   exportOpml: (attachInfo = true) => ipcRenderer.invoke(IPC_CHANNELS.exportOpml, attachInfo),
+  onWebDavChanged: (listener: (settings: import('../shared/webdav').DavSettings) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, settings: import('../shared/webdav').DavSettings) => listener(settings)
+    ipcRenderer.on(IPC_CHANNELS.webdavChanged, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.webdavChanged, wrapped)
+  },
+  webdav: (action: import('../shared/webdav').DavAction) => ipcRenderer.invoke(IPC_CHANNELS.webdav, action),
   exportConfigurationBackup: (password?: string) => ipcRenderer.invoke(IPC_CHANNELS.exportConfigurationBackup, password),
   restoreConfigurationBackup: (password?: string) => ipcRenderer.invoke(IPC_CHANNELS.restoreConfigurationBackup, password),
   importRuleFile: (kind: 'website' | 'json' | 'filter') => ipcRenderer.invoke(IPC_CHANNELS.importRuleFile, kind),

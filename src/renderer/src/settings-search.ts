@@ -81,6 +81,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
   setting('rsshub', 'rssHubInstanceList', ['RSSHub', '实例', 'instance'], { descriptionKey: 'rssHubInstanceListDescription' }),
   setting('rsshub', 'rssHubAddInstance', ['RSSHub', '自建', '添加实例', 'add instance', 'self hosted']),
   setting('backup', 'backupIncludeSecrets', ['备份密钥', '备份密码', '加密', 'backup password', 'secrets', 'encryption'], { descriptionKey: 'backupIncludeSecretsDescription', sectionKey: 'backupScopeTitle' }),
+  setting('backup', 'webdav_title', ['WebDAV', '云备份', '自动备份', '坚果云', 'Nextcloud', 'cloud backup']),
   setting('backup', 'exportBackup', ['备份', '导出', 'export', 'backup'], { descriptionKey: 'exportBackupDescription', sectionKey: 'backupScopeTitle' }),
   setting('backup', 'restoreBackup', ['恢复', '导入', 'import', 'restore'], { descriptionKey: 'restoreBackupDescription', sectionKey: 'backupScopeTitle' }),
   setting('about', 'keyboardShortcuts', ['快捷键', 'keyboard', 'shortcuts'], { descriptionKey: 'keyboardShortcutsDescription', sectionKey: 'supportAndHelp' }),

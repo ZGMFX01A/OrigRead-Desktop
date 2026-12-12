@@ -11,7 +11,7 @@ const HOST_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/
 const MAX_JSON_RULE_ITEMS = 200
 
 export class JsonRuleRepository {
-  constructor(private readonly ruleFile: string) {}
+  constructor(private readonly ruleFile: string, private readonly onChanged?: () => void) {}
 
   exportRawState(): string | null {
     return existsSync(this.ruleFile) ? readFileSync(this.ruleFile, 'utf8') : null
@@ -231,5 +231,6 @@ export class JsonRuleRepository {
       this.ruleFile,
       JSON.stringify({ schemaVersion: JSON_RULE_SCHEMA_VERSION, rules }, null, 2),
     )
+    this.onChanged?.()
   }
 }
