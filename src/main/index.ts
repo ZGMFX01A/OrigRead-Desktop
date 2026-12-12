@@ -2272,7 +2272,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.configureSyncEndpoint, (event, input: unknown) => {
     assertTrustedSender(event)
     if (!desktopSyncService) throw new Error('Sync service is not ready')
-    return desktopSyncService.configureEndpoint(validateSyncEndpointInput(input))
+    return desktopSyncService.connectEndpoint(validateSyncEndpointInput(input))
   })
   ipcMain.handle(IPC_CHANNELS.removeSyncEndpoint, (event, endpointId: unknown) => {
     assertTrustedSender(event)
@@ -2823,6 +2823,7 @@ function validateSyncEndpointInput(value: unknown): SyncEndpointInput {
     displayName: validateText(record.displayName, 'displayName', 200).trim()
   }
   if (record.endpointId !== undefined) result.endpointId = validateId(record.endpointId, 'endpointId')
+  if (record.setupToken !== undefined) result.setupToken = validateOptionalText(record.setupToken, 'setupToken', 16_384)
   if (record.accessToken !== undefined) result.accessToken = validateOptionalText(record.accessToken, 'accessToken', 16_384)
   if (record.enabled !== undefined) result.enabled = validateBoolean(record.enabled, 'enabled')
   return result

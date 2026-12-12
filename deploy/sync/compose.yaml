@@ -1,0 +1,24 @@
+services:
+  sync:
+    image: origread-sync:1.0.0
+    build:
+      context: ../../out/sync-server
+      dockerfile: ../../deploy/sync/Dockerfile
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:18787:8787"
+    environment:
+      SYNC_SERVER_INSTANCE: ${SYNC_SERVER_INSTANCE:?Set an instance identity}
+      SYNC_SERVER_ADMIN_TOKEN_FILE: /run/secrets/setup
+    secrets: [setup]
+    volumes:
+      - type: bind
+        source: ${SYNC_SERVER_DATA:?Set the local data directory}
+        target: /data
+        bind:
+          create_host_path: false
+secrets:
+  setup:
+    file: ${SYNC_SERVER_SETUP_FILE:?Set a private setup token file}

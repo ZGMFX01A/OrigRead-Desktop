@@ -317,7 +317,8 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
     try {
       const headers = syncRequestHeaders(this.options, { path, init })
-      const requestInit = { ...init, headers, signal: controller.signal }
+      // 签名绑定请求资源，不能把凭据和正文交给 30x 指定的新地址。
+      const requestInit: RequestInit = { ...init, headers, signal: controller.signal, redirect: 'error' }
       const peer = this.options.peerPublicKeySpkiBase64 ? await this.getLanTlsPeer() : null
       this.options.authorizeRequest?.()
       const received = peer

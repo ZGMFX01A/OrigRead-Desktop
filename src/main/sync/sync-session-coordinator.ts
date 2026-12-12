@@ -68,6 +68,8 @@ export interface SyncSessionRunOptions extends Omit<SyncIngestOptions, 'now'> {
   endpointId?: string
   localAccountId?: number
   allowStableGc?: boolean
+  /** 持久端点可在 LAN 历史已压缩后首次加入。 */
+  durableServer?: boolean
   automaticMaintenance?: boolean
   maxOperations?: number
   maxBatches?: number
@@ -1164,6 +1166,19 @@ export class SyncSessionCoordinator {
     }
 
     await pushMissing()
+
+    // 新服务器或旧备份可能没有 LAN 已压缩的前缀。普通日志补不齐时，只有 OWNER 能发布恢复基线。
+    if (options.durableServer && options.localAccountId != null) {
+      remoteState = await readRemoteState()
+      const compacted = filterCoverageByPolicy(this.state.getCoverage(syncSpaceId).stableGc, remoteState.policyByLane)
+      const available = mergeSyncCoverage(remoteState.coverage.snapshot, remoteState.coverage.retained)
+      const owner = this.runtime.findDeviceIdentity()
+      if (!coverageDominates(available, compacted) && owner && this.runtime.findActiveGrant(syncSpaceId, owner.deviceId)?.isOwner) {
+        await reportStage('SYNCING_SNAPSHOT')
+        await pushLocalRecoverySnapshot(options.localAccountId)
+        remoteState = await readRemoteState()
+      }
+    }
 
     const pendingMissingGenesisBaselines = (): Array<{ lane: string; baselineId: string }> => {
       const observed = this.runtime.observedGenesisBaselinesByLane(syncSpaceId)

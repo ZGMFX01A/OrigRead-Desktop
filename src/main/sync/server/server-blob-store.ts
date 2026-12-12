@@ -99,10 +99,12 @@ export class ServerBlobStore {
       replicaId: this.serverReplicaId, totalBytes: chunk.totalBytes, persistedAt: manifest.updated_at }
   }
 
-  /** 旧版部分文件未使用 .part 后缀；首次续写时由 resume 迁移。 */
-  private readPath(namespace: string, hash: string): string {
+  /** 进程可能在文件同步后、提交元数据前退出。只恢复已确认的前缀，完整副本绝不从暂存区读取。 */
+  private readPath(namespace: string, hash: string, manifest: Manifest): string {
     const path = join(this.blobDirectory, namespace, hash)
-    return existsSync(path) ? path : path + '.part'
+    if (manifest.complete) return path
+    this.resume(path, manifest.received_bytes)
+    return path + '.part'
   }
 
   /** 回执与磁盘内容一致才报告完整副本。 */
@@ -114,22 +116,22 @@ export class ServerBlobStore {
     const blobKey = `${namespace}:${hash}`
     const manifest = this.database.prepare(
       'SELECT expected_bytes,received_bytes,complete,updated_at FROM sync_server_blob_manifest WHERE hash=? LIMIT 1'
-    ).get(blobKey) as { expected_bytes: number; received_bytes: number; complete: number; updated_at: number } | undefined
+    ).get(blobKey) as unknown as Manifest | undefined
     if (!manifest) return null
-    const path = this.readPath(namespace, hash)
+    const path = this.readPath(namespace, hash, manifest)
     const durableBytes = existsSync(path) ? statSync(path).size : 0
     if (durableBytes !== Number(manifest.received_bytes)) {
       throw new SyncServerError(409, 'BLOB_SIZE', 'Blob durable prefix does not match its manifest')
     }
-    if (manifest.complete === 1 &&
-      (durableBytes !== Number(manifest.expected_bytes) || sha256FileHex(path) !== hash)) {
+    const prefixHash = sha256FileHex(path, durableBytes)
+    if (manifest.complete === 1 && (durableBytes !== manifest.expected_bytes || prefixHash !== hash)) {
       throw new SyncServerError(409, 'BLOB_HASH', 'Durable blob is missing or corrupt')
     }
     return {
       hash,
       totalBytes: Number(manifest.expected_bytes),
       receivedBytes: durableBytes,
-      receivedPrefixSha256: sha256FileHex(path, durableBytes),
+      receivedPrefixSha256: prefixHash,
       complete: manifest.complete === 1,
       replicaId: manifest.complete === 1 ? this.serverReplicaId : null,
       persistedAt: manifest.complete === 1 ? Number(manifest.updated_at) : null
@@ -142,10 +144,10 @@ export class ServerBlobStore {
     if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isSafeInteger(offset) || offset < 0) throw new SyncServerError(400, 'BLOB_MISSING', 'Invalid Blob hash or offset')
     if (!syncSpaceId.trim() || (length != null && (!Number.isSafeInteger(length) || length < 0))) throw new SyncServerError(400, 'BLOB_SIZE', 'Invalid Blob scope or range')
     const namespace = sha256Hex(syncSpaceId)
-    const path = this.readPath(namespace, hash)
-    if (!existsSync(path)) throw new SyncServerError(404, 'BLOB_MISSING', `Blob ${hash} is not available`)
-    const manifest = this.database.prepare('SELECT * FROM sync_server_blob_manifest WHERE hash=? LIMIT 1').get(`${namespace}:${hash}`) as { expected_bytes: number; complete: number } | undefined
-    if (!manifest) throw new SyncServerError(404, 'BLOB_MISSING', 'Blob has no durable manifest')
+    const manifest = this.database.prepare('SELECT * FROM sync_server_blob_manifest WHERE hash=? LIMIT 1').get(`${namespace}:${hash}`) as unknown as Manifest | undefined
+    if (!manifest) throw new SyncServerError(404, 'BLOB_MISSING', 'Blob is not available')
+    const path = this.readPath(namespace, hash, manifest)
+    if (!existsSync(path)) throw new SyncServerError(404, 'BLOB_MISSING', 'Missing Blob file')
     const durableBytes = statSync(path).size
     if (manifest.complete === 1 && (durableBytes !== Number(manifest.expected_bytes) || sha256FileHex(path) !== hash)) {
       throw new SyncServerError(409, 'BLOB_HASH', 'Durable blob is missing or corrupt')

@@ -1,0 +1,36 @@
+/* 与设置页共用主题色，避免系统原生输入框和按钮在深色模式下反白。 */
+.sync-settings-pane {
+  --color-text-secondary: var(--muted);
+  --color-surface: var(--surface, var(--background));
+  --color-border: var(--border);
+  --color-primary: var(--accent);
+  color: var(--text);
+}
+.sync-settings-pane .input,
+.sync-settings-pane .button {
+  box-sizing: border-box;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface, transparent);
+  color: var(--text);
+  padding: 7px 12px;
+  font: inherit;
+  font-size: calc(13px * var(--ui-font-scale, 1));
+}
+.sync-settings-pane .input { min-width: 0; width: 100%; }
+.sync-settings-pane .input:focus-visible,
+.sync-settings-pane .button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sync-settings-pane .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sync-settings-pane .button:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.sync-settings-pane .button-primary { color: white; border-color: var(--accent); background: var(--accent); }
+.sync-settings-pane .button-primary:hover { background: var(--accent-strong); color: white; }
+.sync-settings-pane .button:disabled { cursor: default; opacity: .6; }
+.sync-settings-pane [role=alert] { overflow-wrap: anywhere; }

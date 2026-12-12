@@ -20,6 +20,7 @@ import { DesktopMdnsDiscoveryProvider, DesktopMdnsAdvertisementProvider } from '
 import { SyncStateRepository, type SyncEndpointConfigRecord, type SyncTrustedDeviceRecord } from './sync-state-repository'
 import { SyncRuntimeRepository, computeActiveGrant } from './sync-runtime-repository'
 import { SyncEndpointUrl } from './sync-endpoint-url'
+import { cloudAddress, provisionServer } from './sync-cloud-endpoint'
 import { SyncSessionCoordinator } from './sync-session-coordinator'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
@@ -59,6 +60,7 @@ export class DesktopSyncService {
   private readonly activeSessions = new Map<string, Set<SyncHttpEndpointSession>>()
   private readonly continuations = new Map<string, ReturnType<typeof setTimeout>>()
   private businessDataChangedListener?: (localAccountId: number) => void
+  private readonly cloudLifetime = new AbortController()
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null
   private readonly reconnect = new SyncLanReconnectScheduler({
     discover: async (signal) => { await this.discoverLan(1_500, signal) },
@@ -99,7 +101,9 @@ export class DesktopSyncService {
     this.maintenanceTimer = setInterval(() => {
       try {
         const binding = this.runtime.findBinding(this.localAccountId())
-        if (binding) this.sessions.maintainLocal(binding.syncSpaceId)
+        if (!binding) return
+        this.sessions.maintainLocal(binding.syncSpaceId)
+        if (binding.lifecycleState === 'ACTIVE') this.refreshCloud(binding.syncSpaceId)
       } catch (error) { console.error('Local Sync maintenance failed:', error) }
     }, MAINTENANCE_POLL_MS)
     this.maintenanceTimer.unref?.()
@@ -139,8 +143,40 @@ export class DesktopSyncService {
     }
   }
 
+  /** 复用维护时钟触发空闲云端点，不重复启动手动会话或盲重试需要用户处理的授权错误。 */
+  private refreshCloud(space: string): void {
+    for (const endpoint of this.state.listEndpoints(space)) {
+      if (endpoint.kind !== 'SERVER' || !endpoint.enabled || this.activeSessions.has(endpoint.endpointId)) continue
+      if (endpoint.lastError && /Sync endpoint (401|403)|AUTH_REVOKED|SNAPSHOT_INCOMPATIBLE/.test(endpoint.lastError)) continue
+      void this.run(endpoint.endpointId, this.cloudLifetime.signal).catch(error => {
+        // 运行历史已持久化原始失败，退出时的主动取消不再重复记录。
+        if (!this.cloudLifetime.signal.aborted) console.error('Cloud synchronization failed:', error)
+      })
+    }
+  }
+
   activateGenesis(): Promise<DesktopGenesisCutoverResult> {
     return this.genesis.runPagedAsync({ localAccountId: this.requirePhaseAAccount() })
+  }
+
+  /** 用户只在空服务器上提交一次设置令牌。网络失败或账户切换都不能留下错误的绑定。 */
+  async connectEndpoint(input: SyncEndpointInput): Promise<SyncEndpointConfig> {
+    if (input.kind !== 'SERVER') return this.configureEndpoint(input)
+    const account = this.requirePhaseAAccount()
+    const space = this.runtime.findBinding(account)?.syncSpaceId
+    if (!space || input.syncSpaceId !== space) throw new Error('请先在当前本地账户启用同步')
+    const url = cloudAddress(input.url)
+    if (input.setupToken) {
+      const root = this.runtime.listAuthObjects(space)[0]
+      if (!root || root.authorDeviceId !== this.runtime.findDeviceIdentity()?.deviceId) {
+        throw new Error('请在创建该同步空间的设备上初始化服务器')
+      }
+      await provisionServer({ url, root, token: input.setupToken })
+    }
+    if (account !== this.requirePhaseAAccount() || this.runtime.findBinding(account)?.syncSpaceId !== space) {
+      throw new Error('同步空间已切换，请重新连接')
+    }
+    return this.configureEndpoint({ ...input, url })
   }
 
   configureEndpoint(input: SyncEndpointInput): SyncEndpointConfig {
@@ -153,12 +189,16 @@ export class DesktopSyncService {
     const now = Date.now()
     const endpointId = input.endpointId?.trim() || randomUUID()
     const existing = this.state.findEndpoint(endpointId)
+    if (existing && (existing.kind !== input.kind || existing.syncSpaceId !== input.syncSpaceId)) {
+      throw new Error('端点不能更改所属空间或传输类型')
+    }
     const normalizedUrl = parsed.toString()
     if (
       existing &&
-      (existing.syncSpaceId !== input.syncSpaceId || existing.url !== normalizedUrl || existing.kind !== input.kind)
+      existing.url !== normalizedUrl
     ) {
       this.state.deleteCursor(endpointId)
+      this.secrets.delete(`${TOKEN_PREFIX}${endpointId}`)
     }
     const record: SyncEndpointConfigRecord = {
       endpointId, syncSpaceId: input.syncSpaceId, kind: input.kind, url: normalizedUrl,
@@ -192,6 +232,7 @@ export class DesktopSyncService {
     signal?.throwIfAborted()
     const localAccountId = this.requirePhaseAAccount()
     let endpoint = this.state.findEndpoint(endpointId)
+    if (endpoint?.kind === 'SERVER') cloudAddress(endpoint.url)
     if (!endpoint || !endpoint.enabled) throw new Error(`Sync endpoint ${endpointId} is not enabled`)
     if ((endpoint.kind === 'LAN' || endpoint.kind === 'MANUAL' || endpoint.endpointId.startsWith('lan:')) && endpoint.url.startsWith('http://')) {
       const secureUrl = new SyncEndpointUrl(endpoint.url)
@@ -255,6 +296,7 @@ export class DesktopSyncService {
       const result = await this.sessions.run(binding.syncSpaceId, session, {
         endpointId,
         localAccountId,
+        durableServer: endpoint.kind === 'SERVER',
         automaticMaintenance: true,
         onProgress: (progress) => {
           runHistory = history.progress(runHistory, progress)
@@ -836,6 +878,7 @@ export class DesktopSyncService {
   }
 
   async close(): Promise<void> {
+    this.cloudLifetime.abort()
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer)
     this.maintenanceTimer = null
     for (const timer of this.continuations.values()) clearTimeout(timer)

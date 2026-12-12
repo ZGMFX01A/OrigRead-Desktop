@@ -186,6 +186,8 @@ export class SyncServerStore {
       }
     }
     const operations: SyncOperationEnvelope[] = []
+    const coverage = this.coverage(syncSpaceId)
+    const baseline = coverage.snapshot
     for (const range of ranges) {
       if (defaultPolicies()[range.replicationLaneId] !== 'ENABLED') continue
       if (range.fromSequence <= 0 || range.toSequence < range.fromSequence) throw new SyncServerError(400, 'INVALID_RANGE', 'Invalid operation range')
@@ -196,13 +198,18 @@ export class SyncServerStore {
           AND sequence BETWEEN ? AND ?
         ORDER BY sequence LIMIT ?
       `).all(syncSpaceId, range.actorIncarnationId, range.replicationLaneId, range.fromSequence, range.toSequence, Math.max(0, limit - operations.length)) as unknown as Array<{ operation_json: string }>
+      const first = rows[0] ? JSON.parse(rows[0].operation_json).sequence : undefined
+      if (range.fromSequence <= coveragePrefix(baseline, range.replicationLaneId, range.actorIncarnationId) &&
+          first !== range.fromSequence && operations.length === 0) {
+        throw new SyncServerError(409, 'BASELINE_REQUIRED', 'Install the accepted snapshot before requesting its tail')
+      }
       for (const row of rows) {
         if (operations.length >= limit) break
         operations.push(JSON.parse(row.operation_json) as SyncOperationEnvelope)
       }
       if (operations.length >= limit) break
     }
-    return { operations, nextCursor: null, coverage: this.coverage(syncSpaceId), serverCursor: this.currentCursor(syncSpaceId) }
+    return { operations, nextCursor: null, coverage, serverCursor: this.currentCursor(syncSpaceId) }
   }
 
   /** Prunes server operations strictly dominated by the given coverage (e.g. after GC_BASELINE snapshot promotion). */
@@ -413,14 +420,19 @@ export class SyncServerStore {
   private coverage(syncSpaceId: string): SyncCoverageVector {
     const result = emptySyncCoverageVector()
     // 只有接受后的不可变快照可作为补齐缺口的证据，不能用来伪装日志已接收。
-    const snapshots = this.database.prepare(`SELECT json_extract(s.snapshot_json,'$.coverage') AS coverage
+    const snapshots = this.database.prepare(`SELECT s.snapshot_class,json_extract(s.snapshot_json,'$.coverage') AS coverage
       FROM sync_server_snapshots s JOIN sync_server_snapshot_state st USING(snapshot_bundle_id)
       WHERE s.sync_space_id=? AND st.state='ACCEPTED'`).iterate(syncSpaceId)
-    for (const row of snapshots) result.snapshot = mergeSyncCoverage(result.snapshot, parseCoverage(JSON.parse(String(row.coverage))))
+    for (const row of snapshots) {
+      const prefix = parseCoverage(JSON.parse(String(row.coverage)))
+      result.snapshot = mergeSyncCoverage(result.snapshot, prefix)
+      // 只有 OWNER 接受的恢复基线能锚定缺失日志之后的连续 tail。Received 仍从零计算。
+      if (row.snapshot_class === 'BOOTSTRAP_RECOVERY') result.retained = mergeSyncCoverage(result.retained, prefix)
+    }
     const rows = this.database.prepare(`
       SELECT replication_lane_id,actor_incarnation_id,sequence,state FROM sync_server_operations
       WHERE sync_space_id=? ORDER BY replication_lane_id,actor_incarnation_id,sequence
-    `).all(syncSpaceId) as unknown as Array<{ replication_lane_id: string; actor_incarnation_id: string; sequence: number; state: string }>
+    `).iterate(syncSpaceId) as unknown as Iterable<{ replication_lane_id: string; actor_incarnation_id: string; sequence: number; state: string }>
     for (const row of rows) {
       result.received[row.replication_lane_id] ??= {}
       const currentReceived = coveragePrefix(result.received, row.replication_lane_id, row.actor_incarnation_id)

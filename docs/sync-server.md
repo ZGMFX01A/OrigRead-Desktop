@@ -19,3 +19,47 @@
 ## 选择依据
 
 [Syncthing Relay](https://docs.syncthing.net/users/relaying.html) 转发在线流量，不能替代设备错峰交换时需要的持久存储。沿用 [Joplin 的同步目标分层](https://joplinapp.org/help/dev/spec/sync/)，不让服务数据库成为客户端业务模型。有限批次的 HTTP 请求直接支持重试与范围续传，常驻 WebSocket 不能代替持久化证据。单实例用 [SQLite FULL](https://www.sqlite.org/pragma.html#pragma_synchronous) 减少部署依赖；多写节点不是此版本的目标。参考 [Vaultwarden](https://github.com/dani-garcia/vaultwarden/wiki/Backing-up-your-vault) 与 [Immich](https://docs.immich.app/administration/backup-and-restore/)，备份须覆盖同一时点的数据库与所有引用文件。[Docker 挂载](https://docs.docker.com/engine/storage/bind-mounts/) 不能替代备份。
+
+## 部署（Docker Compose）
+
+在桌面仓库根目录运行 `npm ci` 和 `npm run build:sync-server`。镜像只复制 cli.mjs，不包含 Electron、用户资料和设置令牌。Compose 文件为 `deploy/sync/compose.yaml`，构建目标 `origread-sync:1.0.0`，基于 `node:24.24.0-bookworm-slim`。部署到本机或 NAS 本地文件系统，不要把 SQLite 数据库放到网络共享上。
+
+在部署环境配置三个变量：
+
+- `SYNC_SERVER_DATA`：独立的空目录，必须已经存在，容器内 node 用户可写（UID 1000）。程序、备份和凭据都不能放在此目录。
+- `SYNC_SERVER_INSTANCE`：唯一且稳定的实例名。配置与卷内标记不符时服务拒绝启动。
+- `SYNC_SERVER_SETUP_FILE`：由部署者保管的随机设置令牌文件，只授予服务读取权限。不要提交到仓库。
+
+```sh
+docker compose -f deploy/sync/compose.yaml build sync
+# 只在空卷首次部署时执行一次
+docker compose -f deploy/sync/compose.yaml run --rm --no-deps sync init
+docker compose -f deploy/sync/compose.yaml up -d --wait
+curl -fsS http://127.0.0.1:18787/healthz
+```
+
+容器以非 root 用户运行，程序目录只读，端口仅发布到宿主机回环。需要远程访问时使用 SSH 本地转发或受信任的 HTTPS 反向代理。代理应原样保留请求路径、参数、签名头与 Range，不记录请求正文和授权值，不要重定向。直接使用 Node 运行的部署示例为 `deploy/sync/origread-sync.service`，本次 ARM64 服务器使用此方式。
+
+## 连接设备
+
+在桌面本地账户的「设置 → 多端同步」创建同步空间。已有空间先与创建者配对，不要重复创建。创建者在「云同步」输入服务器地址和初始化令牌，点「连接并同步」。其他已配对设备只填写地址。Android 的可选代理令牌不是服务器初始化令牌。客户端按设备私钥签名，明文 HTTP 仅支持本机回环；手机的 localhost 不指向电脑。
+
+桌面应用运行期间按已有维护时钟检查空闲的云端点，也可点「立即同步」。Android 在前台恢复、重要变更与周期补偿时使用 WorkManager，按系统网络和省电策略运行，不保证后台实时。关闭 LAN 保留已配对设备，云同步独立可用。移除连接不等于撤销设备；撤销须由 OWNER 签名。
+
+## 一致备份、恢复与升级
+
+停写并停止服务。以下命令在同版本 Node 24.24.0 环境运行，目录均为绝对路径，恢复目录需预先创建且为空。Compose 用户须在宿主机上使用有权读写数据卷的账户，或为维护容器额外挂载备份路径。切勿直接复制活跃的 SQLite 文件。
+
+```sh
+export SYNC_SERVER_ROOT=/srv/origread/live
+export SYNC_SERVER_INSTANCE=reader-example
+node out/sync-server/cli.mjs backup /backup/origread/cut-001
+export SYNC_SERVER_ROOT=/srv/origread/recovered
+node out/sync-server/cli.mjs restore /backup/origread/cut-001
+# 至此禁止启动，只有核实原实例最新授权库仍可信时才执行：
+node out/sync-server/cli.mjs reconcile /srv/origread/live/sync-server.db
+```
+
+- 备份通过 SQLite 固定 cut，校验数据库、快照、受托管引用和文件内容，最后写 manifest.json。清单记录备份编号、schema、运行时、实例、历史代次、AUTH 序列、快照根和所有完整附件。部分上传需要重传。备份完成后将完整目录另存到独立介质，设备恢复秘密不要放在服务卷内。
+- 恢复先进入 RESTORING；校验成功后同时轮换服务历史和存储副本身份，进入 RECOVERING。reconcile 的参数必须是**由空间管理者确认、独立保存且包含最新撤销记录的权威数据库**，不能使用被恢复的旧备份充当见证。程序校验实例、账本前缀和后续签名，无法单独判定运维提供的见证是否为最新。没有可信见证时保持隔离。授权完成后再切换挂载，启动并检查健康、设备权限和实际同步。
+- 升级前保留当前程序、配置和完整恢复集；停止旧进程后由单个新进程迁移，核对健康和读写再开放。失败则恢复与原二进制匹配的备份并核对最新授权，不对升级后的卷直接降级。服务器不主动回收尚未证明安全的历史。

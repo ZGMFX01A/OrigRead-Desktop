@@ -85,6 +85,8 @@ export interface SyncEndpointInput {
   kind: SyncEndpointKind
   url: string
   displayName: string
+  /** 仅初次签名建库使用，不能写入端点或作为每次请求的凭据。 */
+  setupToken?: string
   accessToken?: string
   enabled?: boolean
   localBindAddress?: string | null

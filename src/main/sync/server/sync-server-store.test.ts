@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -50,7 +50,10 @@ describe('Durable Sync Peer', () => {
       const bytes = Buffer.from('durable-sync-blob')
       const hash = sha256Hex(bytes.toString('utf8'))
       server.putBlob('space-a', { hash, offset: 0, totalBytes: bytes.length, bytes: bytes.subarray(0, 7), isFinal: false })
+      // 模拟文件已追加而元数据未提交时进程崩溃；只能读回上次实际承诺的前缀。
+      appendFileSync(join(blobDirectory, sha256Hex('space-a'), hash + '.part'), Buffer.from('uncommitted'))
       const partial = server.getBlob('space-a', hash)
+      expect(Buffer.from(partial.bytes)).toEqual(bytes.subarray(0, 7))
       expect(partial.isFinal).toBe(false)
       expect(partial.totalBytes).toBe(bytes.length)
       expect(server.blobStatus('space-a', hash)).toMatchObject({

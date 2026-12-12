@@ -1,0 +1,27 @@
+[Unit]
+Description=OrigRead durable sync peer
+After=network.target
+ConditionPathExists=/etc/origread-sync/setup-token
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=origread-sync
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/origread-sync
+EnvironmentFile=/etc/origread-sync/instance.env
+LoadCredential=setup-token:/etc/origread-sync/setup-token
+Environment=SYNC_SERVER_ADMIN_TOKEN_FILE=%d/setup-token
+Environment=SYNC_SERVER_ROOT=/var/lib/origread-sync
+Environment=SYNC_SERVER_HOST=127.0.0.1
+Environment=SYNC_SERVER_PORT=18787
+ExecStart=/opt/origread-sync/node /opt/origread-sync/cli.mjs serve
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

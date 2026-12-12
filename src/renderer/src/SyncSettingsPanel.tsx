@@ -1,4 +1,6 @@
 import { Check, CheckCircle2, ChevronRight, Copy, Globe2, Info, Laptop, Link2, Monitor, Network, Radio, RefreshCw, RotateCcw, Shield, ShieldAlert, ShieldCheck, Smartphone, Tablet, Trash2, Wifi, WifiOff, X } from 'lucide-react'
+import './sync-settings.css'
+import { SyncServerSettings } from './SyncServerSettings'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SyncDesktopStatus, SyncNetworkDiagnostics, SyncRunHistorySummary, SyncTrustedDeviceSummary } from '../../shared/sync-control'
@@ -17,6 +19,7 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
   const [diagnostics, setDiagnostics] = useState<SyncNetworkDiagnostics | null>(null)
   const [runHistory, setRunHistory] = useState<SyncRunHistorySummary[]>([])
   const [activeSession, setActiveSession] = useState<any | null>(null)
+  const [activating, setActivating] = useState(false)
   const [manualAddress, setManualAddress] = useState('')
   const [syncingEndpointId, setSyncingEndpointId] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ type: 'info' | 'error' | 'success'; message: string } | null>(null)
@@ -173,6 +176,18 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
     }
   }
 
+  /** 显式创建首个本机基线，无需为云端用户强制开启 LAN 监听。 */
+  async function activate(): Promise<void> {
+    setActivating(true)
+    try {
+      await window.origread.activateSyncGenesis()
+      await refreshAll()
+    } catch (error) {
+      // 创建失败保留原库和进度，由用户查看原因后恢复。
+      setNotice({ type: 'error', message: String(error) })
+    } finally { setActivating(false) }
+  }
+
   const handleSyncNow = async (endpointId: string): Promise<void> => {
     setSyncingEndpointId(endpointId)
     setNotice(null)
@@ -270,6 +285,10 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
           </div>
 
           <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid var(--color-border, #eee)', display: 'flex', gap: '10px' }}>
+            {status && (!status.syncSpaceId || status.lifecycleState === 'GENESIS_CAPTURING') &&
+              <button type="button" className="button button-primary" disabled={activating} onClick={() => void activate()}>
+                {activating ? '正在创建快照…' : status.syncSpaceId ? '继续初始化' : '创建同步空间'}
+              </button>}
             <button
               type="button"
               className="button button-secondary"
@@ -281,6 +300,9 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
           </div>
         </div>
       </section>
+
+      {status?.syncSpaceId && <SyncServerSettings key={status.syncSpaceId} space={status.syncSpaceId}
+        endpoints={status.endpoints} refresh={refreshAll} sync={handleSyncNow} busy={syncingEndpointId !== null} />}
 
       {/* 2. 局域网设备扫描与发现 */}
       <section className="settings-section" style={{ marginBottom: '24px' }}>
