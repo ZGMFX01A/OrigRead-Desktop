@@ -18,7 +18,7 @@ import { authObjectId, authSigningDigest, authSigningMaterial } from './sync-aut
 import { SyncHttpEndpointSession } from './sync-http-session'
 import { DesktopMdnsDiscoveryProvider, DesktopMdnsAdvertisementProvider } from './sync-discovery'
 import { SyncStateRepository, type SyncEndpointConfigRecord, type SyncTrustedDeviceRecord } from './sync-state-repository'
-import { SyncRuntimeRepository, computeActiveGrant } from './sync-runtime-repository'
+import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncEndpointUrl } from './sync-endpoint-url'
 import { cloudAddress, provisionServer } from './sync-cloud-endpoint'
 import { SyncSessionCoordinator } from './sync-session-coordinator'
@@ -35,12 +35,20 @@ import type { DesktopSnapshotInstallService } from './desktop-snapshot-install-s
 import { DesktopSyncRunHistory, type SyncRunHistoryRecord } from './sync-run-history'
 import { SyncLanReconnectScheduler } from './sync-lan-reconnect'
 import { readLanRequested, writeLanRequested } from './sync-lan-preferences'
+import { SyncOutboundAttempt, upgradeLegacyLanEndpointUrl } from './sync-outbound-attempt'
+import { SyncOutboundQueue, finishAll, type OutboundTarget } from './sync-outbound-queue'
+import { EndpointProbeRemovedError, SyncApplicationLifetime, type EndpointProbe } from './sync-application-lifetime'
 
+/** 本机凭据存储键由端点主键隔离。 */
 const TOKEN_PREFIX = 'origread.sync.endpoint.token.'
-/** 正常积压使用短间隔继续，失败仍交给原有错误/重连退避。 */
-const CONTINUATION_MS = 1_000
 /** 独立于 LAN 开关及网络连接检查本地维护机会，实际工作每日一次。 */
 const MAINTENANCE_POLL_MS = 60_000
+/** 自动发现与手动探测沿用各自的网络等待窗口。 */
+const DISCOVERY_MS = 1_500
+const MANUAL_PROBE_MS = 3_000
+/** 引导端口后的相邻端口必须可以用于 TLS。 */
+const MAX_BOOTSTRAP_PORT = 65_534
+const DEFAULT_MANUAL_PORT = 8787
 
 export class DesktopSyncService {
   private lanListenerInstance: DesktopSyncLanListener | null = null
@@ -57,13 +65,14 @@ export class DesktopSyncService {
   private lanLifecycleBusy = false
   private lanLifecycleTask: Promise<unknown> = Promise.resolve()
   private lastLanInterfaceSignature: string | null = null
-  private readonly activeSessions = new Map<string, Set<SyncHttpEndpointSession>>()
-  private readonly continuations = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly lifetime = new SyncApplicationLifetime()
+  private readonly outbound: SyncOutboundQueue
+  private readonly history: DesktopSyncRunHistory
+  private shutdown?: Promise<void>
   private businessDataChangedListener?: (localAccountId: number) => void
-  private readonly cloudLifetime = new AbortController()
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null
   private readonly reconnect = new SyncLanReconnectScheduler({
-    discover: async (signal) => { await this.discoverLan(1_500, signal) },
+    discover: async (signal) => { await this.discoverLan(DISCOVERY_MS, signal) },
     sync: async (signal) => {
       const binding = this.runtime.findBinding(this.localAccountId())
       if (!binding) return
@@ -71,7 +80,7 @@ export class DesktopSyncService {
       for (const endpoint of this.state.listEndpoints(binding.syncSpaceId)) {
         signal.throwIfAborted()
         if (!endpoint.enabled || !endpoint.endpointId.startsWith('lan:')) continue
-        try { await this.run(endpoint.endpointId, signal) } catch (error) {
+        try { await this.outbound.automatic(this.target(endpoint), signal) } catch (error) {
           // 一台离线设备不阻止其他在线设备收敛；仍向调度器暴露本轮失败以进入退避。
           failures.push(error)
         }
@@ -90,22 +99,25 @@ export class DesktopSyncService {
     private readonly secrets: SecretStore,
     private readonly localAccountId: () => number,
     private readonly genesis: DesktopGenesisSnapshotService,
-    private readonly beforeRun: (syncSpaceId: string) => void = () => {},
+    beforeRun: (syncSpaceId: string) => void = () => {},
     private readonly isAccountSyncEligible: (localAccountId: number) => boolean = () => true,
     private readonly inbound: { apply: SyncApplyCoordinator; signer: DesktopSyncOperationSigner },
     private readonly localBlobStore?: DesktopSyncLocalBlobStore,
     private readonly snapshotInstaller?: DesktopSnapshotInstallService
   ) {
+    this.history = new DesktopSyncRunHistory(runtime.databaseHandle())
+    const attempt = new SyncOutboundAttempt({
+      runtime, state, sessions, history: this.history, beforeRun,
+      account: () => this.requirePhaseAAccount(),
+      token: id => secrets.get(TOKEN_PREFIX + id),
+      sign: (device, material) => keys.signBase64(device, material),
+      open: options => new SyncHttpEndpointSession(options),
+      notify: account => this.businessDataChangedListener?.(account)
+    })
+    this.outbound = new SyncOutboundQueue(job => attempt.execute(job))
     this.desiredLanEnabled = readLanRequested(this.runtime.databaseHandle())
     this.authLedgerInstance = new DesktopAuthLedgerService(this.runtime, this.state, this.inbound.apply)
-    this.maintenanceTimer = setInterval(() => {
-      try {
-        const binding = this.runtime.findBinding(this.localAccountId())
-        if (!binding) return
-        this.sessions.maintainLocal(binding.syncSpaceId)
-        if (binding.lifecycleState === 'ACTIVE') this.refreshCloud(binding.syncSpaceId)
-      } catch (error) { console.error('Local Sync maintenance failed:', error) }
-    }, MAINTENANCE_POLL_MS)
+    this.maintenanceTimer = setInterval(() => this.pollMaintenance(), MAINTENANCE_POLL_MS)
     this.maintenanceTimer.unref?.()
     this.pairingCoordinatorInstance = new DesktopPairingCoordinator(
       this.runtime,
@@ -143,35 +155,61 @@ export class DesktopSyncService {
     }
   }
 
+  /** 本地维护不依赖 LAN，只有激活的空间参与空闲云同步。 */
+  private pollMaintenance(): void {
+    try {
+      const binding = this.runtime.findBinding(this.localAccountId())
+      if (!binding) return
+      this.sessions.maintainLocal(binding.syncSpaceId)
+      if (binding.lifecycleState === 'ACTIVE') this.refreshCloud(binding.syncSpaceId)
+    } catch (error) {
+      // 定时器没有调用方；公开失败且不改变既有维护周期。
+      console.error('Local Sync maintenance failed:', error)
+    }
+  }
+
   /** 复用维护时钟触发空闲云端点，不重复启动手动会话或盲重试需要用户处理的授权错误。 */
   private refreshCloud(space: string): void {
     for (const endpoint of this.state.listEndpoints(space)) {
-      if (endpoint.kind !== 'SERVER' || !endpoint.enabled || this.activeSessions.has(endpoint.endpointId)) continue
+      if (endpoint.kind !== 'SERVER' || !endpoint.enabled) continue
       if (endpoint.lastError && /Sync endpoint (401|403)|AUTH_REVOKED|SNAPSHOT_INCOMPATIBLE/.test(endpoint.lastError)) continue
-      void this.run(endpoint.endpointId, this.cloudLifetime.signal).catch(error => {
-        // 运行历史已持久化原始失败，退出时的主动取消不再重复记录。
-        if (!this.cloudLifetime.signal.aborted) console.error('Cloud synchronization failed:', error)
+      void this.outbound.automatic(this.target(endpoint)).catch(error => {
+        // 后台调用没有交互式错误接收者，保留网络和持久化失败的完整原因。
+        console.error('Cloud synchronization failed:', error)
       })
     }
   }
 
   activateGenesis(): Promise<DesktopGenesisCutoverResult> {
-    return this.genesis.runPagedAsync({ localAccountId: this.requirePhaseAAccount() })
+    return this.lifetime.use(false, () => this.genesis.runPagedAsync({ localAccountId: this.requirePhaseAAccount() }))
   }
 
   /** 用户只在空服务器上提交一次设置令牌。网络失败或账户切换都不能留下错误的绑定。 */
   async connectEndpoint(input: SyncEndpointInput): Promise<SyncEndpointConfig> {
-    if (input.kind !== 'SERVER') return this.configureEndpoint(input)
+    if (input.kind !== 'SERVER') {
+      this.lifetime.requireOpen(true)
+      return this.configureEndpoint(input)
+    }
+    const endpointId = input.endpointId?.trim()
+    return this.lifetime.probe({ lan: false, endpointId }, probe => this.connect({ ...input, endpointId }, probe.signal))
+  }
+
+  /** 网络初始化与配置落库共享应用生命周期；退出期间不再新建绑定。 */
+  private async connect(input: SyncEndpointInput, signal: AbortSignal): Promise<SyncEndpointConfig> {
     const account = this.requirePhaseAAccount()
     const space = this.runtime.findBinding(account)?.syncSpaceId
     if (!space || input.syncSpaceId !== space) throw new Error('请先在当前本地账户启用同步')
     const url = cloudAddress(input.url)
     if (input.setupToken) {
-      const root = this.runtime.listAuthObjects(space)[0]
-      if (!root || root.authorDeviceId !== this.runtime.findDeviceIdentity()?.deviceId) {
-        throw new Error('请在创建该同步空间的设备上初始化服务器')
+      const original = input.endpointId ? this.state.findEndpoint(input.endpointId) : null
+      this.requireEndpointOwner(input, original)
+      const root = this.provisioningRoot(space)
+      // 初始化可跨越删除、编辑或切换账户；迟到的回执不能覆盖更新后的目标。
+      await provisionServer({ url, root, token: input.setupToken, signal })
+      signal.throwIfAborted()
+      if (input.endpointId && this.state.findEndpoint(input.endpointId)?.url !== original?.url) {
+        throw new Error('服务器地址已变更，请重新连接')
       }
-      await provisionServer({ url, root, token: input.setupToken })
     }
     if (account !== this.requirePhaseAAccount() || this.runtime.findBinding(account)?.syncSpaceId !== space) {
       throw new Error('同步空间已切换，请重新连接')
@@ -179,19 +217,40 @@ export class DesktopSyncService {
     return this.configureEndpoint({ ...input, url })
   }
 
-  configureEndpoint(input: SyncEndpointInput): SyncEndpointConfig {
-    this.requirePhaseAAccount()
+  /** 建库证明只能使用当前设备创建的空间根，不可用已配对成员代替。 */
+  private provisioningRoot(space: string): SyncAuthProtocolObject {
+    const root = this.runtime.listAuthObjects(space)[0]
+    if (!root || root.authorDeviceId !== this.runtime.findDeviceIdentity()?.deviceId) {
+      throw new Error('请在创建该同步空间的设备上初始化服务器')
+    }
+    return root
+  }
+
+  /** 初始化前及配置提交时核验归属，不能把现有端点移交其他空间或传输类型。 */
+  private requireEndpointOwner(input: SyncEndpointInput, existing: SyncEndpointConfigRecord | null): void {
+    if (existing && (existing.kind !== input.kind || existing.syncSpaceId !== input.syncSpaceId)) {
+      throw new Error('端点不能更改所属空间或传输类型')
+    }
+  }
+
+  /** 仅历史 LAN 地址按原端口规则升级，云端点保留用户指定的协议。 */
+  private endpointAddress(input: SyncEndpointInput): SyncEndpointUrl {
     const parsed = new SyncEndpointUrl(input.url)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('Sync endpoint URL must use http or https')
     if ((input.kind === 'LAN' || input.kind === 'MANUAL') && parsed.protocol === 'http:') {
       upgradeLegacyLanEndpointUrl(parsed)
     }
+    return parsed
+  }
+
+  /** 保留同一端点的本地网卡；换目标地址时不得沿用原有凭据和游标。 */
+  configureEndpoint(input: SyncEndpointInput): SyncEndpointConfig {
+    this.requirePhaseAAccount()
     const now = Date.now()
     const endpointId = input.endpointId?.trim() || randomUUID()
     const existing = this.state.findEndpoint(endpointId)
-    if (existing && (existing.kind !== input.kind || existing.syncSpaceId !== input.syncSpaceId)) {
-      throw new Error('端点不能更改所属空间或传输类型')
-    }
+    this.requireEndpointOwner(input, existing)
+    const parsed = this.endpointAddress(input)
     const normalizedUrl = parsed.toString()
     if (
       existing &&
@@ -202,6 +261,8 @@ export class DesktopSyncService {
     }
     const record: SyncEndpointConfigRecord = {
       endpointId, syncSpaceId: input.syncSpaceId, kind: input.kind, url: normalizedUrl,
+      // 手动探测选出的网卡用于正式 TLS 连接；普通编辑省略该字段时保留原绑定。
+      localBindAddress: input.localBindAddress === undefined ? existing?.localBindAddress : input.localBindAddress,
       displayName: input.displayName.trim().slice(0, 200) || parsed.host, enabled: input.enabled ?? true,
       createdAt: existing?.createdAt ?? now, updatedAt: now, lastError: null
     }
@@ -210,11 +271,19 @@ export class DesktopSyncService {
     return toEndpoint(record)
   }
 
-  removeEndpoint(endpointId: string): void {
-    for (const session of this.activeSessions.get(endpointId) ?? []) void session.close()
-    this.state.deleteCursor(endpointId)
-    this.state.deleteEndpoint(endpointId)
-    this.secrets.delete(`${TOKEN_PREFIX}${endpointId}`)
+  /** 删除先撤销执行权，等已发起的协议不再写游标后再移除端点及凭据。 */
+  async removeEndpoint(endpointId: string): Promise<void> {
+    return this.lifetime.use(false, async () => {
+      const endpoint = this.state.findEndpoint(endpointId)
+      if (endpoint) this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: Date.now() })
+      this.lifetime.invalidateProbes(endpointId)
+      await this.outbound.cancel(endpointId)
+      // 排空在途会话期间新开始的探测也早于本次删除提交。
+      this.lifetime.invalidateProbes(endpointId)
+      this.state.deleteCursor(endpointId)
+      this.state.deleteEndpoint(endpointId)
+      this.secrets.delete(TOKEN_PREFIX + endpointId)
+    })
   }
 
   registerPeer(value: SyncPeerRegistration): { fingerprint: string } {
@@ -228,119 +297,21 @@ export class DesktopSyncService {
     return { fingerprint: fingerprint(normalized) }
   }
 
+  /** 手动同步由端点队列负责实际准入，不能与后台机会共用已固定的目标。 */
   async run(endpointId: string, signal?: AbortSignal): Promise<SyncDesktopRunResult> {
+    this.lifetime.requireOpen()
     signal?.throwIfAborted()
-    const localAccountId = this.requirePhaseAAccount()
-    let endpoint = this.state.findEndpoint(endpointId)
-    if (endpoint?.kind === 'SERVER') cloudAddress(endpoint.url)
-    if (!endpoint || !endpoint.enabled) throw new Error(`Sync endpoint ${endpointId} is not enabled`)
-    if ((endpoint.kind === 'LAN' || endpoint.kind === 'MANUAL' || endpoint.endpointId.startsWith('lan:')) && endpoint.url.startsWith('http://')) {
-      const secureUrl = new SyncEndpointUrl(endpoint.url)
-      upgradeLegacyLanEndpointUrl(secureUrl)
-      endpoint = { ...endpoint, url: secureUrl.toString(), updatedAt: Date.now() }
-      this.state.upsertEndpoint(endpoint)
-    }
-    const binding = this.runtime.findBinding(localAccountId)
-    const device = this.runtime.findDeviceIdentity()
-    if (!binding || !device) throw new Error('Activate a Sync Space before starting anti-entropy')
-    if (endpoint.syncSpaceId !== binding.syncSpaceId) {
-      throw new Error(
-        `Sync endpoint belongs to ${endpoint.syncSpaceId}, but the active binding is ${binding.syncSpaceId}`
-      )
-    }
-    const history = new DesktopSyncRunHistory(this.runtime.databaseHandle())
-    let runHistory: SyncRunHistoryRecord = history.start(
-      binding.syncSpaceId,
-      endpoint.endpointId,
-      endpoint.kind,
-      endpoint.endpointId.startsWith('lan:') ? endpoint.endpointId.slice(4) : null
-    )
-    let session: SyncHttpEndpointSession | null = null
-    try {
-      this.beforeRun(binding.syncSpaceId)
-      let peerPublicKeySpkiBase64: string | undefined
-      if ((endpoint.kind === 'LAN' || endpoint.kind === 'MANUAL') && !endpoint.endpointId.startsWith('lan:')) {
-        throw new Error('AUTH_FAILED: LAN endpoint must identify a paired device')
-      }
-      if (endpoint.endpointId.startsWith('lan:')) {
-        const peerDeviceId = endpoint.endpointId.slice(4)
-        const peer = this.state.findPeer(endpoint.syncSpaceId, peerDeviceId)
-        const trust = this.state.findTrustedDevice(endpoint.syncSpaceId, peerDeviceId)
-        if (!peer || peer.status !== 'ACTIVE' || trust?.trustState !== 'TRUSTED' ||
-          !computeActiveGrant(this.runtime.listAuthObjects(endpoint.syncSpaceId), peerDeviceId)) {
-          throw new Error('AUTH_REVOKED: LAN peer has no active trust and member authorization')
-        }
-        peerPublicKeySpkiBase64 = peer?.publicKeySpkiBase64
-      }
-      session = new SyncHttpEndpointSession({
-        baseUrl: endpoint.url,
-        syncSpaceId: endpoint.syncSpaceId,
-        deviceId: device.deviceId,
-        accessToken: this.secrets.get(`${TOKEN_PREFIX}${endpoint.endpointId}`),
-        signer: (material) => this.keys.signBase64(device.deviceId, material),
-        peerPublicKeySpkiBase64,
-        localBindAddress: endpoint.localBindAddress ?? undefined,
-        signal,
-        authorizeRequest: endpoint.endpointId.startsWith('lan:') ? () => {
-          const peerId = endpoint!.endpointId.slice(4)
-          if (this.state.findPeer(binding.syncSpaceId, peerId)?.status !== 'ACTIVE' ||
-            this.state.findTrustedDevice(binding.syncSpaceId, peerId)?.trustState !== 'TRUSTED' ||
-            !computeActiveGrant(this.runtime.listAuthObjects(binding.syncSpaceId), peerId)) {
-            throw new Error('AUTH_REVOKED: LAN transport peer has been revoked')
-          }
-        } : undefined
-      })
-      const active = this.activeSessions.get(endpointId) ?? new Set<SyncHttpEndpointSession>()
-      active.add(session)
-      this.activeSessions.set(endpointId, active)
-      const result = await this.sessions.run(binding.syncSpaceId, session, {
-        endpointId,
-        localAccountId,
-        durableServer: endpoint.kind === 'SERVER',
-        automaticMaintenance: true,
-        onProgress: (progress) => {
-          runHistory = history.progress(runHistory, progress)
-        },
-        resolvePeerKey: (space, peerDevice) => {
-          const peer = this.state.findPeer(space, peerDevice)
-          return peer ? { publicKeySpkiBase64: peer.publicKeySpkiBase64, status: peer.status, authEpoch: peer.authEpoch } : null
-        }
-      })
-      runHistory = history.progress(runHistory, {
-        stage: 'FINALIZING',
-        pushedOperations: result.pushedOperationIds.length,
-        pulledOperations: result.pulledOperationIds.length,
-        appliedOperations: result.appliedOperationIds.length,
-        rejectedOperations: result.rejectedOperationIds.length,
-        blobBytesSent: result.blobBytesSent,
-        blobBytesReceived: result.blobBytesReceived
-      })
-      runHistory = history.succeed(runHistory, result.status === 'MORE_WORK' ? 'MORE_WORK' : result.maintenanceStatus === 'AUTH_STABILITY_PENDING' ? 'AUTH_STABILITY_PENDING' : 'COMPLETED')
-      const current = this.state.findEndpoint(endpointId)
-      if (current) this.state.upsertEndpoint({ ...current, lastError: null, updatedAt: Date.now() })
-      if (result.status === 'MORE_WORK' && !this.continuations.has(endpointId)) {
-        const timer = setTimeout(() => {
-          this.continuations.delete(endpointId)
-          if (signal?.aborted || !this.state.findEndpoint(endpointId)?.enabled) return
-          void this.run(endpointId, signal).catch(error => console.error('Sync continuation failed:', error))
-        }, CONTINUATION_MS)
-        timer.unref?.()
-        this.continuations.set(endpointId, timer)
-      }
-      return { endpointId, ...result }
-    } catch (error) {
-      runHistory = history.fail(runHistory, error)
-      // 撤销/删除可能发生在运行期间，不能用旧记录恢复端点或重新启用它。
-      const current = this.state.findEndpoint(endpointId)
-      if (current) this.state.upsertEndpoint({ ...current, lastError: error instanceof Error ? error.message.slice(0, 1_000) : String(error).slice(0, 1_000), updatedAt: Date.now() })
-      throw error
-    } finally {
-      await session?.close()
-      if (session) this.activeSessions.get(endpointId)?.delete(session)
-      if (this.activeSessions.get(endpointId)?.size === 0) this.activeSessions.delete(endpointId)
-      // 后续网络步骤失败也可能已有业务事务提交，界面仍需读取真实已应用状态。
-      this.businessDataChangedListener?.(localAccountId)
-    }
+    const endpoint = this.state.findEndpoint(endpointId)
+    if (!endpoint?.enabled) throw new Error(`Sync endpoint ${endpointId} is not enabled`)
+    return this.outbound.manual(this.target(endpoint), signal)
+  }
+
+  /** 在排队前固定发起账户和目标空间，执行时再核验绑定。 */
+  private target(endpoint: SyncEndpointConfigRecord): OutboundTarget {
+    const lan = endpoint.kind !== 'SERVER' || endpoint.endpointId.startsWith('lan:')
+    this.lifetime.requireOpen(lan)
+    return { endpointId: endpoint.endpointId, syncSpaceId: endpoint.syncSpaceId, kind: endpoint.kind, lan,
+      localAccountId: this.requirePhaseAAccount() }
   }
 
   /** 接入宿主界面通知；同步服务只报告发生变化的账户，不依赖 Electron。 */
@@ -351,86 +322,93 @@ export class DesktopSyncService {
   listRunHistory(limit = 100): SyncRunHistoryRecord[] {
     const binding = this.runtime.findBinding(this.localAccountId())
     if (!binding) return []
-    return new DesktopSyncRunHistory(this.runtime.databaseHandle()).list(binding.syncSpaceId, limit)
+    return this.history.list(binding.syncSpaceId, limit)
   }
 
-  async discoverLan(timeoutMs = 1_500, signal?: AbortSignal): Promise<SyncDiscoverySnapshot> {
-    const provider = new DesktopMdnsDiscoveryProvider()
-    const discovered = await provider.discover(timeoutMs)
-    // 匿名发现标识只用于过滤本机广播，不替代后续对端签名认证。
-    const snapshot = { ...discovered, peers: discovered.peers.filter((peer) => peer.deviceId !== this.activeDiscoveryId) }
-    signal?.throwIfAborted()
+  /** 发现与生命周期共同取消，避免停用后写入过期地址。 */
+  async discoverLan(timeoutMs = DISCOVERY_MS, signal?: AbortSignal): Promise<SyncDiscoverySnapshot> {
+    return this.lifetime.probe({ lan: true, signal }, probe => this.scanLan(timeoutMs, probe))
+  }
 
-    // 遵循 C02 修复：使用长期公钥签名挑战认证对端真实身份，杜绝未认证 healthz 伪造劫持已信任设备地址
-    const localAccountId = this.localAccountId()
-    const binding = this.runtime.findBinding(localAccountId)
-    if (binding && snapshot.peers.length > 0) {
-      const trusted = this.state.listTrustedDevices(binding.syncSpaceId)
-      let firstPeerError: string | null = null
-      // 逐个认证候选，周期发现不能按不可信广播数量扩张连接并发。
-      for (const peer of snapshot.peers) {
-          signal?.throwIfAborted()
-          let tlsPeer: SyncLanPeerTlsClient | null = null
-          try {
-            if (peer.protocol !== 'https') {
-              throw new Error('Discovered peer does not advertise the required TLS transport; update the peer app before pairing')
-            }
-            if (peer.port < 1 || peer.port > 65_534) throw new Error('Discovered LAN bootstrap port cannot be paired with a TLS port')
-            const syncUrl = formatSyncUrl(peer.host, peer.port + 1)
-            tlsPeer = await SyncLanPeerTlsClient.connect(
-              syncUrl,
-              undefined,
-              undefined,
-              1_500,
-              peer.localBindAddress
-            )
-            const matched = trusted.find((t) => t.deviceId === tlsPeer?.identity.deviceId)
-            if (matched) {
-              if (matched.trustState !== 'TRUSTED') throw new Error('LAN peer trust is revoked; pair again before syncing')
-              if (matched.staticPublicKey !== tlsPeer.identity.publicKeySpkiBase64) {
-                throw new Error('LAN peer identity key changed; pair this device again before syncing')
-              }
-            }
-            const health = await tlsPeer.fetch(`${syncUrl}/healthz`, { signal: AbortSignal.timeout(1_500) })
-            if (!health.ok) throw new Error(`TLS health check failed: HTTP ${health.status}`)
-            await health.body?.cancel()
-
-            if (matched) {
-              signal?.throwIfAborted()
-              const endpointId = `lan:${matched.deviceId}`
-              const existing = this.state.findEndpoint(endpointId)
-              if (
-                !existing ||
-                existing.url !== syncUrl ||
-                existing.localBindAddress !== (peer.localBindAddress ?? null) ||
-                existing.syncSpaceId !== matched.syncSpaceId
-              ) {
-                this.state.upsertEndpoint({
-                  endpointId,
-                  syncSpaceId: matched.syncSpaceId,
-                  kind: 'LAN',
-                  url: syncUrl,
-                  displayName: peer.displayName,
-                  enabled: existing?.enabled ?? true,
-                  localBindAddress: peer.localBindAddress ?? null,
-                  lastError: null,
-                  createdAt: existing?.createdAt ?? Date.now(),
-                  updatedAt: Date.now()
-                })
-              }
-            }
-          } catch (error) {
-            if (!firstPeerError) firstPeerError = error instanceof Error ? error.message : String(error)
-          } finally {
-            tlsPeer?.close()
-          }
-      }
-      if (firstPeerError && !snapshot.diagnostic) {
-        snapshot.diagnostic = { code: 'TLS_PEER_UNAVAILABLE', message: firstPeerError, retryable: true, at: Date.now() }
+  /** 发现跨越 mDNS 和 TLS 请求，旧代次结果不得写入端点配置。 */
+  private async scanLan(timeoutMs: number, probe: EndpointProbe): Promise<SyncDiscoverySnapshot> {
+    const { signal } = probe
+    const discovered = await new DesktopMdnsDiscoveryProvider().discover(timeoutMs)
+    signal.throwIfAborted()
+    const peers = discovered.peers.filter(peer => peer.deviceId !== this.activeDiscoveryId)
+    const binding = this.runtime.findBinding(this.localAccountId())
+    if (!binding) return { ...discovered, peers }
+    let diagnostic = discovered.diagnostic
+    // 逐个挑战长期公钥，匿名广播只提供候选地址，不能直接更新已信任设备。
+    for (const peer of peers) {
+      signal.throwIfAborted()
+      try {
+        await this.refreshPeer(peer, binding.syncSpaceId, probe)
+      } catch (error) {
+        // 取消停止整轮；已删除的目标不再参与发现，普通故障保留首条诊断。
+        signal.throwIfAborted()
+        if (error instanceof EndpointProbeRemovedError) continue
+        const message = error instanceof Error ? error.message : String(error)
+        diagnostic ??= { code: 'TLS_PEER_UNAVAILABLE', message, retryable: true, at: Date.now() }
       }
     }
+    return { peers, diagnostic }
+  }
 
-    return snapshot
+  /** 握手后用最新信任状态核验身份，避免等待网络期间撤销的设备更新地址。 */
+  private async refreshPeer(peer: SyncDiscoveredPeer, space: string, probe: EndpointProbe): Promise<void> {
+    if (peer.protocol !== 'https') throw new Error('Discovered peer does not advertise the required TLS transport; update the peer app before pairing')
+    if (peer.port < 1 || peer.port > MAX_BOOTSTRAP_PORT) throw new Error('Discovered LAN bootstrap port cannot be paired with a TLS port')
+    const url = formatSyncUrl(peer.host, peer.port + 1)
+    const matched = await this.probePeer({ url, localBindAddress: peer.localBindAddress, manual: false }, space, probe)
+    probe.signal.throwIfAborted()
+    if (!matched) return
+    probe.requireCurrent('lan:' + matched.deviceId)
+    this.updatePeerAddress(matched, peer, url)
+  }
+
+  /** 仅在地址或绑定实际变化时写入，保留用户禁用设置。 */
+  private updatePeerAddress(matched: SyncTrustedDeviceRecord, peer: SyncDiscoveredPeer, url: string): void {
+    const space = matched.syncSpaceId
+    const endpointId = 'lan:' + matched.deviceId
+    const existing = this.state.findEndpoint(endpointId)
+    const localBindAddress = peer.localBindAddress ?? null
+    if (existing?.url === url && existing.localBindAddress === localBindAddress && existing.syncSpaceId === space) return
+    this.state.upsertEndpoint({
+      endpointId, syncSpaceId: space, kind: 'LAN', url, displayName: peer.displayName,
+      enabled: existing?.enabled ?? true, localBindAddress, lastError: null,
+      createdAt: existing?.createdAt ?? Date.now(), updatedAt: Date.now()
+    })
+  }
+
+  /** 手动连接和自动发现都须通过 TLS 挑战与健康探测，未知设备只允许走后续配对。 */
+  private async probePeer(input: { url: string; localBindAddress?: string; manual: boolean }, space: string,
+    probe: EndpointProbe): Promise<SyncTrustedDeviceRecord | null> {
+    const { signal } = probe
+    const timeout = input.manual ? MANUAL_PROBE_MS : DISCOVERY_MS
+    const tls = await SyncLanPeerTlsClient.connect(input.url, undefined, undefined, timeout, input.localBindAddress)
+    try {
+      signal.throwIfAborted()
+      // 设备真实身份首次可见，避免删除后再向旧目标发送健康请求。
+      probe.requireCurrent('lan:' + tls.identity.deviceId)
+      const health = await tls.fetch(input.url + '/healthz', { signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]) })
+      await health.body?.cancel()
+      signal.throwIfAborted()
+      if (!health.ok) throw new Error(`TLS health check failed: HTTP ${health.status}`)
+      probe.requireCurrent('lan:' + tls.identity.deviceId)
+      const peer = this.state.findTrustedDevice(space, tls.identity.deviceId)
+      if (!peer) return null
+      if (peer.trustState !== 'TRUSTED') {
+        if (input.manual) return null
+        throw new Error('LAN peer trust is revoked; pair again before syncing')
+      }
+      if (peer.staticPublicKey !== tls.identity.publicKeySpkiBase64) {
+        throw new Error('LAN peer identity key changed; pair this device again before syncing')
+      }
+      return peer
+    } finally {
+      tls.close()
+    }
   }
 
   publicKeyFingerprint(deviceId?: string): string | null {
@@ -451,8 +429,7 @@ export class DesktopSyncService {
     if (!enabled) {
       this.stopLanLifecycleMonitor()
       this.lanSuspendedReason = null
-      try { await this.pauseLanSnapshots() }
-      finally { await this.stopLanRuntime() }
+      await this.stopLanRuntime(true)
       return { enabled: false, port: null }
     }
     const result = await this.startLanRuntime()
@@ -468,21 +445,12 @@ export class DesktopSyncService {
     })
   }
 
-  /** 显式用户关闭通知拥有者和已受理远端作业；系统挂起只关闭连接。 */
+  /** 显式关闭才请求暂停本地快照；不对其他空间重复广播取消。 */
   private async pauseLanSnapshots(): Promise<void> {
     const binding = this.runtime.findBinding(this.localAccountId())
     if (!binding) return
-    const endpoints = this.state.listEndpoints(binding.syncSpaceId).filter(endpoint => endpoint.kind === 'LAN')
     this.genesis.snapshotOwners?.requestCancel(binding.syncSpaceId)
     this.snapshotInstaller?.snapshotJobs?.cancelForSpace(binding.syncSpaceId)
-    for (const space of new Set(endpoints.map(endpoint => endpoint.syncSpaceId))) {
-      this.genesis.snapshotOwners?.requestCancel(space)
-      this.snapshotInstaller?.snapshotJobs?.cancelForSpace(space)
-    }
-    const results = await Promise.allSettled(endpoints.flatMap(endpoint =>
-      [...(this.activeSessions.get(endpoint.endpointId) ?? [])].map(session => session.requestSnapshotPause())))
-    const errors = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)
-    if (errors.length) throw new AggregateError(errors, 'Remote snapshot cancellation was not acknowledged')
   }
 
   async resumeLanAfterSystem(): Promise<void> {
@@ -496,6 +464,7 @@ export class DesktopSyncService {
 
   /** 队列只负责排序；上一项失败后仍可关闭，原任务的拒绝继续交给调用者处理。 */
   private serializeLanLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    this.lifetime.requireOpen()
     const result = this.lanLifecycleTask.then(operation, operation)
     this.lanLifecycleTask = result
     return result
@@ -561,25 +530,33 @@ export class DesktopSyncService {
     return { enabled: true, port }
   }
 
-  private async stopLanRuntime(): Promise<void> {
+  /** 先发送受理作业的暂停请求，再取消普通出站传输；所有资源都必须等到释放。 */
+  private async stopLanRuntime(explicit = false): Promise<void> {
+    const remotePause = explicit ? this.outbound.pauseLan() : undefined
+    const localPause = explicit ? this.pauseLanSnapshots() : undefined
     this.reconnect.stop()
-    // 停止不仅取消下一轮，还关闭手动/自动 LAN 出站会话及正在读取的正文。
-    for (const [endpointId, sessions] of this.activeSessions) {
-      if (endpointId.startsWith('lan:')) for (const session of sessions) await session.close()
+    try {
+      await finishAll([remotePause, localPause, this.lifetime.stopLan(), this.outbound.stopLan(),
+        this.stopAdvertisement(), this.stopListener()], 'LAN shutdown failed')
+    } finally {
+      this.lifetime.resetLan()
     }
-    if (this.advertisementInstance) {
-      await this.advertisementInstance.close()
-      this.advertisementInstance = null
-    }
-    if (this.lanListenerInstance) {
-      // 关闭失败必须返回调用方，不能清空实例并把仍在监听的服务显示成已关闭。
-      await this.lanListenerInstance.close()
-      this.lanListenerInstance = null
-    }
+  }
+
+  /** 停广播失败时保留实例，避免误报已停止。 */
+  private async stopAdvertisement(): Promise<void> {
+    await this.advertisementInstance?.close()
+    this.advertisementInstance = null
+    this.advertisementStatus = { ok: false, error: null }
+  }
+
+  /** 监听端口确认关闭后才清理展示状态。 */
+  private async stopListener(): Promise<void> {
+    await this.lanListenerInstance?.close()
+    this.lanListenerInstance = null
     this.activeLanPort = null
     this.activeLanTlsPort = null
     this.activeDiscoveryId = null
-    this.advertisementStatus = { ok: false, error: null }
   }
 
   private startLanLifecycleMonitor(): void {
@@ -631,21 +608,18 @@ export class DesktopSyncService {
 
   async initiatePairing(targetHost: string, targetPort: number, localBindAddress?: string): Promise<ActivePairingSession> {
     this.requirePhaseAAccount()
-    return this.pairingCoordinatorInstance.initiatePairing(
-      targetHost,
-      targetPort,
-      'MATCH_OR_JOIN',
-      localBindAddress
-    )
+    return this.lifetime.use(true, () => this.pairingCoordinatorInstance.initiatePairing(
+      targetHost, targetPort, 'MATCH_OR_JOIN', localBindAddress
+    ))
   }
 
   async confirmPairingSession(sessionId: string): Promise<ActivePairingSession> {
     this.requirePhaseAAccount()
-    return this.pairingCoordinatorInstance.confirmSession(sessionId)
+    return this.lifetime.use(true, () => this.pairingCoordinatorInstance.confirmSession(sessionId))
   }
 
   async cancelPairingSession(sessionId: string): Promise<void> {
-    return this.pairingCoordinatorInstance.cancelSession(sessionId)
+    return this.lifetime.use(true, () => this.pairingCoordinatorInstance.cancelSession(sessionId))
   }
 
   listTrustedDevices(): SyncTrustedDeviceSummary[] {
@@ -672,36 +646,59 @@ export class DesktopSyncService {
     }))
   }
 
-  revokeTrustedDevice(deviceId: string): void {
+  /** 授权撤销先持久化，随后终止目标设备所有在途及待执行任务。 */
+  async revokeTrustedDevice(deviceId: string): Promise<void> {
     const localAccountId = this.requirePhaseAAccount()
     const binding = this.runtime.findBinding(localAccountId)
     const localDevice = this.runtime.findDeviceIdentity()
     if (!binding || !localDevice) throw new Error('Sync Space or device identity is not initialized')
 
-    const history = this.runtime.listAuthObjects(binding.syncSpaceId)
-    const head = history.at(-1)
+    const head = this.runtime.listAuthObjects(binding.syncSpaceId).at(-1)
     if (!head || head.ownerDeviceId !== localDevice.deviceId) {
       throw new Error('Only the current OWNER device may revoke member authorization')
     }
 
-    // 写入符合 R10 AUTH 规范的 MEMBER_REVOKE 到 AUTH Ledger (修复 B10)
+    const revokeObject = this.signRevocation({ space: binding.syncSpaceId, owner: localDevice.deviceId, head }, deviceId)
+    this.authLedgerInstance.append(binding.syncSpaceId, [revokeObject])
+
+    // 授权已持久化即中止传输，不因本地展示状态写入失败而继续发送。
+    const endpointId = `lan:${deviceId}`
+    await finishAll([this.outbound.cancel(endpointId), this.disableRevokedPeer(revokeObject, deviceId, endpointId)],
+      'Revoked peer cleanup failed')
+  }
+
+  /** 撤销对象已落账，更新本地信任投影和对应端点，不误停其他设备。 */
+  private async disableRevokedPeer(revoke: SyncAuthProtocolObject, deviceId: string, endpointId: string): Promise<void> {
+    const { syncSpaceId, authEpoch } = revoke
+    this.state.updateTrustedDeviceState(syncSpaceId, deviceId, 'REVOKED', authEpoch, Date.now())
+    this.state.registerPeer({
+      syncSpaceId, deviceId, authEpoch, status: 'REVOKED', updatedAt: Date.now(),
+      publicKeySpkiBase64: this.state.findPeer(syncSpaceId, deviceId)?.publicKeySpkiBase64 ?? ''
+    })
+    const endpoint = this.state.findEndpoint(endpointId)
+    if (endpoint) this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: Date.now() })
+  }
+
+  /** 固定撤销时刻的授权头与保留前缀，签名材料遵循 R10 MEMBER_REVOKE。 */
+  private signRevocation(input: { space: string; owner: string; head: SyncAuthProtocolObject }, deviceId: string): SyncAuthProtocolObject {
+    const { space, owner, head } = input
     const payloadJson = '{}'
     const payloadHash = sha256Hex(payloadJson)
     const nextSequence = (head.authSequence ?? 0) + 1
-    const objectId = authObjectId(binding.syncSpaceId, head.authEpoch, 'MEMBER_REVOKE', localDevice.deviceId, payloadHash, nextSequence)
+    const objectId = authObjectId(space, head.authEpoch, 'MEMBER_REVOKE', owner, payloadHash, nextSequence)
 
     const unsignedRevoke: SyncAuthProtocolObject = {
       protocolVersion: 1,
       authObjectId: objectId,
-      syncSpaceId: binding.syncSpaceId,
+      syncSpaceId: space,
       authEpoch: head.authEpoch,
       authSequence: nextSequence,
       objectType: 'MEMBER_REVOKE',
-      authorDeviceId: localDevice.deviceId,
+      authorDeviceId: owner,
       ownerDeviceId: head.ownerDeviceId,
       targetDeviceId: deviceId,
       previousEpochFinalAcceptedPrefixByActorLane: {},
-      revokeCutoffByActorLane: this.state.getCoverage(binding.syncSpaceId).retained,
+      revokeCutoffByActorLane: this.state.getCoverage(space).retained,
       payloadJson,
       payloadHash,
       signingDigest: '',
@@ -709,29 +706,12 @@ export class DesktopSyncService {
     }
 
     const signingDigest = authSigningDigest(unsignedRevoke)
-    const authorSignature = this.keys.signBase64(localDevice.deviceId, authSigningMaterial(unsignedRevoke))
-    const revokeObject: SyncAuthProtocolObject = {
+    const authorSignature = this.keys.signBase64(owner, authSigningMaterial(unsignedRevoke))
+    return {
       ...unsignedRevoke,
       signingDigest,
       authorSignature
     }
-    this.authLedgerInstance.append(binding.syncSpaceId, [revokeObject])
-
-    // 更新本地 trusted_device 状态
-    this.state.updateTrustedDeviceState(binding.syncSpaceId, deviceId, 'REVOKED', head.authEpoch, Date.now())
-    this.state.registerPeer({
-      syncSpaceId: binding.syncSpaceId,
-      deviceId,
-      publicKeySpkiBase64: this.state.findPeer(binding.syncSpaceId, deviceId)?.publicKeySpkiBase64 ?? '',
-      status: 'REVOKED',
-      authEpoch: head.authEpoch,
-      updatedAt: Date.now()
-    })
-    // 本端负责停止向被撤销设备发送业务数据，不能依赖远端主动遵守撤销。
-    const endpointId = `lan:${deviceId}`
-    const endpoint = this.state.findEndpoint(endpointId)
-    if (endpoint) this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: Date.now() })
-    for (const session of this.activeSessions.get(endpointId) ?? []) void session.close()
   }
 
   /**
@@ -742,78 +722,33 @@ export class DesktopSyncService {
    * 4. 若为已受信任设备，更新 endpoint 并执行增量同步
    */
   async connectManual(urlOrHost: string): Promise<SyncDesktopRunResult> {
-    this.requirePhaseAAccount()
-    let normalized = urlOrHost.trim()
-    if (!normalized.startsWith('http://') && !normalized.startsWith('https://')) {
-      if (normalized.startsWith('[')) {
-        // 已有方括号，如 [2001:db8::1] 或 [2001:db8::1]:8787
-        const closeIdx = normalized.indexOf(']')
-        const portPart = normalized.slice(closeIdx + 1)
-        normalized = portPart.startsWith(':') ? `https://${normalized}` : `https://${normalized}:8787`
-      } else {
-        const colons = normalized.split(':').length - 1
-        if (colons > 1) {
-          // 裸 IPv6 地址（包含多个冒号且未加方括号），如 2001:db8::1 或 fe80::1%eth0
-          normalized = `https://[${normalized.replaceAll('%', '%25')}]:8787`
-        } else if (colons === 1) {
-          // 单个冒号，如 desktop:8787 或 192.168.1.10:8787
-          normalized = `https://${normalized}`
-        } else {
-          // 无冒号，如 desktop 或 192.168.1.10
-          normalized = `https://${normalized}:8787`
-        }
-      }
-    }
-    const parsed = new SyncEndpointUrl(normalized)
-    if (parsed.protocol === 'http:') parsed.protocol = 'https:'
-    if (parsed.protocol !== 'https:') throw new Error('Manual LAN peer must use HTTPS')
-    const binding = this.runtime.findBinding(this.localAccountId())
-    if (!binding) throw new Error('Active Sync Space binding is required')
-    const trusted = this.state.listTrustedDevices(binding.syncSpaceId)
+    return this.lifetime.probe({ lan: true }, probe => this.probeManual(urlOrHost, probe))
+  }
 
+  /** 手动探测属于当前 LAN 代次，停用期间不能再发起配对或启动同步。 */
+  private async probeManual(urlOrHost: string, probe: EndpointProbe): Promise<SyncDesktopRunResult> {
+    const { signal } = probe
+    const account = this.requirePhaseAAccount()
+    const { parsed, targetPort } = parseManualHost(urlOrHost)
+    const binding = this.runtime.findBinding(account)
+    if (!binding) throw new Error('Active Sync Space binding is required')
     const targetHost = parsed.socketHostname
-    const targetPort = parsed.port ? parseInt(parsed.port, 10) : 8787
-    if (!Number.isSafeInteger(targetPort) || targetPort < 1 || targetPort > 65_534) {
-      throw new Error('LAN bootstrap port must be between 1 and 65534')
-    }
     const secureBaseUrl = formatSyncUrl(targetHost, targetPort + 1)
     const localBindAddress = inferManualLanBindAddress(targetHost)
-
-    // 探测对端健康状态 (B22: 手动连接探测与诊断)
-    let peerDeviceId: string | null = null
-    let peerStaticKey: string | null = null
-    let tlsPeer: SyncLanPeerTlsClient | null = null
-    let knownPeer: SyncTrustedDeviceRecord | undefined
+    let peer: SyncTrustedDeviceRecord | null
     try {
-      tlsPeer = await SyncLanPeerTlsClient.connect(
-        secureBaseUrl,
-        undefined,
-        undefined,
-        3_000,
-        localBindAddress
-      )
-      knownPeer = trusted.find((peer) => peer.deviceId === tlsPeer?.identity.deviceId)
-      if (knownPeer?.trustState === 'TRUSTED' && knownPeer.staticPublicKey !== tlsPeer.identity.publicKeySpkiBase64) {
-        throw new Error('LAN peer identity key changed; pair this device again before syncing')
-      }
-      const probeRes = await tlsPeer.fetch(`${secureBaseUrl}/healthz`, { signal: AbortSignal.timeout(3_000) })
-      if (!probeRes.ok) {
-        throw new Error(`Remote peer returned HTTP ${probeRes.status}`)
-      }
-      await probeRes.body?.cancel()
-      peerDeviceId = tlsPeer.identity.deviceId
-      peerStaticKey = tlsPeer.identity.publicKeySpkiBase64
-    } catch (probeError) {
-      throw new Error(`PEER_UNREACHABLE: Cannot connect to manual endpoint (${parsed.host}). Note: Manual connection cannot bypass AP isolation, firewall blocks, or VPN routing conflicts. Detail: ${probeError instanceof Error ? probeError.message : String(probeError)}`)
-    } finally {
-      tlsPeer?.close()
+      peer = await this.probePeer({ url: secureBaseUrl, localBindAddress, manual: true }, binding.syncSpaceId, probe)
+    } catch (error) {
+      // 用户取消、删除与真实探测失败分开报告，保留底层网络原因。
+      signal.throwIfAborted()
+      if (error instanceof EndpointProbeRemovedError) throw error
+      throw new Error(`PEER_UNREACHABLE: Cannot connect to manual endpoint (${parsed.host}). Note: Manual connection cannot bypass AP isolation, firewall blocks, or VPN routing conflicts. Detail: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
     }
-
-    // 检查是否为已受信任设备 (B22)
-    const trustedPeer = peerDeviceId && knownPeer?.trustState === 'TRUSTED' ? knownPeer : undefined
-    const isTrusted = Boolean(trustedPeer && trustedPeer.staticPublicKey === peerStaticKey)
-
-    if (!isTrusted) {
+    signal.throwIfAborted()
+    if (account !== this.requirePhaseAAccount() || this.runtime.findBinding(account)?.syncSpaceId !== binding.syncSpaceId) {
+      throw new Error('同步空间已切换，请重新连接')
+    }
+    if (!peer) {
       // 未信任设备：触发 SAS 配对握手流程并通知用户
       const session = await this.pairingCoordinatorInstance.initiatePairing(
         targetHost,
@@ -824,15 +759,17 @@ export class DesktopSyncService {
       throw new Error(`PAIRING_REQUIRED: 目标设备 (${parsed.host}) 尚未配对。已自动向目标发起配对握手（会话ID: ${session.sessionId}，SAS验证码: ${session.sasCode}）。请在两端设备核对并确认 SAS 码后即可建立双向信任并同步。`)
     }
 
-    const endpointId = peerDeviceId ? `lan:${peerDeviceId}` : `manual:${parsed.host}`
+    probe.requireCurrent('lan:' + peer.deviceId)
+    const endpointId = 'lan:' + peer.deviceId
     const endpointConfig = this.configureEndpoint({
       endpointId,
       syncSpaceId: binding.syncSpaceId,
-      kind: peerDeviceId ? 'LAN' : 'MANUAL',
+      kind: 'LAN',
       url: secureBaseUrl,
       displayName: `Manual (${parsed.host})`,
       enabled: true,
-      localBindAddress
+      // 手动探测未绑定网卡表示由系统选路，与编辑时省略网卡字段不同。
+      localBindAddress: localBindAddress ?? null
     })
     return this.run(endpointConfig.endpointId)
   }
@@ -877,26 +814,59 @@ export class DesktopSyncService {
     }
   }
 
-  async close(): Promise<void> {
-    this.cloudLifetime.abort()
+  /** Electron 在该屏障后才可关闭数据库；多次退出请求等待同一批资源。 */
+  close(): Promise<void> {
+    this.shutdown ??= this.shutdownAll()
+    return this.shutdown
+  }
+
+  /** 先禁止新工作，再串接最后一次 LAN 停止，不能让旧启动任务在退出后恢复调度。 */
+  private async shutdownAll(): Promise<void> {
+    const pending = this.lifetime.close()
     if (this.maintenanceTimer) clearInterval(this.maintenanceTimer)
     this.maintenanceTimer = null
-    for (const timer of this.continuations.values()) clearTimeout(timer)
-    this.continuations.clear()
-    return this.serializeLanLifecycle(async () => {
+    this.stopLanLifecycleMonitor()
+    this.reconnect.stop()
+    const stop = async (): Promise<void> => {
       this.desiredLanEnabled = false
       this.stopLanLifecycleMonitor()
       await this.stopLanRuntime()
-    })
+    }
+    await finishAll([pending, this.outbound.close(), this.lanLifecycleTask.then(stop, stop)], 'Sync shutdown failed')
   }
 
   private requirePhaseAAccount(): number {
+    this.lifetime.requireOpen()
     const localAccountId = this.localAccountId()
     if (!this.isAccountSyncEligible(localAccountId)) {
       throw new Error('R10 Phase A only supports Local Account')
     }
     return localAccountId
   }
+}
+
+/** 补齐手动地址，裸 IPv6 按不带端口解析，已带方括号的地址保留显式端口。 */
+function parseManualHost(input: string): { parsed: SyncEndpointUrl; targetPort: number } {
+  const parsed = new SyncEndpointUrl(normalizeManualUrl(input.trim()))
+  if (parsed.protocol === 'http:') parsed.protocol = 'https:'
+  if (parsed.protocol !== 'https:') throw new Error('Manual LAN peer must use HTTPS')
+  const targetPort = parsed.port ? Number(parsed.port) : DEFAULT_MANUAL_PORT
+  if (!Number.isSafeInteger(targetPort) || targetPort < 1 || targetPort > MAX_BOOTSTRAP_PORT) {
+    throw new Error('LAN bootstrap port must be between 1 and 65534')
+  }
+  return { parsed, targetPort }
+}
+
+/** 仅没有协议的手填地址需补默认端口和 IPv6 zone 转义。 */
+function normalizeManualUrl(host: string): string {
+  let url = host
+  if (!host.startsWith('http://') && !host.startsWith('https://')) {
+    const bareV6 = !host.startsWith('[') && host.split(':').length > 2
+    const address = bareV6 ? '[' + host.replaceAll('%', '%25') + ']' : host
+    const hasPort = address.slice(address.indexOf(']') + 1).includes(':')
+    url = 'https://' + address + (hasPort ? '' : ':' + DEFAULT_MANUAL_PORT)
+  }
+  return url
 }
 
 function desktopLanInterfaceSelection(): {
@@ -1009,15 +979,6 @@ function toEndpoint(value: SyncEndpointConfigRecord): SyncEndpointConfig {
 function fingerprint(publicKeySpkiBase64: string): string {
   const digest = Buffer.from(publicKeySpkiBase64, 'base64').toString('hex').match(/.{1,2}/g)?.join(':') ?? ''
   return digest.slice(0, 47).toUpperCase()
-}
-
-function upgradeLegacyLanEndpointUrl(url: URL): void {
-  const bootstrapPort = Number(url.port || '80')
-  if (!Number.isSafeInteger(bootstrapPort) || bootstrapPort < 1 || bootstrapPort > 65_534) {
-    throw new Error('Legacy LAN endpoint has no valid adjacent TLS port')
-  }
-  url.protocol = 'https:'
-  url.port = String(bootstrapPort + 1)
 }
 
 /**

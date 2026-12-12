@@ -93,6 +93,7 @@ import { SyncPagedSessionSnapshots } from './sync/sync-paged-session-snapshots'
 import { SyncSnapshotPageWriter } from './sync/sync-snapshot-page-writer'
 import { SyncPagedSnapshotCapture } from './sync/sync-paged-snapshot-capture'
 import { DesktopSnapshotInstallService } from './sync/desktop-snapshot-install-service'
+import { DesktopSyncRunHistory } from './sync/sync-run-history'
 import { DesktopSyncService } from './sync/desktop-sync-service'
 import { isAllowedRendererUrl, isTrustedIpcSender, resolveRuntimeOverrides } from './security/renderer-trust'
 import { setE2eLoopbackFetchEnabled } from './network/safe-fetch'
@@ -2277,7 +2278,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.removeSyncEndpoint, (event, endpointId: unknown) => {
     assertTrustedSender(event)
     if (!desktopSyncService) throw new Error('Sync service is not ready')
-    desktopSyncService.removeEndpoint(validateId(endpointId, 'endpointId'))
+    return desktopSyncService.removeEndpoint(validateId(endpointId, 'endpointId'))
   })
   ipcMain.handle(IPC_CHANNELS.registerSyncPeer, (event, input: unknown) => {
     assertTrustedSender(event)
@@ -3188,6 +3189,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     deps => new SyncPagedSessionSnapshots({ ...deps, transfer: createWorkerSnapshotTransfer({
       database: desktopDatabase!.connection, store: syncPagedSnapshotStore }) })
   )
+  // 仅新进程初始化时回收上次异常退出的记录，先于任何后台或手动执行。
+  new DesktopSyncRunHistory(syncRuntimeRepository.databaseHandle()).recoverInterrupted()
   desktopSyncService = new DesktopSyncService(
     syncRuntimeRepository,
     syncStateRepository,
@@ -3432,12 +3435,14 @@ function cancelAccountTasks(): void {
   llmExecutionRegistry.cancelAll('Account changed or application shutting down')
 }
 
-let applicationShutdownStarted = false
+// 重复退出请求也要等数据库关闭屏障通过，只有最后一次 app.quit() 放行。
+let applicationShutdown: 'idle' | 'closing' | 'closed' = 'idle'
 app.on('before-quit', (event) => {
   isAppQuitting = true
-  if (applicationShutdownStarted) return
+  if (applicationShutdown === 'closed') return
   event.preventDefault()
-  applicationShutdownStarted = true
+  if (applicationShutdown === 'closing') return
+  applicationShutdown = 'closing'
   webdavService?.stop()
   void (async () => {
     try {
@@ -3503,7 +3508,10 @@ app.on('before-quit', (event) => {
       feedDiscoveryCatalog = null
       aiRuleGenerationService = null
     }
-  })().catch(error => console.error('Application shutdown failed', error)).finally(() => app.quit())
+  })().catch(error => console.error('Application shutdown failed', error)).finally(() => {
+    applicationShutdown = 'closed'
+    app.quit()
+  })
 })
 
 app.on('window-all-closed', () => {

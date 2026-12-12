@@ -12,7 +12,7 @@ export function cloudAddress(value: string): string {
 }
 
 /** 仅提交公开的签名根，不上传设备私钥。令牌不能随重定向转发给其他服务。 */
-export async function provisionServer(input: { url: string; root: SyncAuthProtocolObject; token: string }): Promise<void> {
+export async function provisionServer(input: { url: string; root: SyncAuthProtocolObject; token: string; signal?: AbortSignal }): Promise<void> {
   const { root, token, url } = input
   const scope = syncPathSegment(root.syncSpaceId)
   const device = syncPathSegment(root.ownerDeviceId)
@@ -23,7 +23,7 @@ export async function provisionServer(input: { url: string; root: SyncAuthProtoc
   const authorization = cleartext ? setupProof(token, body) : 'Bearer ' + token
   const response = await fetch(`${url}/v1/spaces/${scope}/members/${device}`, {
     method: 'PUT', redirect: 'error', headers: { authorization, 'content-type': 'application/json' },
-    body
+    body, signal: input.signal
   })
   if (!response.ok) throw new Error(`服务器初始化失败（HTTP ${response.status}）`)
 }

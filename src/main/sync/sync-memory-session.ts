@@ -17,6 +17,7 @@ import type {
   SyncCoverageVector,
   SyncReplicationPolicy
 } from '../../shared/sync-protocol'
+import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import { createHash } from 'node:crypto'
 import {
   SYNC_PROTOCOL_VERSION,
@@ -214,7 +215,7 @@ export class SyncMemoryHub {
 
   private getBlob(hash: string, range?: { offset: number; length?: number }): SyncBlobChunk {
     const bytes = this.blobs.get(hash)
-    if (!bytes) throw new Error(`BLOB_MISSING ${hash}`)
+    if (!bytes) throw new RemoteBlobMissingError(hash, `BLOB_MISSING ${hash}`)
     const offset = range?.offset ?? 0
     const end = range?.length == null ? bytes.length : Math.min(bytes.length, offset + range.length)
     return { hash, offset, totalBytes: bytes.length, bytes: bytes.slice(offset, end), isFinal: end >= bytes.length }

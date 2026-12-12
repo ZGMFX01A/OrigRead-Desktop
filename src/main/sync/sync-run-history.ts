@@ -36,7 +36,15 @@ export interface SyncSessionProgress {
 export class DesktopSyncRunHistory {
   constructor(private readonly database: DatabaseSync) {}
 
-  start(syncSpaceId: string, endpointId: string | null, transport: string | null, remoteDeviceId: string | null): SyncRunHistoryRecord {
+  /** 仅应用启动时调用一次，历史读取和创建新执行均不得终止其他在途任务。 */
+  recoverInterrupted(): void {
+    this.database.prepare(`UPDATE sync_run_history SET status='FAILED', finished_at=?,
+      error_code='INTERRUPTED', error_message='上次应用退出时同步尚未完成' WHERE status='RUNNING'`).run(Date.now())
+  }
+
+  /** 只有获准运行的请求才建立历史和递增失败次数。 */
+  start(target: Pick<SyncRunHistoryRecord, 'syncSpaceId' | 'endpointId' | 'transport' | 'remoteDeviceId'>): SyncRunHistoryRecord {
+    const { syncSpaceId, endpointId, transport, remoteDeviceId } = target
     const previous = endpointId ? this.latestForEndpoint(endpointId) : null
     const record: SyncRunHistoryRecord = {
       runId: randomUUID(), syncSpaceId, endpointId, remoteDeviceId, transport,
@@ -87,14 +95,14 @@ export class DesktopSyncRunHistory {
   list(syncSpaceId: string, limit = 100): SyncRunHistoryRecord[] {
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)))
     const rows = this.database.prepare(
-      'SELECT * FROM sync_run_history WHERE sync_space_id=? ORDER BY started_at DESC,run_id DESC LIMIT ?'
+      'SELECT * FROM sync_run_history WHERE sync_space_id=? ORDER BY started_at DESC,rowid DESC LIMIT ?'
     ).all(syncSpaceId, safeLimit) as unknown as SyncRunHistoryRow[]
     return rows.map(fromRow)
   }
 
   private latestForEndpoint(endpointId: string): SyncRunHistoryRecord | null {
     const row = this.database.prepare(
-      'SELECT * FROM sync_run_history WHERE endpoint_id=? ORDER BY started_at DESC,run_id DESC LIMIT 1'
+      'SELECT * FROM sync_run_history WHERE endpoint_id=? ORDER BY started_at DESC,rowid DESC LIMIT 1'
     ).get(endpointId) as SyncRunHistoryRow | undefined
     return row ? fromRow(row) : null
   }
@@ -122,7 +130,7 @@ export class DesktopSyncRunHistory {
   private prune(keep: number): void {
     this.database.prepare(
       'DELETE FROM sync_run_history WHERE run_id IN (' +
-      'SELECT run_id FROM sync_run_history ORDER BY started_at DESC,run_id DESC LIMIT -1 OFFSET ?)'
+      'SELECT run_id FROM sync_run_history WHERE status<>\'RUNNING\' ORDER BY started_at DESC,rowid DESC LIMIT -1 OFFSET ?)'
     ).run(keep)
   }
 }

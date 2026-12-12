@@ -1,3 +1,4 @@
+import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import { parseSyncJson } from './sync-strict-json'
 import { pollSnapshotJob } from './sync-snapshot-job-poll'
 import type { SnapshotJobStatus } from './sync-snapshot-jobs'
@@ -31,6 +32,26 @@ import { SYNC_COMPATIBILITY_VERSION } from '../../shared/sync-protocol'
 import { requireSyncCompatibility } from './sync-compatibility'
 import type { SyncPagedSnapshotManifest, SyncSnapshotBytePage, SyncSnapshotPageStatus } from '../../shared/sync-paged-snapshot'
 
+/** 仅 Blob 下载的 404 需要按现有 LAN 与 Server 错误正文区分缺件和路由错误。 */
+const HTTP_NOT_FOUND = 404
+/** 沿用原有端点错误摘要上限，保留状态码及对端原因。 */
+const ERROR_BODY_LIMIT = 500
+
+/** 其他端点的 404、无效响应、权限或参数错误不能解释为允许延后补取。 */
+function endpointFailure(status: number, body: string, blobHash?: string): Error {
+  const message = `Sync endpoint ${status}: ${body.slice(0, ERROR_BODY_LIMIT)}`
+  if (!blobHash || status !== HTTP_NOT_FOUND) return new Error(message)
+  try {
+    const detail = parseSyncJson<{ error?: unknown; message?: unknown }>(body)
+    const lanMissing = detail?.error === 'NOT_FOUND' && (detail.message === undefined || detail.message === 'Blob not found')
+    if (lanMissing || detail?.error === 'BLOB_MISSING') return new RemoteBlobMissingError(blobHash, message)
+    return new Error(message)
+  } catch (cause) {
+    // 非协议的 404 保留原 HTTP 诊断及解析错误，不得作为缺件继续执行。
+    return new Error(message, { cause })
+  }
+}
+
 /** HTTP(S) transport for R12/R13. The server remains business-opaque; all merge happens locally. */
 export class SyncHttpEndpointSession implements SyncEndpointSession {
   private readonly baseUrl: string
@@ -44,7 +65,14 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   private readonly snapshotSubmissions = new Map<string, Promise<SnapshotJobStatus>>()
   private snapshotCancellation: Promise<void> | undefined
   private readonly requests = new Set<AbortController>()
-  private readonly cancel = (): void => { void this.close() }
+  private closing?: Promise<void>
+  /** 信号没有可等待的返回值；保留关闭结果，最终由拥有会话的执行者接收原异常。 */
+  private readonly cancel = (): void => {
+    void this.close().catch(error => {
+      // 中断时可能尚未返回远端暂停回执，立即记录失败，同时保留被拒绝的关闭 Promise。
+      console.error('Sync transport cancellation failed:', error)
+    })
+  }
 
   constructor(private readonly options: SyncHttpEndpointOptions) {
     const parsed = new SyncEndpointUrl(options.baseUrl)
@@ -234,7 +262,7 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   async fetchBlob(hash: string, range?: { offset: number; length?: number }): Promise<SyncBlobChunk> {
     const headers: Record<string, string> = {}
     if (range) headers.Range = `bytes=${range.offset}-${range.length == null ? '' : range.offset + range.length - 1}`
-    const response = await this.raw(`/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/blobs/${syncPathSegment(hash)}`, { headers })
+    const response = await this.raw(`/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/blobs/${syncPathSegment(hash)}`, { headers }, hash)
     const bytes = new Uint8Array(await response.arrayBuffer())
     const offset = Number(response.headers.get('x-sync-offset') ?? range?.offset ?? 0)
     const totalBytes = Number(response.headers.get('x-sync-total-bytes') ?? bytes.length + offset)
@@ -287,9 +315,25 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
     await this.request(`/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/coverage/retained`, { method: 'POST', body: JSON.stringify({ retained }) })
   }
 
-  async close(): Promise<void> {
-    try { await this.snapshotCancellation }
-    finally { this.closeTransport() }
+  /** 主动取消和执行器 finally 共享同一份真实关闭结果。 */
+  close(): Promise<void> {
+    this.closing ??= this.release()
+    return this.closing
+  }
+
+  /** 暂停回执失败时仍释放传输，且两个错误都交还会话所有者。 */
+  private async release(): Promise<void> {
+    const errors: unknown[] = []
+    try { await this.snapshotCancellation } catch (error) {
+      // 远端未确认暂停不能跳过本地资源释放。
+      errors.push(error)
+    }
+    try { this.closeTransport() } catch (error) {
+      // 传输关闭失败须与未确认的暂停一起报告。
+      errors.push(error)
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length) throw new AggregateError(errors, 'Snapshot cancellation and transport close failed')
   }
 
   /** 显式取消回执已经结束后才释放 TLS 及在途请求，普通断开仍立即关闭传输。 */
@@ -309,7 +353,7 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
     return parseSyncJson<T>(await response.text())
   }
 
-  private async raw(path: string, init: RequestInit = {}): Promise<Response> {
+  private async raw(path: string, init: RequestInit = {}, blobHash?: string): Promise<Response> {
     if (this.closed) throw new Error('Sync session is closed')
     this.options.authorizeRequest?.()
     const controller = new AbortController()
@@ -327,7 +371,7 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
       const response = responseWithDeadline({ response: received, controller, timer, onComplete: () => this.requests.delete(controller) })
       if (!response.ok) {
         const body = await response.text()
-        throw new Error(`Sync endpoint ${response.status}: ${body.slice(0, 500)}`)
+        throw endpointFailure(response.status, body, blobHash)
       }
       // 响应头到达并不代表传输完成，正文消费结束后才清理 deadline。
       return response

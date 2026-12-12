@@ -1,3 +1,4 @@
+import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { requireExportableConfig } from './sync-config-export'
 import { claimSyncMaintenance } from './sync-maintenance-schedule'
@@ -169,11 +170,8 @@ export class SyncSessionCoordinator {
     try {
     const now = options.now ?? Date.now()
     const report = async (progress: SyncSessionProgress): Promise<void> => {
-      try {
-        await options.onProgress?.(progress)
-      } catch {
-        // Persistent progress is diagnostic state and must not break the Sync Core run.
-      }
+      // 运行历史持久化失败或执行已取消时必须停止，不应继续报告成功。
+      await options.onProgress?.(progress)
     }
     const blobState = new DesktopSyncBlobStateService(this.runtime.databaseHandle())
     const localPolicy = { ...new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId), ...options.localPolicyByLane }
@@ -404,11 +402,13 @@ export class SyncSessionCoordinator {
                 (received) => { blobBytesReceived += received }
               )
             }
-            await reportStage('SYNCING_BLOBS')
           } catch (error) {
+            // 仅允许可选引用的对端缺件；本地写入、完整性和授权失败必须终止本轮。
+            if (!canApplyWithoutBlob || !(error instanceof RemoteBlobMissingError)) throw error
             transferred.delete(reference.manifest.hash)
-            if (!canApplyWithoutBlob) throw error
+            continue
           }
+          await reportStage('SYNCING_BLOBS')
         }
       }
     }
@@ -565,11 +565,13 @@ export class SyncSessionCoordinator {
                 (received) => { blobBytesReceived += received }
               )
             }
-            await reportStage('SYNCING_BLOBS')
           } catch (error) {
+            // 仅允许可选引用的对端缺件；本地写入、完整性和授权失败必须终止本轮。
+            if (!canApplyWithoutBlob || !(error instanceof RemoteBlobMissingError)) throw error
             transferred.delete(manifest.hash)
-            if (!canApplyWithoutBlob) throw error
+            continue
           }
+          await reportStage('SYNCING_BLOBS')
         }
       }
     }
@@ -984,11 +986,13 @@ export class SyncSessionCoordinator {
               (received) => { blobBytesReceived += received }
             )
           }
-          await reportStage('SYNCING_BLOBS')
-        } catch {
-          // Metadata stays materialized; a later endpoint/session can recover the attachment.
-          diagnostics.push({ code: 'BLOB_TRANSFER_PENDING', message: 'Optional Blob remains pending; inspect its persisted transfer error', retryable: true, at: now })
+        } catch (error) {
+          // 已应用元数据允许稍后补取远端缺件；本地故障、取消和进度写入不得降级。
+          if (!(error instanceof RemoteBlobMissingError)) throw error
+          diagnostics.push({ code: 'BLOB_TRANSFER_PENDING', message: error.message, retryable: true, at: now })
+          continue
         }
+        await reportStage('SYNCING_BLOBS')
       }
     }
 
