@@ -16,7 +16,7 @@ beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'origread-drill-')) })
 afterEach(() => rmSync(root, { recursive: true }))
 
 /** 演练同一实例的两个独立卷，不复用测试之外的数据库和密钥。 */
-function fixture() {
+async function fixture() {
   const live = volume(join(root, 'live'), 'drill')
   const recovered = volume(join(root, 'recovered'), 'drill')
   mkdirSync(live.root)
@@ -31,15 +31,15 @@ function fixture() {
     store.initializeSpace(makeAuth(keys, { ...context, objectType: 'SPACE_ROOT', payload: {} }))
     store.appendAuthObjects('space', [makeAuth(keys, { ...context, objectType: 'MEMBER_GRANT',
       targetDeviceId: 'phone', payload: { publicKeySpkiBase64: keys.publicKeySpkiBase64('phone') } })])
-    store.putBlob('space', { hash, bytes, offset: 0, totalBytes: bytes.length, isFinal: true })
+    await store.putBlob('space', { hash, bytes, offset: 0, totalBytes: bytes.length, isFinal: true })
   } finally { store.close() }
   const archive = join(root, 'archive')
   backup(live, archive)
   return { live, recovered, archive, keys, context, hash, bytes }
 }
 
-it('restores attachments under a new history and imports a newer signed revoke before serving', () => {
-  const { live, recovered, archive, keys, context, hash, bytes } = fixture()
+it('restores attachments under a new history and imports a newer signed revoke before serving', async () => {
+  const { live, recovered, archive, keys, context, hash, bytes } = await fixture()
   const current = new SyncServerStore(live)
   try {
     current.appendAuthObjects('space', [makeAuth(keys, { ...context, objectType: 'MEMBER_REVOKE',
@@ -54,12 +54,12 @@ it('restores attachments under a new history and imports a newer signed revoke b
     expect(restored.serverEpoch).not.toBe(current.serverEpoch)
     expect(restored.serverReplicaId).not.toBe(current.serverReplicaId)
     expect(restored.findMember('space', 'phone')?.status).toBe('REVOKED')
-    expect(Buffer.from(restored.getBlob('space', hash).bytes)).toEqual(bytes)
+    expect(Buffer.from((await restored.getBlob('space', hash)).bytes)).toEqual(bytes)
   } finally { restored.close() }
 })
 
-it('does not promote a corrupt restore or accept another mounted instance', () => {
-  const { live, recovered, archive, hash } = fixture()
+it('does not promote a corrupt restore or accept another mounted instance', async () => {
+  const { live, recovered, archive, hash } = await fixture()
   expect(() => requireVolume({ ...live, instance: 'unrelated' }, 'SERVING')).toThrow(/identity/)
   writeFileSync(join(archive, 'blobs', sha256Hex('space'), hash), 'corrupt')
   expect(() => restore(recovered, archive)).toThrow(/Corrupt Blob/)

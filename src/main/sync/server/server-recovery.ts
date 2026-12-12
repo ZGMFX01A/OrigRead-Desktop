@@ -1,8 +1,7 @@
-import { randomUUID } from 'node:crypto'
-import { copyFileSync, statSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, openSync, readSync, copyFileSync, statSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { sha256FileHex } from './server-blob-store'
 import { SERVER_SCHEMA } from './server-schema'
 import { mark, prepareVolume, requireVolume, rotateHistory, type Volume } from './server-volume'
 import { ServerAuthLedger } from './server-auth-ledger'
@@ -12,6 +11,21 @@ import { assertSnapshotIntegrity } from '../sync-snapshot-wire'
 import { syncPayloadBlobRefs } from '../sync-blob-payload'
 import { sha256Hex } from '../sync-operation-canonicalizer'
 import type { SyncBlobManifest, SyncSnapshotBundleWire } from '../../../shared/sync-protocol'
+
+/** 离线卷归档时每次完整读取文件，不复用在线进程的校验索引。 */
+const ARCHIVE_BLOCK_BYTES = 64 * 1024
+
+/** 独占卷恢复期间同步校验快照数据库和附件。 */
+function sha256FileHex(path: string): string {
+  const fd = openSync(path, 'r')
+  try {
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(ARCHIVE_BLOCK_BYTES)
+    let read: number
+    while ((read = readSync(fd, buffer)) > 0) hash.update(buffer.subarray(0, read))
+    return hash.digest('hex')
+  } finally { closeSync(fd) }
+}
 
 interface Archive {
   backupId: string

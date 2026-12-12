@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { URL } from 'node:url'
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto'
-import type { SyncAuthProtocolObject, SyncOperationEnvelope, SyncSnapshotBundleWire, SyncRange, SyncCoverage, SyncCursor } from '../../../shared/sync-protocol'
+import { BlobCancelled, type BlobAccess } from './server-blob-integrity'
+import type { SyncBlobChunk, SyncAuthProtocolObject, SyncOperationEnvelope, SyncSnapshotBundleWire, SyncRange, SyncCoverage, SyncCursor } from '../../../shared/sync-protocol'
 import { SyncServerError, SyncServerStore, SYNC_SERVER_CAPABILITIES, type SyncServerStoreOptions } from './sync-server-store'
 import { computeActiveGrant } from '../sync-runtime-repository'
 import {
@@ -46,13 +47,18 @@ export interface SyncServerHttpOptions extends SyncServerStoreOptions {
  */
 export class SyncServerHttp {
   readonly store: SyncServerStore
+  private readonly pending = new Set<Promise<void>>()
   private readonly server: Server
   private readonly options: Required<Pick<SyncServerHttpOptions, 'host' | 'port'>> & SyncServerHttpOptions
 
   constructor(options: SyncServerHttpOptions) {
     this.options = { host: options.host ?? '127.0.0.1', port: options.port ?? 8787, ...options }
     this.store = new SyncServerStore(options)
-    this.server = createServer((request, response) => { void this.handle(request, response) })
+    this.server = createServer((request, response) => {
+      const task = this.handle(request, response)
+      this.pending.add(task)
+      void task.finally(() => this.pending.delete(task))
+    })
   }
 
   listen(): Promise<{ host: string; port: number }> {
@@ -70,27 +76,23 @@ export class SyncServerHttp {
     })
   }
 
-  close(): Promise<void> {
-    // 在途请求先完成，最后再释放 SQLite 连接。
-    return new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()))
-      .finally(() => this.store.close())
+  /** TCP 断开不代表校验已经退出，等文件句柄和暂存区释放后才能关闭 SQLite。 */
+  async close(): Promise<void> {
+    try {
+      await new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()))
+    } finally {
+      try { await Promise.all([...this.pending]) } finally { this.store.close() }
+    }
   }
 
+  /** 调度前验签；异步路由在此统一区分协议错误和服务异常。 */
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    let blobRequest = false
     try {
-      const rawTarget = request.url ?? '/'
-      const url = new URL(rawTarget, `http://${request.headers.host ?? 'localhost'}`)
-
-      // 健康检查免鉴权
-      if (request.method === 'GET' && url.pathname === '/healthz') {
-        return this.sendJson(response, 200, { ok: true, protocol: 'origread-sync-v1' })
-      }
-
-      const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
-      if (segments[0] !== 'v1' || segments[1] !== 'spaces' || !segments[2]) {
-        throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
-      }
-      const syncSpaceId = segments[2]
+      const target = syncTarget(request)
+      if (!target) return this.sendJson(response, 200, { ok: true, protocol: 'origread-sync-v1' })
+      const { rawTarget, url, segments, syncSpaceId } = target
+      blobRequest = segments[3] === 'blobs'
 
       // 成员管理操作需管理员权限
       if (segments[3] === 'members' && segments[4]) {
@@ -107,16 +109,28 @@ export class SyncServerHttp {
       )
 
       // 验证设备成员身份、防重放与数字签名
-      this.requireMember(request, syncSpaceId, rawTarget, bodyBuffer)
+      const grant = this.requireMember({ request, syncSpaceId, bodyBuffer }, rawTarget)
 
       const route = { request, response, segments, syncSpaceId, bodyBuffer, url }
-      if (segments[3] === 'blobs') return this.handleFiles(route)
+      if (blobRequest) return await this.handleFiles(route, grant)
       if (segments[3] === 'snapshots' || segments[3] === 'coverage') return this.handleSnapshots(route)
       return this.handleLog(route)
     } catch (error) {
-      const serverError = error instanceof SyncServerError ? error : new SyncServerError(400, 'INVALID_REQUEST', error instanceof Error ? error.message : String(error))
-      this.sendJson(response, serverError.status, { error: serverError.code, message: serverError.message })
+      // 仅把业务拒绝映射为协议错误，附件存储失败保留服务端诊断。
+      this.sendFailure(response, error, blobRequest)
     }
+  }
+
+  /** 文件和数据库错误不可回传本地路径或 SQL；已断开连接不再写响应。 */
+  private sendFailure(response: ServerResponse, error: unknown, blobRequest: boolean): void {
+    if (blobRequest && !(error instanceof SyncServerError)) {
+      if (!(error instanceof BlobCancelled)) console.error('Sync Blob request failed', error)
+      if (!response.destroyed) this.sendJson(response, 500, { error: 'INTERNAL_ERROR', message: 'Blob storage failure' })
+      return
+    }
+    if (response.destroyed) return
+    const failure = error instanceof SyncServerError ? error : new SyncServerError(400, 'INVALID_REQUEST', error instanceof Error ? error.message : String(error))
+    this.sendJson(response, failure.status, { error: failure.code, message: failure.message })
   }
 
   /** 鉴权、状态和操作日志只消费已验证的请求。 */
@@ -208,53 +222,56 @@ export class SyncServerHttp {
     throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
   }
 
-  /** 分块上传与范围读取只消费已验证的请求。 */
-  private handleFiles(input: SignedRequest): void {
-    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
-    if (segments[3] === 'blobs' && segments[4]) {
-      if (segments[5] === 'status' && request.method === 'GET') {
-        return this.sendJson(response, 200, this.store.blobStatus(syncSpaceId, segments[4]))
-      }
-      if (request.method === 'GET') {
-        const range = parseByteRange(request.headers.range)
-        const maximum = SYNC_SERVER_CAPABILITIES.maxBlobChunkBytes
-        const chunk = this.store.getBlob(syncSpaceId, segments[4], range?.offset ?? 0, Math.min(range?.length ?? maximum, maximum))
-        if (range && (chunk.totalBytes === 0 || chunk.offset >= chunk.totalBytes)) {
-          response.writeHead(416, {
-            'content-type': 'application/json',
-            'content-range': `bytes */${chunk.totalBytes}`
-          })
-          response.end(JSON.stringify({ error: 'RANGE_NOT_SATISFIABLE' }))
-          return
+  /** 在异步扫描和排队区间可能先撤销再重新授予同一设备。旧请求不能继承新授权。 */
+  private async handleFiles(input: SignedRequest, grant: string): Promise<void> {
+    const { request, response, segments, syncSpaceId } = input
+    const hash = segments[4]
+    if (!hash) throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+    const access: BlobAccess = {
+      cancelled: () => response.destroyed,
+      authorize: () => {
+        if (response.destroyed) throw new BlobCancelled()
+        if (this.activeMember(syncSpaceId, this.deviceId(request)).grant !== grant) {
+          throw new SyncServerError(403, 'AUTH_FAILED', 'Blob grant changed during request')
         }
-        const status = range ? 206 : chunk.isFinal ? 200 : 206
-        response.writeHead(status, {
-          'content-type': 'application/octet-stream',
-          'content-length': chunk.bytes.byteLength,
-          'x-sync-offset': chunk.offset,
-          'x-sync-total-bytes': chunk.totalBytes,
-          'accept-ranges': 'bytes',
-          ...(range ? {
-            'content-range': `bytes ${chunk.offset}-${chunk.offset + Math.max(0, chunk.bytes.byteLength - 1)}/${chunk.totalBytes}`
-          } : {})
-        })
-        response.end(Buffer.from(chunk.bytes))
-        return
-      }
-      if (request.method === 'PUT') {
-        const bytes = bodyBuffer
-        const ack = this.store.putBlob(syncSpaceId, {
-          hash: segments[4],
-          offset: Number(request.headers['x-sync-offset'] ?? 0),
-          totalBytes: Number(request.headers['x-sync-total-bytes'] ?? bytes.length),
-          bytes,
-          isFinal: String(request.headers['x-sync-final'] ?? 'false') === 'true',
-          restart: String(request.headers['x-sync-restart'] ?? 'false') === 'true'
-        })
-        return ack ? this.sendJson(response, 200, ack) : this.sendJson(response, 204, null)
       }
     }
-    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+    if (request.method === 'GET' && segments[5] === 'status') {
+      const status = await this.store.blobStatus(syncSpaceId, hash, access)
+      access.authorize()
+      return this.sendJson(response, 200, status)
+    }
+    if (request.method === 'GET') return this.sendBlob(input, hash, access)
+    if (request.method !== 'PUT') throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+    const ack = await this.store.putBlob(syncSpaceId, uploadChunk(input, hash), access)
+    access.authorize()
+    this.sendJson(response, ack ? 200 : 204, ack)
+  }
+
+  /** 校验成功并复核授权后才写响应头，避免把半截错误体伪装成有效 Range。 */
+  private async sendBlob({ request, response, syncSpaceId }: SignedRequest, hash: string, access: BlobAccess): Promise<void> {
+    const range = parseByteRange(request.headers.range)
+    const maximum = SYNC_SERVER_CAPABILITIES.maxBlobChunkBytes
+    const chunk = await this.store.getBlob(syncSpaceId, hash, {
+      offset: range?.offset ?? 0, length: Math.min(range?.length ?? maximum, maximum), access
+    })
+    access.authorize()
+    if (range && chunk.offset >= chunk.totalBytes) {
+      response.writeHead(416, { 'content-type': 'application/json', 'content-range': `bytes */${chunk.totalBytes}` })
+      response.end(JSON.stringify({ error: 'RANGE_NOT_SATISFIABLE' }))
+      return
+    }
+    response.writeHead(!range && chunk.isFinal ? 200 : 206, {
+      'content-type': 'application/octet-stream',
+      'content-length': chunk.bytes.byteLength,
+      'x-sync-offset': chunk.offset,
+      'x-sync-total-bytes': chunk.totalBytes,
+      'accept-ranges': 'bytes',
+      ...(range ? {
+        'content-range': `bytes ${chunk.offset}-${chunk.offset + Math.max(0, chunk.bytes.byteLength - 1)}/${chunk.totalBytes}`
+      } : {})
+    })
+    response.end(chunk.bytes)
   }
 
   /** 初始化令牌只承认首次签名根；后续增删成员必须追加 OWNER 签名的 AUTH。 */
@@ -280,19 +297,43 @@ export class SyncServerHttp {
     }
   }
 
-  /**
-   * 检验成员有效性、时间窗口偏差、Nonce 重放与数字签名（防冒名闭环）。
-   */
-  private requireMember(request: IncomingMessage, syncSpaceId: string, targetPath: string, bodyBuffer: Buffer): void {
-    const deviceId = this.deviceId(request)
+  /** 成员表和签名账本必须同时授权，不能仅凭设备 ID 复用其他请求的信任。 */
+  private activeMember(syncSpaceId: string, deviceId: string) {
     const member = this.store.findMember(syncSpaceId, deviceId)
     if (!member || member.status === 'REVOKED') {
       throw new SyncServerError(403, 'AUTH_FAILED', 'Registered active device authorization required')
     }
     const history = this.store.authLedger(syncSpaceId).objects
-    if (!computeActiveGrant(history, deviceId)) throw new SyncServerError(403, 'AUTH_FAILED', 'Device has no current signed authorization')
+    const grant = computeActiveGrant(history, deviceId)
+    if (!grant) throw new SyncServerError(403, 'AUTH_FAILED', 'Device has no current signed authorization')
+    return { member, grant: grant.authGrantId }
+  }
+
+  /** 只有初次验签才消费 Nonce；异步返回前只重查当前授权。 */
+  private requireMember(input: Pick<SignedRequest, 'request' | 'syncSpaceId' | 'bodyBuffer'>, targetPath: string): string {
+    const { request, syncSpaceId, bodyBuffer } = input
+    const deviceId = this.deviceId(request)
+    const { member, grant } = this.activeMember(syncSpaceId, deviceId)
 
     // 检查时间戳偏差
+    const { timestamp, nonce, rawTimestamp } = this.requestWindow(request)
+    const signature = request.headers[HEADER_SIGNATURE]
+    if (typeof signature !== 'string' || !signature.trim()) {
+      throw new SyncServerError(401, 'AUTH_FAILED', `${HEADER_SIGNATURE} header is required`)
+    }
+    const material = canonicalSigningMaterial(request.method ?? 'GET', targetPath, rawTimestamp, nonce, sha256Hex(bodyBuffer))
+    if (!verifySignatureBase64(member.publicKeySpkiBase64, material, signature.trim())) {
+      throw new SyncServerError(401, 'INVALID_SIGNATURE', 'Request signature verification failed')
+    }
+    const witness = { space: syncSpaceId, device: deviceId, nonce, expiresAt: timestamp + MAX_CLOCK_SKEW_MS }
+    if (!this.store.consumeNonce(witness, Date.now())) {
+      throw new SyncServerError(401, 'REPLAY_DETECTED', 'Request nonce has already been used')
+    }
+    return grant
+  }
+
+  /** 签名使用时间戳原文，重放见证使用同一时间戳的毫秒值。 */
+  private requestWindow(request: IncomingMessage) {
     const rawTimestamp = request.headers[HEADER_TIMESTAMP]
     if (typeof rawTimestamp !== 'string' || !rawTimestamp.trim()) {
       throw new SyncServerError(401, 'AUTH_FAILED', `${HEADER_TIMESTAMP} header is required`)
@@ -308,28 +349,7 @@ export class SyncServerHttp {
       throw new SyncServerError(401, 'AUTH_FAILED', `Invalid or missing ${HEADER_NONCE} header`)
     }
 
-    // 检查数字签名
-    const signature = request.headers[HEADER_SIGNATURE]
-    if (typeof signature !== 'string' || !signature.trim()) {
-      throw new SyncServerError(401, 'AUTH_FAILED', `${HEADER_SIGNATURE} header is required`)
-    }
-    const bodySha256 = sha256Hex(bodyBuffer)
-    const material = canonicalSigningMaterial(
-      request.method ?? 'GET',
-      targetPath,
-      rawTimestamp,
-      nonce,
-      bodySha256
-    )
-
-    const verified = verifySignatureBase64(member.publicKeySpkiBase64, material, signature.trim())
-    if (!verified) {
-      throw new SyncServerError(401, 'INVALID_SIGNATURE', 'Request signature verification failed')
-    }
-    const witness = { space: syncSpaceId, device: deviceId, nonce, expiresAt: timestamp + MAX_CLOCK_SKEW_MS }
-    if (!this.store.consumeNonce(witness, Date.now())) {
-      throw new SyncServerError(401, 'REPLAY_DETECTED', 'Request nonce has already been used')
-    }
+    return { timestamp, rawTimestamp, nonce }
   }
 
   private deviceId(request: IncomingMessage): string {
@@ -351,6 +371,30 @@ export class SyncServerHttp {
       'content-length': Buffer.byteLength(payload)
     })
     response.end(payload)
+  }
+}
+
+/** 只有健康检查无需空间；原始目标用于签名，解码后的分段仅用于路由。 */
+function syncTarget(request: IncomingMessage) {
+  const rawTarget = request.url ?? '/'
+  const url = new URL(rawTarget, `http://${request.headers.host ?? 'localhost'}`)
+  if (request.method === 'GET' && url.pathname === '/healthz') return null
+  const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+  if (segments[0] !== 'v1' || segments[1] !== 'spaces' || !segments[2]) {
+    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+  }
+  return { rawTarget, url, segments, syncSpaceId: segments[2] }
+}
+
+/** 映射已签名请求正文与 v1 续传头，持久层统一核对长度和已提交前缀。 */
+function uploadChunk({ request, bodyBuffer }: SignedRequest, hash: string): SyncBlobChunk {
+  return {
+    hash,
+    offset: Number(request.headers['x-sync-offset'] ?? 0),
+    totalBytes: Number(request.headers['x-sync-total-bytes'] ?? bodyBuffer.length),
+    bytes: bodyBuffer,
+    isFinal: String(request.headers['x-sync-final'] ?? 'false') === 'true',
+    restart: String(request.headers['x-sync-restart'] ?? 'false') === 'true'
   }
 }
 

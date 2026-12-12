@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -43,20 +43,20 @@ describe('Durable Sync Peer', () => {
     }
   })
 
-  it('keeps an incomplete Blob resumable and only marks it final after hash verification', () => {
+  it('keeps an incomplete Blob resumable and only marks it final after hash verification', async () => {
     const blobDirectory = mkdtempSync(join(tmpdir(), 'origread-sync-test-'))
     const server = new SyncServerStore({ databasePath: ':memory:', blobDirectory })
     try {
       const bytes = Buffer.from('durable-sync-blob')
       const hash = sha256Hex(bytes.toString('utf8'))
-      server.putBlob('space-a', { hash, offset: 0, totalBytes: bytes.length, bytes: bytes.subarray(0, 7), isFinal: false })
+      await server.putBlob('space-a', { hash, offset: 0, totalBytes: bytes.length, bytes: bytes.subarray(0, 7), isFinal: false })
       // 模拟文件已追加而元数据未提交时进程崩溃；只能读回上次实际承诺的前缀。
       appendFileSync(join(blobDirectory, sha256Hex('space-a'), hash + '.part'), Buffer.from('uncommitted'))
-      const partial = server.getBlob('space-a', hash)
+      const partial = await server.getBlob('space-a', hash)
       expect(Buffer.from(partial.bytes)).toEqual(bytes.subarray(0, 7))
       expect(partial.isFinal).toBe(false)
       expect(partial.totalBytes).toBe(bytes.length)
-      expect(server.blobStatus('space-a', hash)).toMatchObject({
+      expect(await server.blobStatus('space-a', hash)).toMatchObject({
         hash,
         totalBytes: bytes.length,
         receivedBytes: 7,
@@ -64,17 +64,21 @@ describe('Durable Sync Peer', () => {
         replicaId: null,
         persistedAt: null
       })
-      expect(() => server.getBlob('space-b', hash)).toThrow(/not available/)
-      expect(() => server.putBlob('space-a', { hash, offset: 7, totalBytes: bytes.length, bytes: Buffer.alloc(bytes.length - 7), isFinal: true })).toThrow(/hash mismatch/)
-      expect(server.getBlob('space-a', hash).bytes.length).toBe(7)
-      server.putBlob('space-a', { hash, offset: 7, totalBytes: bytes.length, bytes: bytes.subarray(7), isFinal: true })
-      server.putBlob('space-c', { hash, offset: 0, totalBytes: bytes.length, bytes: Buffer.from('wrong'), isFinal: false })
-      server.putBlob('space-c', { hash, offset: 0, totalBytes: bytes.length, bytes, isFinal: true })
-      expect(server.getBlob('space-c', hash).isFinal).toBe(true)
-      const complete = server.getBlob('space-a', hash)
+      await expect(server.getBlob('space-b', hash)).rejects.toThrow(/not available/)
+      await expect(server.putBlob('space-a', { hash, offset: 7, totalBytes: bytes.length, bytes: Buffer.alloc(bytes.length - 7), isFinal: true })).rejects.toThrow(/hash mismatch/)
+      // 先直接读物理文件和 manifest，避免后续 resume 修剪尾部掩盖回滚失败。
+      expect(readFileSync(join(blobDirectory, sha256Hex('space-a'), hash + '.part'))).toEqual(bytes.subarray(0, 7))
+      expect(server.database.prepare('SELECT received_bytes,complete FROM sync_server_blob_manifest WHERE hash=?')
+        .get(sha256Hex('space-a') + ':' + hash)).toMatchObject({ received_bytes: 7, complete: 0 })
+      expect((await server.getBlob('space-a', hash)).bytes.length).toBe(7)
+      await server.putBlob('space-a', { hash, offset: 7, totalBytes: bytes.length, bytes: bytes.subarray(7), isFinal: true })
+      await server.putBlob('space-c', { hash, offset: 0, totalBytes: bytes.length, bytes: Buffer.from('wrong'), isFinal: false })
+      await server.putBlob('space-c', { hash, offset: 0, totalBytes: bytes.length, bytes, isFinal: true })
+      expect((await server.getBlob('space-c', hash)).isFinal).toBe(true)
+      const complete = await server.getBlob('space-a', hash)
       expect(complete.isFinal).toBe(true)
       expect(Buffer.from(complete.bytes).toString('utf8')).toBe('durable-sync-blob')
-      expect(server.blobStatus('space-a', hash)).toMatchObject({
+      expect(await server.blobStatus('space-a', hash)).toMatchObject({
         hash,
         totalBytes: bytes.length,
         receivedBytes: bytes.length,

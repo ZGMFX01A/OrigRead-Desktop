@@ -30,6 +30,7 @@ export type { SyncServerMember } from './server-auth-ledger'
 import { assertSnapshotIntegrity, snapshotSigningMaterial } from '../sync-snapshot-wire'
 
 import { SyncServerError } from './server-error'
+import { BlobIntegrity, type BlobAccess, type BlobRange } from './server-blob-integrity'
 import { ServerBlobStore } from './server-blob-store'
 export { SyncServerError } from './server-error'
 
@@ -67,7 +68,7 @@ export class SyncServerStore {
     const persistedReplica = this.database.prepare('SELECT value FROM sync_server_meta WHERE key=\'server_replica_id\'').get() as { value: string } | undefined
     this.serverReplicaId = persistedReplica?.value ?? `server:${randomUUID()}`
     const root = options.blobDirectory ?? join(dirname(options.databasePath), 'blobs')
-    this.blobs = new ServerBlobStore(this.database, root, this.serverReplicaId)
+    this.blobs = new ServerBlobStore(this.database, root, { id: this.serverReplicaId, integrity: new BlobIntegrity() })
     this.database.prepare(`INSERT INTO sync_server_meta(key,value) VALUES('server_replica_id',?) ON CONFLICT(key) DO NOTHING`).run(this.serverReplicaId)
   }
 
@@ -332,16 +333,16 @@ export class SyncServerStore {
     `).run(syncSpaceId, deviceId, kind, canonicalJson(JSON.stringify(merged)), Date.now())
   }
 
-  putBlob(space: string, chunk: SyncBlobChunk): SyncBlobPersistedAck | null {
-    return this.blobs.putBlob(space, chunk)
+  putBlob(space: string, chunk: SyncBlobChunk, access?: BlobAccess): Promise<SyncBlobPersistedAck | null> {
+    return this.blobs.putBlob(space, chunk, access)
   }
 
-  blobStatus(space: string, hash: string): SyncBlobStatus | null {
-    return this.blobs.blobStatus(space, hash)
+  blobStatus(space: string, hash: string, access?: BlobAccess): Promise<SyncBlobStatus | null> {
+    return this.blobs.blobStatus(space, hash, access)
   }
 
-  getBlob(space: string, hash: string, offset = 0, length?: number): SyncBlobChunk {
-    return this.blobs.getBlob(space, hash, { offset, length })
+  getBlob(space: string, hash: string, range: BlobRange = { offset: 0 }): Promise<SyncBlobChunk> {
+    return this.blobs.getBlob(space, hash, range)
   }
 
   /** 游标只描述当前空间的传输位置，不泄露其它空间的最新事件。 */
