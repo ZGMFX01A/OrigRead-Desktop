@@ -1,3 +1,4 @@
+import { makeAuth } from './server-auth-fixture'
 import { describe, expect, it } from 'vitest'
 import { MemorySecretStore } from '../../security/secret-store'
 import { DesktopSyncDeviceSigningKeyStore } from '../sync-device-signing-key-store'
@@ -218,13 +219,21 @@ describe('signed single-owner AUTH history', () => {
       const beforeRevoke = makeOperation(keys, { deviceId: member, actor: 'member-actor', sequence: 1, authEpoch: 0, authGrantId: grant.authObjectId })
       expect(server.putOperations('space-auth', [beforeRevoke]).acceptedOperationIds).toEqual([beforeRevoke.operationId])
 
+      // 撤销可能晚于日志到达，原本已接收的超界尾部必须从保留覆盖中移除。
+      const late = makeOperation(keys, { deviceId: member, actor: 'member-actor', sequence: 2, authEpoch: 0, authGrantId: grant.authObjectId })
+      expect(server.putOperations('space-auth', [late]).acceptedOperationIds).toEqual([late.operationId])
+
       const revoke = makeAuth(keys, {
         syncSpaceId: 'space-auth',
         authEpoch: 0, objectType: 'MEMBER_REVOKE', authorDeviceId: owner, ownerDeviceId: owner, targetDeviceId: member,
         revokeCutoffByActorLane: { ARTICLE_STATE: { 'member-actor': 1 } }, payload: { reason: 'device lost' }
       })
       server.appendAuthObjects('space-auth', [revoke])
-      const rejectedTail = makeOperation(keys, { deviceId: member, actor: 'member-actor', sequence: 2, authEpoch: 0, authGrantId: grant.authObjectId })
+      const rejectedTail = makeOperation(keys, { deviceId: member, actor: 'member-actor', sequence: 3, authEpoch: 0, authGrantId: grant.authObjectId })
+      expect(server.putOperations('space-auth', [late]).rejected[0]?.code).toBe('AUTH_REVOKED')
+      const after = server.state('space-auth').coverage
+      expect(after.received.ARTICLE_STATE?.['member-actor']).toBe(2)
+      expect(after.retained.ARTICLE_STATE?.['member-actor']).toBe(1)
       const result = server.putOperations('space-auth', [rejectedTail])
       expect(result.acceptedOperationIds).toEqual([])
       expect(result.rejected[0]).toMatchObject({ code: 'AUTH_REVOKED', operationId: rejectedTail.operationId })
@@ -269,54 +278,6 @@ describe('signed single-owner AUTH history', () => {
     }
   })
 })
-
-function makeAuth(
-  keys: DesktopSyncDeviceSigningKeyStore,
-  input: {
-    syncSpaceId: string
-    authEpoch: number
-    authSequence?: number
-    objectType: SyncAuthProtocolObject['objectType']
-    authorDeviceId: string
-    ownerDeviceId: string
-    targetDeviceId?: string
-    previousEpochFinalAcceptedPrefixByActorLane?: Record<string, Record<string, number>>
-    revokeCutoffByActorLane?: Record<string, Record<string, number>>
-    payload: Record<string, unknown>
-  },
-): SyncAuthProtocolObject {
-  const payloadJson = canonicalJson(JSON.stringify(input.objectType === 'SPACE_ROOT'
-    ? {
-        ...input.payload,
-        ownerPublicKeySpkiBase64: keys.publicKeySpkiBase64(input.authorDeviceId),
-        spaceRootPublicKey: keys.publicKeySpkiBase64(input.authorDeviceId)
-      }
-    : input.payload))
-  const base: SyncAuthProtocolObject = {
-    protocolVersion: 1,
-    authObjectId: authObjectId(input.syncSpaceId, input.authEpoch, input.objectType, input.authorDeviceId, sha256Hex(payloadJson), input.authSequence ?? (input.objectType === 'MEMBER_GRANT' ? 1 : input.objectType === 'MEMBER_REVOKE' ? 2 : 0)),
-    syncSpaceId: input.syncSpaceId,
-    authEpoch: input.authEpoch,
-    authSequence: input.authSequence ?? (input.objectType === 'MEMBER_GRANT' ? 1 : input.objectType === 'MEMBER_REVOKE' ? 2 : 0),
-    objectType: input.objectType,
-    authorDeviceId: input.authorDeviceId,
-    ownerDeviceId: input.ownerDeviceId,
-    targetDeviceId: input.targetDeviceId ?? null,
-    previousEpochFinalAcceptedPrefixByActorLane: input.previousEpochFinalAcceptedPrefixByActorLane ?? {},
-    revokeCutoffByActorLane: input.revokeCutoffByActorLane ?? null,
-    payloadJson,
-    payloadHash: sha256Hex(payloadJson),
-    signingDigest: '',
-    authorSignature: '',
-  }
-  const signingDigest = authSigningDigest(base)
-  return {
-    ...base,
-    signingDigest,
-    authorSignature: keys.signBase64(input.authorDeviceId, authSigningMaterial({ ...base, signingDigest })),
-    syncSpaceId: input.syncSpaceId,
-  }
-}
 
 function makeOperation(
   keys: DesktopSyncDeviceSigningKeyStore,

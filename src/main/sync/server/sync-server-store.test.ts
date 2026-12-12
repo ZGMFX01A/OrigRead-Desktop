@@ -111,8 +111,9 @@ describe('Durable Sync Peer', () => {
         buildStatus: 'SIGNED'
       }
       server.putOperations('space-history', [toSyncOperationEnvelope(operation)])
-      const oldCursor = server.currentCursor()
-      const newCursor = server.rewindHistory()
+      const oldCursor = server.currentCursor('space-history')
+      expect(() => server.requestOperations('space-other', [], oldCursor)).toThrow(/cursor/i)
+      const newCursor = server.rewindHistory('space-history')
 
       expect(newCursor.serverEpoch).not.toBe(oldCursor.serverEpoch)
       expect(() => server.requestOperations('space-history', [], oldCursor)).toThrow(/previous server history epoch/i)

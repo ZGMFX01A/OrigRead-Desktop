@@ -10,15 +10,24 @@ import {
   HEADER_SIGNATURE,
   HEADER_TIMESTAMP,
   MAX_CLOCK_SKEW_MS,
-  SyncNonceCache,
   canonicalSigningMaterial,
   sha256Hex
 } from '../sync-http-auth'
 
+/** v1 请求正文预算，快照及初始化分别受限，附件按协商块大小传输。 */
 const MAX_DEFAULT_BODY_BYTES = 16 * 1024 * 1024
 const MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
-const MAX_BLOB_CHUNK_BODY_BYTES = 5 * 1024 * 1024
+const MAX_BLOB_CHUNK_BODY_BYTES = SYNC_SERVER_CAPABILITIES.maxBlobChunkBytes
 const MAX_ADMIN_BODY_BYTES = 1024 * 1024
+
+interface SignedRequest {
+  request: IncomingMessage
+  response: ServerResponse
+  segments: string[]
+  syncSpaceId: string
+  bodyBuffer: Buffer
+  url: URL
+}
 
 export interface SyncServerHttpOptions extends SyncServerStoreOptions {
   host?: string
@@ -32,13 +41,12 @@ export interface SyncServerHttpOptions extends SyncServerStoreOptions {
  * 遵循 R11-R13 规范：
  * 1. 暴露 OrigRead Sync v1 HTTP(S) 协议路由；
  * 2. 强制执行基于设备公钥的数字签名校验与 Nonce 防重放（防冒名与防重放闭环）；
- * 3. 对成员管理和历史回滚路由执行管理员 Token 鉴权。
+ * 3. 设置令牌仅用于初始化签名根，恢复只能离线执行。
  */
 export class SyncServerHttp {
   readonly store: SyncServerStore
   private readonly server: Server
   private readonly options: Required<Pick<SyncServerHttpOptions, 'host' | 'port'>> & SyncServerHttpOptions
-  private readonly nonceCache = new SyncNonceCache()
 
   constructor(options: SyncServerHttpOptions) {
     this.options = { host: options.host ?? '127.0.0.1', port: options.port ?? 8787, ...options }
@@ -62,8 +70,9 @@ export class SyncServerHttp {
   }
 
   close(): Promise<void> {
-    this.store.close()
-    return new Promise((resolve, reject) => this.server.close((error) => error ? reject(error) : resolve()))
+    // 在途请求先完成，最后再释放 SQLite 连接。
+    return new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()))
+      .finally(() => this.store.close())
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -84,15 +93,12 @@ export class SyncServerHttp {
 
       // 成员管理操作需管理员权限
       if (segments[3] === 'members' && segments[4]) {
-        return await this.handleMember(request, response, syncSpaceId, segments[4])
+        return await this.provision(request, response, { space: syncSpaceId, device: segments[4] })
       }
 
-      // 历史回滚操作需管理员权限
-      if (segments[3] === 'history' && segments[4] === 'rewind' && request.method === 'POST') {
-        this.requireAdmin(request)
-        return this.sendJson(response, 200, { code: 'SERVER_HISTORY_REWIND', serverCursor: this.store.rewindHistory() })
-      }
-
+      // 读取正文前拒绝未知设备。流读取期间可能发生撤销，验签时重查正式账本。
+      const identity = this.store.findMember(syncSpaceId, this.deviceId(request))
+      if (identity?.status !== 'ACTIVE') throw new SyncServerError(403, 'AUTH_FAILED', 'Active membership required')
       // 读取请求体 Buffer 并计算 SHA-256；不同路由使用独立硬上限，避免大请求耗尽内存。
       const bodyBuffer = await readBody(
         request,
@@ -102,157 +108,150 @@ export class SyncServerHttp {
       // 验证设备成员身份、防重放与数字签名
       this.requireMember(request, syncSpaceId, rawTarget, bodyBuffer)
 
-      if (segments[3] === 'auth' && segments[4] === 'ledger') {
-        if (request.method === 'GET') return this.sendJson(response, 200, this.store.authLedger(syncSpaceId))
-        if (request.method === 'POST') {
-          const body = parseJson(bodyBuffer)
-          const objects = Array.isArray(body.objects) ? body.objects as SyncAuthProtocolObject[] : body.object ? [body.object as SyncAuthProtocolObject] : []
-          return this.sendJson(response, 200, this.store.appendAuthObjects(syncSpaceId, objects))
-        }
-      }
-      if (segments[3] === 'session' && request.method === 'POST') {
-        const deviceId = this.deviceId(request)
-        return this.sendJson(response, 200, {
-          syncSpaceId,
-          localDeviceId: deviceId,
-          remoteDeviceId: 'durable-sync-peer',
-          capabilities: SYNC_SERVER_CAPABILITIES,
-          serverCursor: this.store.currentCursor()
-        })
-      }
-      if (segments[3] === 'state' && request.method === 'GET') return this.sendJson(response, 200, this.store.state(syncSpaceId))
-      if (segments[3] === 'operations') {
-        if (request.method === 'GET') {
-          const ranges = parseRanges(url.searchParams.get('ranges'))
-          const cursor = parseCursor(url.searchParams.get('cursor'))
-          return this.sendJson(response, 200, this.store.requestOperations(syncSpaceId, ranges, cursor))
-        }
-        if (request.method === 'POST') {
-          const body = parseJson(bodyBuffer)
-          const operations = Array.isArray(body.operations) ? body.operations as SyncOperationEnvelope[] : []
-          if (!Array.isArray(body.operations) || operations.length > 500) throw new SyncServerError(400, 'INVALID_REQUEST', 'Expected at most 500 operations')
-          return this.sendJson(response, 200, this.store.putOperations(syncSpaceId, operations))
-        }
-      }
-      if (segments[3] === 'snapshots' && segments[4] === 'latest' && request.method === 'GET') {
-        const lanes = url.searchParams.get('lanes')?.split(',').filter(Boolean)
-        return this.sendJson(response, 200, this.store.latestSnapshot(syncSpaceId, url.searchParams.get('class') as SyncSnapshotBundleWire['snapshotClass'] | null ?? undefined, lanes))
-      }
-      if (segments[3] === 'snapshots' && segments[4] && request.method === 'PUT') {
-        const snapshot = parseJson(bodyBuffer) as unknown as SyncSnapshotBundleWire
-        if (snapshot.syncSpaceId !== syncSpaceId || snapshot.snapshotBundleId !== segments[4]) {
-          throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot identity does not match the endpoint scope')
-        }
-        this.store.putSnapshot(snapshot)
-        return this.sendJson(response, 204, null)
-      }
-      if (segments[3] === 'snapshots' && segments[4] && segments[5] === 'accept' && request.method === 'POST') {
-        const body = parseJson(bodyBuffer)
-        this.store.promoteRecoverySnapshot(syncSpaceId, segments[4], body.acceptance as SyncAuthProtocolObject)
-        return this.sendJson(response, 204, null)
-      }
-      if (segments[3] === 'coverage' && segments[4] && request.method === 'POST') {
-        const body = parseJson(bodyBuffer)
-        const kind = segments[4]
-        if (kind !== 'received' && kind !== 'applied' && kind !== 'retained') throw new SyncServerError(404, 'NOT_FOUND', 'Unknown coverage kind')
-        const coverage = (
-          kind === 'received' ? body.received ?? body.coverage :
-          kind === 'applied' ? body.applied ?? body.coverage :
-          body.retained ?? body.coverage
-        ) as SyncCoverage | undefined
-        if (!coverage) throw new SyncServerError(400, 'INVALID_COVERAGE', `${kind} coverage is required`)
-        this.store.putCoverage(syncSpaceId, this.deviceId(request), kind, coverage)
-        return this.sendJson(response, 204, null)
-      }
-      if (segments[3] === 'blobs' && segments[4]) {
-        if (segments[5] === 'status' && request.method === 'GET') {
-          return this.sendJson(response, 200, this.store.blobStatus(syncSpaceId, segments[4]))
-        }
-        if (request.method === 'GET') {
-          const range = parseByteRange(request.headers.range)
-          const chunk = this.store.getBlob(syncSpaceId, segments[4], range?.offset ?? 0, range?.length)
-          if (range && (chunk.totalBytes === 0 || chunk.offset >= chunk.totalBytes)) {
-            response.writeHead(416, {
-              'content-type': 'application/json',
-              'content-range': `bytes */${chunk.totalBytes}`
-            })
-            response.end(JSON.stringify({ error: 'RANGE_NOT_SATISFIABLE' }))
-            return
-          }
-          const status = range ? 206 : chunk.isFinal ? 200 : 206
-          response.writeHead(status, {
-            'content-type': 'application/octet-stream',
-            'content-length': chunk.bytes.byteLength,
-            'x-sync-offset': chunk.offset,
-            'x-sync-total-bytes': chunk.totalBytes,
-            'accept-ranges': 'bytes',
-            ...(range ? {
-              'content-range': `bytes ${chunk.offset}-${chunk.offset + Math.max(0, chunk.bytes.byteLength - 1)}/${chunk.totalBytes}`
-            } : {})
-          })
-          response.end(Buffer.from(chunk.bytes))
-          return
-        }
-        if (request.method === 'PUT') {
-          const bytes = new Uint8Array(bodyBuffer)
-          const ack = this.store.putBlob(syncSpaceId, {
-            hash: segments[4],
-            offset: Number(request.headers['x-sync-offset'] ?? 0),
-            totalBytes: Number(request.headers['x-sync-total-bytes'] ?? bytes.length),
-            bytes,
-            isFinal: String(request.headers['x-sync-final'] ?? 'false') === 'true',
-            restart: String(request.headers['x-sync-restart'] ?? 'false') === 'true'
-          })
-          return ack ? this.sendJson(response, 200, ack) : this.sendJson(response, 204, null)
-        }
-      }
-      throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+      const route = { request, response, segments, syncSpaceId, bodyBuffer, url }
+      if (segments[3] === 'blobs') return this.handleFiles(route)
+      if (segments[3] === 'snapshots' || segments[3] === 'coverage') return this.handleSnapshots(route)
+      return this.handleLog(route)
     } catch (error) {
       const serverError = error instanceof SyncServerError ? error : new SyncServerError(400, 'INVALID_REQUEST', error instanceof Error ? error.message : String(error))
       this.sendJson(response, serverError.status, { error: serverError.code, message: serverError.message })
     }
   }
 
-  private async handleMember(request: IncomingMessage, response: ServerResponse, syncSpaceId: string, deviceId: string): Promise<void> {
-    this.requireAdmin(request)
-    if (request.method === 'PUT') {
-      const bodyBuffer = await readBody(request, MAX_ADMIN_BODY_BYTES)
-      const body = parseJson(bodyBuffer)
-      const requestedStatus = body.status === 'REVOKED' ? 'REVOKED' : 'ACTIVE'
-      const ledger = this.store.authLedger(syncSpaceId)
-      if (ledger.objects.length > 0) {
-        const authorized = computeActiveGrant(ledger.objects, deviceId) != null
-        const ledgerStatus = authorized ? 'ACTIVE' : 'REVOKED'
-        if (requestedStatus !== ledgerStatus) {
-          throw new SyncServerError(
-            403,
-            'AUTH_BYPASS_FORBIDDEN',
-            'Member status is governed by the signed AUTH ledger; append a signed grant/revoke instead of overriding it administratively'
-          )
-        }
+  /** 鉴权、状态和操作日志只消费已验证的请求。 */
+  private handleLog(input: SignedRequest): void {
+    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
+    if (segments[3] === 'auth' && segments[4] === 'ledger') {
+      if (request.method === 'GET') return this.sendJson(response, 200, this.store.authLedger(syncSpaceId))
+      if (request.method === 'POST') {
+        const body = parseJson(bodyBuffer)
+        const objects = Array.isArray(body.objects) ? body.objects as SyncAuthProtocolObject[] : body.object ? [body.object as SyncAuthProtocolObject] : []
+        return this.sendJson(response, 200, this.store.appendAuthObjects(syncSpaceId, objects))
       }
-      this.store.registerMember({
+    }
+    if (segments[3] === 'session' && request.method === 'POST') {
+      const deviceId = this.deviceId(request)
+      return this.sendJson(response, 200, {
         syncSpaceId,
-        deviceId,
-        publicKeySpkiBase64: String(body.publicKeySpkiBase64 ?? ''),
-        status: requestedStatus,
-        authEpoch: Number(body.authEpoch ?? 0)
+        localDeviceId: deviceId,
+        remoteDeviceId: this.store.serverReplicaId,
+        capabilities: SYNC_SERVER_CAPABILITIES,
+        serverCursor: this.store.currentCursor(syncSpaceId)
       })
-      return this.sendJson(response, 204, null)
     }
-    if (request.method === 'DELETE') {
-      const ledger = this.store.authLedger(syncSpaceId)
-      if (ledger.objects.length > 0 && computeActiveGrant(ledger.objects, deviceId)) {
-        throw new SyncServerError(
-          403,
-          'AUTH_BYPASS_FORBIDDEN',
-          'Active signed authorization must be revoked by a MEMBER_REVOKE AUTH object before deleting the member'
-        )
+    if (segments[3] === 'state' && request.method === 'GET') return this.sendJson(response, 200, this.store.state(syncSpaceId))
+    if (segments[3] === 'operations') {
+      if (request.method === 'GET') {
+        const ranges = parseRanges(url.searchParams.get('ranges'))
+        const cursor = parseCursor(url.searchParams.get('cursor'))
+        return this.sendJson(response, 200, this.store.requestOperations(syncSpaceId, ranges, cursor))
       }
-      this.store.revokeMember(syncSpaceId, deviceId, Number(request.headers['x-sync-auth-epoch'] ?? 0))
+      if (request.method === 'POST') {
+        const body = parseJson(bodyBuffer)
+        const operations = Array.isArray(body.operations) ? body.operations as SyncOperationEnvelope[] : []
+        if (!Array.isArray(body.operations) || operations.length > 500) throw new SyncServerError(400, 'INVALID_REQUEST', 'Expected at most 500 operations')
+        return this.sendJson(response, 200, this.store.putOperations(syncSpaceId, operations))
+      }
+    }
+    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+  }
+
+  /** 不可变快照与客户端覆盖报告只消费已验证的请求。 */
+  private handleSnapshots(input: SignedRequest): void {
+    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
+    if (segments[3] === 'snapshots' && segments[4] === 'latest' && request.method === 'GET') {
+      const lanes = url.searchParams.get('lanes')?.split(',').filter(Boolean)
+      return this.sendJson(response, 200, this.store.latestSnapshot(syncSpaceId, url.searchParams.get('class') as SyncSnapshotBundleWire['snapshotClass'] | null ?? undefined, lanes))
+    }
+    if (segments[3] === 'snapshots' && segments[4] && request.method === 'PUT') {
+      const snapshot = parseJson(bodyBuffer) as unknown as SyncSnapshotBundleWire
+      if (snapshot.syncSpaceId !== syncSpaceId || snapshot.snapshotBundleId !== segments[4]) {
+        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot identity does not match the endpoint scope')
+      }
+      this.store.putSnapshot(snapshot)
       return this.sendJson(response, 204, null)
     }
-    throw new SyncServerError(405, 'METHOD_NOT_ALLOWED', 'Member endpoint only supports PUT/DELETE')
+    if (segments[3] === 'snapshots' && segments[4] && segments[5] === 'accept' && request.method === 'POST') {
+      const body = parseJson(bodyBuffer)
+      this.store.promoteRecoverySnapshot(syncSpaceId, segments[4], body.acceptance as SyncAuthProtocolObject)
+      return this.sendJson(response, 204, null)
+    }
+    if (segments[3] === 'coverage' && segments[4] && request.method === 'POST') {
+      const body = parseJson(bodyBuffer)
+      const kind = segments[4]
+      if (kind !== 'received' && kind !== 'applied' && kind !== 'retained') throw new SyncServerError(404, 'NOT_FOUND', 'Unknown coverage kind')
+      const coverage = (
+        kind === 'received' ? body.received ?? body.coverage :
+        kind === 'applied' ? body.applied ?? body.coverage :
+        body.retained ?? body.coverage
+      ) as SyncCoverage | undefined
+      if (!coverage) throw new SyncServerError(400, 'INVALID_COVERAGE', `${kind} coverage is required`)
+      this.store.putCoverage(syncSpaceId, this.deviceId(request), kind, coverage)
+      return this.sendJson(response, 204, null)
+    }
+    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+  }
+
+  /** 分块上传与范围读取只消费已验证的请求。 */
+  private handleFiles(input: SignedRequest): void {
+    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
+    if (segments[3] === 'blobs' && segments[4]) {
+      if (segments[5] === 'status' && request.method === 'GET') {
+        return this.sendJson(response, 200, this.store.blobStatus(syncSpaceId, segments[4]))
+      }
+      if (request.method === 'GET') {
+        const range = parseByteRange(request.headers.range)
+        const maximum = SYNC_SERVER_CAPABILITIES.maxBlobChunkBytes
+        const chunk = this.store.getBlob(syncSpaceId, segments[4], range?.offset ?? 0, Math.min(range?.length ?? maximum, maximum))
+        if (range && (chunk.totalBytes === 0 || chunk.offset >= chunk.totalBytes)) {
+          response.writeHead(416, {
+            'content-type': 'application/json',
+            'content-range': `bytes */${chunk.totalBytes}`
+          })
+          response.end(JSON.stringify({ error: 'RANGE_NOT_SATISFIABLE' }))
+          return
+        }
+        const status = range ? 206 : chunk.isFinal ? 200 : 206
+        response.writeHead(status, {
+          'content-type': 'application/octet-stream',
+          'content-length': chunk.bytes.byteLength,
+          'x-sync-offset': chunk.offset,
+          'x-sync-total-bytes': chunk.totalBytes,
+          'accept-ranges': 'bytes',
+          ...(range ? {
+            'content-range': `bytes ${chunk.offset}-${chunk.offset + Math.max(0, chunk.bytes.byteLength - 1)}/${chunk.totalBytes}`
+          } : {})
+        })
+        response.end(Buffer.from(chunk.bytes))
+        return
+      }
+      if (request.method === 'PUT') {
+        const bytes = bodyBuffer
+        const ack = this.store.putBlob(syncSpaceId, {
+          hash: segments[4],
+          offset: Number(request.headers['x-sync-offset'] ?? 0),
+          totalBytes: Number(request.headers['x-sync-total-bytes'] ?? bytes.length),
+          bytes,
+          isFinal: String(request.headers['x-sync-final'] ?? 'false') === 'true',
+          restart: String(request.headers['x-sync-restart'] ?? 'false') === 'true'
+        })
+        return ack ? this.sendJson(response, 200, ack) : this.sendJson(response, 204, null)
+      }
+    }
+    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+  }
+
+  /** 初始化令牌只承认首次签名根；后续增删成员必须追加 OWNER 签名的 AUTH。 */
+  private async provision(request: IncomingMessage, response: ServerResponse, scope: { space: string; device: string }): Promise<void> {
+    this.requireAdmin(request)
+    if (request.method !== 'PUT') throw new SyncServerError(403, 'AUTH_BYPASS_FORBIDDEN', 'Use a signed AUTH change')
+    const body = parseJson(await readBody(request, MAX_ADMIN_BODY_BYTES))
+    const root = body.root as SyncAuthProtocolObject
+    if (root?.objectType !== 'SPACE_ROOT' || root.authorDeviceId !== scope.device || root.syncSpaceId !== scope.space) {
+      throw new SyncServerError(400, 'AUTH_ROOT_REQUIRED', 'Setup requires a signed SPACE_ROOT for this owner')
+    }
+    this.store.initializeSpace(root)
+    this.sendJson(response, 204, null)
   }
 
   private requireAdmin(request: IncomingMessage): void {
@@ -272,7 +271,7 @@ export class SyncServerHttp {
       throw new SyncServerError(403, 'AUTH_FAILED', 'Registered active device authorization required')
     }
     const history = this.store.authLedger(syncSpaceId).objects
-    if (history.length && !computeActiveGrant(history, deviceId)) throw new SyncServerError(403, 'AUTH_FAILED', 'Device has no current signed authorization')
+    if (!computeActiveGrant(history, deviceId)) throw new SyncServerError(403, 'AUTH_FAILED', 'Device has no current signed authorization')
 
     // 检查时间戳偏差
     const rawTimestamp = request.headers[HEADER_TIMESTAMP]
@@ -308,7 +307,8 @@ export class SyncServerHttp {
     if (!verified) {
       throw new SyncServerError(401, 'INVALID_SIGNATURE', 'Request signature verification failed')
     }
-    if (!this.nonceCache.checkAndRecord(`${syncSpaceId}\0${deviceId}\0${nonce}`)) {
+    const witness = { space: syncSpaceId, device: deviceId, nonce, expiresAt: timestamp + MAX_CLOCK_SKEW_MS }
+    if (!this.store.consumeNonce(witness, Date.now())) {
       throw new SyncServerError(401, 'REPLAY_DETECTED', 'Request nonce has already been used')
     }
   }

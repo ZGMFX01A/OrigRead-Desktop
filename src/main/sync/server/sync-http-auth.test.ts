@@ -1,3 +1,8 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { makeAuth } from './server-auth-fixture'
 import { describe, expect, it, afterEach } from 'vitest'
 import { SyncServerHttp } from './sync-server-http'
 import { SyncHttpEndpointSession } from '../sync-http-session'
@@ -7,32 +12,39 @@ import { MemorySecretStore } from '../../security/secret-store'
 describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-replay', () => {
   let server: SyncServerHttp | null = null
 
+  let rootDirectory: string
+
   afterEach(async () => {
     if (server) {
       await server.close()
       server = null
     }
+    rmSync(rootDirectory, { recursive: true })
   })
 
   it('allows authenticated requests and rejects replay, expired, or forged requests', async () => {
-    server = new SyncServerHttp({ databasePath: ':memory:', host: '127.0.0.1', port: 0, adminToken: 'secret-admin' })
+    rootDirectory = mkdtempSync(join(tmpdir(), 'origread-http-'))
+    const adminToken = randomUUID()
+    const options = { databasePath: join(rootDirectory, 'server.db'), host: '127.0.0.1', adminToken }
+    server = new SyncServerHttp({ ...options, port: 0 })
     const { port } = await server.listen()
-    const baseUrl = `http://127.0.0.1:${port}`
+    let baseUrl = `http://127.0.0.1:${port}`
 
     const spaceId = 'space-test-auth'
     const deviceA = 'device-alpha'
     const secretsA = new MemorySecretStore()
     const keysA = new DesktopSyncDeviceSigningKeyStore(secretsA)
-    const pubKeyA = keysA.publicKeySpkiBase64(deviceA)
+    const root = makeAuth(keysA, { syncSpaceId: spaceId, authEpoch: 0, objectType: 'SPACE_ROOT',
+      authorDeviceId: deviceA, ownerDeviceId: deviceA, payload: {} })
 
     // 通过管理接口注册 deviceA 为 active member
     const regRes = await fetch(`${baseUrl}/v1/spaces/${spaceId}/members/${deviceA}`, {
       method: 'PUT',
       headers: {
-        'authorization': 'Bearer secret-admin',
+        'authorization': `Bearer ${adminToken}`,
         'content-type': 'application/json'
       },
-      body: JSON.stringify({ publicKeySpkiBase64: pubKeyA, status: 'ACTIVE', authEpoch: 0 })
+      body: JSON.stringify({ root })
     })
     expect(regRes.status).toBe(204)
 
@@ -95,7 +107,10 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
     })
     expect(firstRes.status).toBe(200)
 
-    // 重放发送应当被 401 REPLAY_DETECTED 拒绝
+    // 重启后同一时间窗内的原签名仍须拒绝，不能依赖进程内缓存。
+    await server.close()
+    server = new SyncServerHttp({ ...options, port: 0 })
+    baseUrl = `http://127.0.0.1:${(await server.listen()).port}`
     const replayRes = await fetch(`${baseUrl}${path}`, {
       method: 'GET',
       headers: {
