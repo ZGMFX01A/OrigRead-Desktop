@@ -8,7 +8,7 @@ import { commitSnapshotBatch, snapshotBatchCursor } from './sync-snapshot-batch-
 import type { PreparedSnapshotRecord } from './sync-snapshot-record-persistence'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
 
-/** 一次只读取轻量实体身份，正文和字段候选逐实体处理。 */
+/** 仅预取轻量身份与代次，候选和实体正文各自按字节预算提交。 */
 const IDENTITY_BATCH_ROWS = 256
 /** 计算结果按实际紧凑 DTO 字节提交，单个合法大实体独占一批。 */
 const ENTITY_BATCH_BYTES = 2 * 1024 * 1024
@@ -29,27 +29,37 @@ export function mergePagedEntities(input: RecoveryIndex): void {
   for (const lane of input.lanes.filter(value => value !== 'AUTH')) mergeLane(input, lane)
 }
 
-/** 同 lane 的实体结果批量提交，候选仍先以各自原子断点完成，崩溃后只重算未发布实体。 */
+interface Identity extends EntityFilter { deleted: boolean }
+interface EntityBatch { lane: string; phase: string; identities: readonly Identity[] }
+
+/** 同一身份页先提交双方候选，再裁决实体；旧版实体断点之前的级联删除不会被重新填回。 */
 function mergeLane(input: RecoveryIndex, lane: string): void {
   const phase = `entities:${lane}`
   const saved = snapshotBatchCursor(input.database, { job: input.workId, phase })
   let after = saved ? JSON.parse(saved) as { type: string; id: string } : undefined
   for (;;) {
+    snapshotCheckpoint()
     const seek = after ? ' AND (entity_type,entity_sync_id)>(?,?)' : ''
-    const identities = query(input.database, `SELECT DISTINCT entity_type,entity_sync_id
+    const rows = query(input.database, `SELECT entity_type,entity_sync_id,MAX(generation) AS generation,
+      MAX(generation) FILTER (WHERE kind='TOMBSTONE') AS deleted_generation
       FROM sync_paged_snapshot_record WHERE snapshot_bundle_id IN (?,?) AND replication_lane_id=?
         AND kind IN ('ENTITY','TOMBSTONE') AND (replication_lane_id<>'CORE_META' OR entity_type='alias_edge')
-        ${seek} ORDER BY entity_type,entity_sync_id LIMIT ${IDENTITY_BATCH_ROWS}`).all(input.localId, input.targetId, lane, ...(after ? [after.type, after.id] : []))
-    if (!identities.length) return
+        ${seek} GROUP BY entity_type,entity_sync_id ORDER BY entity_type,entity_sync_id LIMIT ${IDENTITY_BATCH_ROWS}`).all(input.localId, input.targetId, lane, ...(after ? [after.type, after.id] : []))
+    if (!rows.length) return
+    // 未曾删除时 SQL 返回 NULL，不能转成第零代墓碑。
+    const identities = rows.map(row => ({ lane, entityType: String(row.entity_type), entitySyncId: String(row.entity_sync_id),
+      generation: Number(row.generation), deleted: row.deleted_generation === row.generation }))
+    retainCandidates(input, lane, identities)
     writeEntities(input, { phase, lane, identities })
     const last = identities.at(-1)!
-    after = { type: String(last.entity_type), id: String(last.entity_sync_id) }
+    after = { type: last.entityType, id: last.entitySyncId }
   }
 }
 
 /** 规范化、因果裁决和完整准备均在事务外；一批输出与最后的逻辑实体键共同提交。 */
-function writeEntities(input: RecoveryIndex, batch: { phase: string; lane: string; identities: readonly Record<string, import('node:sqlite').SQLOutputValue>[] }): void {
+function writeEntities(input: RecoveryIndex, batch: EntityBatch): void {
   let pending: PreparedSnapshotRecord[] = [], bytes = 0, cursor = ''
+  // 实体和最后的逻辑键必须同批可见，不能越过未提交的候选。
   const flush = () => {
     if (!pending.length) return
     commitSnapshotBatch(input.database, { job: input.workId, phase: batch.phase, cursor,
@@ -58,9 +68,8 @@ function writeEntities(input: RecoveryIndex, batch: { phase: string; lane: strin
     })
     pending = []; bytes = 0
   }
-  for (const row of batch.identities) {
+  for (const identity of batch.identities) {
     snapshotCheckpoint()
-    const identity = { lane: batch.lane, entityType: String(row.entity_type), entitySyncId: String(row.entity_sync_id) }
     const record = input.store.prepareRecord({ snapshotBundleId: input.workId, lane: batch.lane, record: mergeEntity(input, identity) })
     const size = Buffer.byteLength(record.stored) + Buffer.byteLength(record.source.encoded ?? '')
     if (pending.length && (pending.length === IDENTITY_BATCH_ROWS || bytes + size > ENTITY_BATCH_BYTES)) flush()
@@ -72,16 +81,10 @@ function writeEntities(input: RecoveryIndex, batch: { phase: string; lane: strin
 }
 
 /** delete-wins 覆盖同一代次；重建的新代次不继承旧代次的字段候选或正文引用。 */
-function mergeEntity(input: RecoveryIndex, identity: { lane: string; entityType: string; entitySyncId: string }): SyncSnapshotRecord {
-  const generation = query(input.database, `SELECT MAX(generation) AS generation FROM sync_paged_snapshot_record
-    WHERE snapshot_bundle_id IN (?,?) AND replication_lane_id=? AND entity_type=? AND entity_sync_id=? AND kind IN ('ENTITY','TOMBSTONE')`)
-    .get(input.localId, input.targetId, identity.lane, identity.entityType, identity.entitySyncId)!
-  const filter = { ...identity, generation: Number(generation.generation) }
-  const deleted = chooseDeletion(input, filter)
-  if (deleted) return deleted
+function mergeEntity(input: RecoveryIndex, filter: Identity): SyncSnapshotRecord {
+  if (filter.deleted) return chooseDeletion(input, filter)
   const entity = firstEntity(input, filter)
   if (!entity) throw new Error('SNAPSHOT_CORRUPTED: current recovery generation has no entity or deletion')
-  retainCandidates(input, filter)
   const fields = mergedFields(input, { ...filter, fields: entity.value.fields as Record<string, unknown> })
   const value = { ...entity.value, fields }
   return { kind: 'ENTITY', key: snapshotRecordKey('ENTITY', value), value }
@@ -90,11 +93,12 @@ function mergeEntity(input: RecoveryIndex, identity: { lane: string; entityType:
 interface EntityFilter { lane: string; entityType: string; entitySyncId: string; generation: number }
 
 /** 多个同代次删除都保留 delete-wins 事实，代表见证使用 token/时间的确定性顺序。 */
-function chooseDeletion(input: RecoveryIndex, filter: EntityFilter): SyncSnapshotRecord | undefined {
+function chooseDeletion(input: RecoveryIndex, filter: EntityFilter): SyncSnapshotRecord {
   let winner: SyncSnapshotRecord | undefined
   for (const id of [input.localId, input.targetId]) for (const record of input.store.records({ snapshotBundleId: id, ...filter, kind: 'TOMBSTONE' })) {
     if (!winner || canonicalJson(JSON.stringify(record)) > canonicalJson(JSON.stringify(winner))) winner = record
   }
+  if (!winner) throw new Error('SNAPSHOT_CORRUPTED: current recovery deletion disappeared')
   return winner
 }
 
@@ -107,9 +111,13 @@ function firstEntity(input: RecoveryIndex, filter: EntityFilter): SyncSnapshotRe
   return undefined
 }
 
-/** 相同 token 的不同值是协议冲突，不能在恢复时用来源顺序吞掉。 */
-function retainCandidates(input: RecoveryIndex, filter: EntityFilter): void {
-  for (const source of [input.localId, input.targetId]) input.store.copyCandidates({ ...filter, source, target: input.workId })
+/** 只给当前存活代次复制候选；第二侧读到第一侧已提交证据，同 token 不同值仍是协议冲突。 */
+function retainCandidates(input: RecoveryIndex, lane: string, identities: readonly Identity[]): void {
+  const live = identities.filter(identity => !identity.deleted)
+  if (!live.length) return
+  for (const source of new Set([input.localId, input.targetId])) {
+    input.store.copyCandidates({ source, target: input.workId, lane, live })
+  }
 }
 
 /** 保留全部候选，以完整因果极大集重建 ENTITY 值；正文 Hash 字段使用产品投影名称。 */

@@ -75,24 +75,50 @@ export class SyncPagedSnapshotStore {
 
   /** 恢复合并的私有索引完成后清理，已发布的固定视图禁止走此删除路径。 */
   discardCapture(snapshotBundleId: string): void {
-    const current = this.find(snapshotBundleId)
-    if (!current) return
-    if (current.state !== 'CAPTURING') throw new Error('SNAPSHOT_CONFLICT: published Snapshot cannot be discarded')
-    this.lifecycle.clearCapture(snapshotBundleId)
-    this.database.prepare('DELETE FROM sync_paged_snapshot WHERE snapshot_bundle_id=?').run(snapshotBundleId)
+    // 先使断点不可消费，避免取消或重启把分批删除到一半的索引当成完整输入。
+    const claimed = this.database.prepare(`UPDATE sync_paged_snapshot SET state='DISCARDING'
+      WHERE snapshot_bundle_id=? AND state IN ('CAPTURING','DISCARDING')`).run(snapshotBundleId)
+    if (!claimed.changes) {
+      if (!this.find(snapshotBundleId)) return
+      throw new Error('SNAPSHOT_CONFLICT: published Snapshot cannot be discarded')
+    }
+    this.clearPrivateIndex(snapshotBundleId)
     this.lifecycle.budget.complete(snapshotBundleId)
+    this.database.prepare("DELETE FROM sync_paged_snapshot WHERE snapshot_bundle_id=? AND state='DISCARDING'").run(snapshotBundleId)
   }
 
   /** 固定视图捕获先写私有区域，生成失败时不能成为可发送的最新快照。 */
   beginCapture(input: { snapshotBundleId: string; syncSpaceId: string; now: number }): void {
-    this.lifecycle.budget.reserve(input.snapshotBundleId, 0)
     const existing = this.find(input.snapshotBundleId)
     if (existing && existing.state !== 'CAPTURING') throw new Error('SNAPSHOT_CONFLICT: published Snapshot cannot be replaced')
     if (existing && existing.syncSpaceId !== input.syncSpaceId) throw new Error('SNAPSHOT_CONFLICT: capture retry names another space')
-    if (existing) return
-    this.database.prepare('INSERT OR REPLACE INTO sync_paged_snapshot VALUES(?,?,?,?,?)')
-      .run(input.snapshotBundleId, input.syncSpaceId, '', 'CAPTURING', input.now)
-    this.lifecycle.clearCapture(input.snapshotBundleId)
+    if (existing) {
+      this.lifecycle.budget.reserve(input.snapshotBundleId, 0)
+      return
+    }
+    // 由唯一键争取新 ID，不能把查无结果当作所有权。保存点也适用于已有的业务捕获事务。
+    this.database.exec('SAVEPOINT snapshot_capture_init')
+    try {
+      const claimed = this.database.prepare(`INSERT INTO sync_paged_snapshot VALUES(?,?,?,?,?)
+        ON CONFLICT(snapshot_bundle_id) DO NOTHING`).run(input.snapshotBundleId, input.syncSpaceId, '', 'CAPTURING', input.now)
+      if (!claimed.changes) throw new Error('SNAPSHOT_CONFLICT: capture ID was claimed by another writer')
+      this.lifecycle.budget.reserve(input.snapshotBundleId, 0)
+      this.clearPrivateIndex(input.snapshotBundleId)
+      this.database.exec('RELEASE SAVEPOINT snapshot_capture_init')
+    } catch (error) {
+      // 中断时撤销占位、容量预约和孤立数据清理，避免其他连接续读未完成的初始化。
+      if (this.database.isTransaction) {
+        this.database.exec('ROLLBACK TO SAVEPOINT snapshot_capture_init')
+        this.database.exec('RELEASE SAVEPOINT snapshot_capture_init')
+      }
+      throw error
+    }
+  }
+
+  /** 新建同名捕获也要清除旧版本遗留的孤立游标；原地续传不经过此分支。 */
+  private clearPrivateIndex(bundle: string): void {
+    this.database.prepare('DELETE FROM sync_snapshot_batch_progress WHERE job_id=?').run(bundle)
+    this.lifecycle.clearCapture(bundle)
   }
 
   /** 已验签清单绑定暂存身份；相同 root 可恢复，不允许同一 ID 改写承诺。 */
@@ -209,7 +235,7 @@ export class SyncPagedSnapshotStore {
   associateCapturedSources(input: CapturedSourceInput): void {
     associateCapturedSources({ database: this.database, sources: this.sources, derived: this.derived, budget: this.lifecycle.budget }, input)
   }
-  /** 固定查询复制同代次全部候选，完整来源冲突仍在写事务外合并。 */
+  /** 按来源与存活代次页批量复制候选，完整来源冲突仍在写事务外合并。 */
   copyCandidates(input: SnapshotCandidateCopyInput): void { this.candidateCopier.copy(input) }
   /** 逐条关闭数据库查询再返回记录，避免单条查找或网络等待保留共享连接的旧读快照。 */
   *records(filter: SnapshotRecordFilter): Generator<SyncSnapshotRecord> {

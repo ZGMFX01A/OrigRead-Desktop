@@ -52,11 +52,7 @@ export function preparePagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
     return JSON.parse(existing.manifestJson) as SyncPagedSnapshotManifest
   }
   {
-    const index: RecoveryIndex = { database: deps.runtime.databaseHandle(), store: deps.store,
-      localId: input.local.snapshotBundleId, targetId: input.target.snapshotBundleId, workId: bundleId + ':index',
-      lanes: input.local.lanes.map(lane => lane.replicationLaneId) }
-    if (!deps.store.find(index.workId)) deps.runtime.transaction(() =>
-      deps.store.beginCapture({ snapshotBundleId: index.workId, syncSpaceId: input.local.syncSpaceId, now: input.now }))
+    const index = openRecoveryIndex(deps, input, bundleId)
     snapshotTracePhase('merge.entities', () => mergePagedEntities(index))
     snapshotTracePhase('merge.shared', () => copySharedRecords(index))
     // URL 候选不证明来源等价；已有签名 Alias 已由共享记录原样保留。
@@ -64,8 +60,7 @@ export function preparePagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
     snapshotTracePhase('merge.graph', () => reconcilePagedRecoveryGraph(index))
     snapshotTracePhase('merge.blobs', () => mergePagedBlobs(index))
     // 恢复输出保留已提交记录与复制断点；完整页重写由既有摘要相等检查保证幂等。
-    if (!existing) deps.store.beginCapture({ snapshotBundleId: bundleId, syncSpaceId: input.local.syncSpaceId, now: input.now })
-    else if (existing.state !== 'CAPTURING') throw new Error('SNAPSHOT_CONFLICT: recovery output is not a private capture')
+    deps.store.beginCapture({ snapshotBundleId: bundleId, syncSpaceId: input.local.syncSpaceId, now: input.now })
     deps.store.copyIndex({ source: index.workId, target: bundleId, lanes: index.lanes })
     const writer = deps.createWriter(bundleId)
     for (const lane of index.lanes) for (const fragments of deps.store.canonicalRecordFragments({ snapshotBundleId: bundleId, lane })) {
@@ -74,6 +69,19 @@ export function preparePagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
     }
     return finishManifest({ ...input, now: deps.store.captureTime(index.workId), bundleId, writer })
   }
+}
+
+/** 中断清理不具备续读条件，必须先删完再重建；完整私有捕获沿用固定时间和游标。 */
+function openRecoveryIndex(deps: Pick<Dependencies, 'runtime' | 'store'>, input: Input, bundleId: string): RecoveryIndex {
+  const workId = bundleId + ':index'
+  const work = deps.store.find(workId)
+  if (work?.state === 'DISCARDING') {
+    if (work.syncSpaceId !== input.local.syncSpaceId) throw new Error('SNAPSHOT_CONFLICT: recovery index names another space')
+    deps.store.discardCapture(workId)
+  }
+  deps.store.beginCapture({ snapshotBundleId: workId, syncSpaceId: input.local.syncSpaceId, now: input.now })
+  return { database: deps.runtime.databaseHandle(), store: deps.store, localId: input.local.snapshotBundleId,
+    targetId: input.target.snapshotBundleId, workId, lanes: input.local.lanes.map(lane => lane.replicationLaneId) }
 }
 
 /** 签名页发布后在事务外重准备证明，最终事务只比较修订并更新 Reader 目录。 */
