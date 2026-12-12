@@ -1,3 +1,4 @@
+import { articleCandidateKey, feedCanonicalKey } from './sync-canonical-identity'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -190,6 +191,10 @@ describe('DesktopSnapshotInstallService', () => {
       const partialResult = installService.install(1, bundleWire, 199, new Set(['CORE_META', 'AUTH', 'LIBRARY']))
       expect(targetRssHub.current().enabled).toBe(false)
       const partialFeed = targetDb.prepare("SELECT id FROM feeds WHERE name='TechNews'").get() as { id: string }
+      // 较早设备在旧地址上建立了 v1 身份，之后刷新为当前订阅地址。
+      const prior = targetIdentity.findByLocalId('space-snap-test', 'feed', partialFeed.id)!
+      const canonicalKey = feedCanonicalKey('rss', 'https://old.example/rss')
+      targetIdentity.updateMappings([{ ...prior, canonicalKey }])
       new LibraryRepository(targetDb).setRssHubDescriptor(partialFeed.id, {
         originalInput: 'rsshub://old/route', routePath: '/old/route', preferredInstance: 'https://old.example',
         lastResolvedInstance: 'https://old.example', lastResolvedUrl: 'https://old.example/old/route'
@@ -218,6 +223,9 @@ describe('DesktopSnapshotInstallService', () => {
 
       const targetArticle = targetDb.prepare("SELECT * FROM articles WHERE title='Breaking News'").get() as Record<string, unknown>
       expect(targetArticle).toBeTruthy()
+      expect(targetIdentity.findByLocalId('space-snap-test', 'feed', partialFeed.id)?.canonicalKey).toBe(canonicalKey)
+      const installed = targetIdentity.findByLocalId('space-snap-test', 'article', String(targetArticle.id))
+      expect(installed?.canonicalKey).toBe(articleCandidateKey(canonicalKey, 'https://example.com/1'))
       expect(targetArticle.id).not.toBe('art-1')
       expect(targetArticle.feed_id).toBe(targetFeed.id)
       expect(targetArticle.is_unread).toBe(1)

@@ -2458,10 +2458,7 @@ export class DesktopSnapshotInstallService {
       }
 
       if (mapping) {
-        if (mapping.canonicalKey !== canonicalFeedKey) {
-          mapping = { ...mapping, canonicalKey: canonicalFeedKey, updatedAt: now }
-          this.identities.updateMappings([mapping])
-        }
+        // URL 是可变业务字段，既有候选键随持久身份保留。
         this.database.prepare(`
           UPDATE feeds SET group_id=?,name=?,url=?,source_page_url=?,source_type=?,icon=?,is_notification=?,
                           is_full_content=?,is_browser=?,dynamic_rendering=?,updated_at=?
@@ -2523,16 +2520,13 @@ export class DesktopSnapshotInstallService {
       }
       const feedLocalId = feedMapping.localId
       const feedRow = this.database.prepare(
-        'SELECT source_type,url FROM feeds WHERE id=? AND account_id=? LIMIT 1'
-      ).get(feedLocalId, localAccountId) as { source_type: string; url: string } | undefined
+        'SELECT 1 FROM feeds WHERE id=? AND account_id=? LIMIT 1'
+      ).get(feedLocalId, localAccountId)
       if (!feedRow) {
         throw new SnapshotDependencyMissingError(`Missing local feed ${feedLocalId} for article ${entitySyncId}`)
       }
       const canonicalArticleKey = articleCandidateKey(
-        feedCandidateKey(
-          feedRow.source_type as Parameters<typeof feedCandidateKey>[0],
-          feedRow.url
-        ),
+        feedMapping.canonicalKey,
         fields.url ? String(fields.url) : null
       )
 
@@ -2552,11 +2546,6 @@ export class DesktopSnapshotInstallService {
 
       let localArticleId: string
       if (mapping) {
-        if (mapping.canonicalKey !== canonicalArticleKey) {
-          this.identities.updateMappings([
-            { ...mapping, canonicalKey: canonicalArticleKey, updatedAt: now }
-          ])
-        }
         this.database.prepare(`
           UPDATE articles SET
             feed_id=?,title=?,url=?,author=?,published_at=?,description=?,content_html=?,image_url=?,

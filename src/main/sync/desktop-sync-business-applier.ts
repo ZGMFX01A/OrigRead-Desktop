@@ -2417,16 +2417,7 @@ export class DesktopSyncBusinessApplier {
         default:
           throw new Error(`REBASE_UNSAFE: unsupported Article rollback field ${field}`)
       }
-      const article = this.database.prepare(
-        'SELECT feed_id,url FROM articles WHERE id=? AND account_id=? LIMIT 1'
-      ).get(mapping.localId, binding.local_account_id) as { feed_id: string; url: string } | undefined
-      if (article) {
-        const feedMapping = this.identities.findByLocalId(syncSpaceId, 'feed', article.feed_id)
-        const canonicalKey = articleCandidateKey(feedMapping?.canonicalKey, article.url)
-        if (mapping.canonicalKey !== canonicalKey) {
-          this.identities.updateMappings([{ ...mapping, canonicalKey, updatedAt: now }])
-        }
-      }
+      // 撤销只回滚字段，不从当前 URL 重新派生已有身份。
     } else if (entityType === 'group' && field === 'name') {
       this.database.prepare('UPDATE groups SET name=? WHERE id=? AND account_id=?')
         .run(String(value), mapping.localId, binding.local_account_id)
@@ -2504,18 +2495,6 @@ export class DesktopSyncBusinessApplier {
         }
         default:
           throw new Error(`REBASE_UNSAFE: unsupported Feed rollback field ${field}`)
-      }
-      const feed = this.database.prepare(
-        'SELECT source_type,url FROM feeds WHERE id=? AND account_id=? LIMIT 1'
-      ).get(mapping.localId, binding.local_account_id) as { source_type: string; url: string } | undefined
-      if (feed) {
-        const canonicalKey = feedCandidateKey(
-          feed.source_type as Parameters<typeof feedCandidateKey>[0],
-          feed.url
-        )
-        if (mapping.canonicalKey !== canonicalKey) {
-          this.identities.updateMappings([{ ...mapping, canonicalKey, updatedAt: now }])
-        }
       }
     } else if (entityType === 'filter_rule') {
       if (!this.articleFilters) throw new Error('REBASE_UNSAFE: FilterRule repository is unavailable')
