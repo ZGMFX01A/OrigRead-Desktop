@@ -39,7 +39,8 @@ export function SnapshotInstallVisibility(props: Props): ReactNode {
   const chinese = i18n.language.startsWith('zh')
   const blocked = installing
   return <>
-    <div inert={blocked ? true : undefined}>{props.children}</div>
+    {/* 继承根视口高度，避免虚拟列表把内容高度再次用作窗口高度。 */}
+    <div style={{ height: '100%' }} inert={blocked ? true : undefined}>{props.children}</div>
     {blocked && <section role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 0, zIndex: 10000,
       background: 'var(--color-background, #fff)', display: 'grid', placeContent: 'center', textAlign: 'center', gap: 16 }}>
       <p>{failure ?? (chinese ? '正在安装同步数据，完成后恢复显示' : 'Installing synchronized data. Display resumes when complete.')}</p>
