@@ -110,7 +110,7 @@ export class SyncApplyCoordinator {
         }
         if (existingOperation) {
           this.assertExistingOperationMatches(operation)
-          this.runtime.transaction(() => {
+          this.runtime.writeTransaction(() => {
             const existingInbox = this.state.findInbox(operation.operationId)
             if (!existingInbox) {
               const stored = this.state.insertInbox(operation, canonicalOperationJson(envelope), now)
@@ -139,7 +139,7 @@ export class SyncApplyCoordinator {
         if (rejectionCode) {
           const rejectionDigest = `rejected:${operation.operationId}:${peer.authEpoch}:${rejectionCode}`
           let stored: 'INSERTED' | 'DUPLICATE' | 'DOT_COLLISION' = 'DUPLICATE'
-          this.runtime.transaction(() => {
+          this.runtime.writeTransaction(() => {
             const operationInserted = this.runtime.insertOperationIgnore(operation)
             if (!operationInserted) this.assertExistingOperationMatches(operation)
             stored = this.state.insertInbox(operation, canonicalOperationJson(envelope), now)
@@ -166,7 +166,7 @@ export class SyncApplyCoordinator {
           continue
         }
         let inserted = false
-        this.runtime.transaction(() => {
+        this.runtime.writeTransaction(() => {
           inserted = this.runtime.insertOperationIgnore(operation)
           if (!inserted) this.assertExistingOperationMatches(operation)
           const stored = this.state.insertInbox(operation, canonicalOperationJson(envelope), now)
@@ -175,11 +175,12 @@ export class SyncApplyCoordinator {
         })
         if (inserted || !duplicateOperationIds.includes(operation.operationId)) acceptedOperationIds.push(operation.operationId)
       } catch (error) {
-        const code = error instanceof SyncApplyRejection ? error.code : error instanceof SyncWireValidationError ? error.code : 'INVALID_OPERATION'
-        const message = error instanceof Error ? error.message : String(error)
+        // 只有协议校验和业务拒绝能生成对端回执；锁冲突等本地故障必须终止本批接收。
+        if (!(error instanceof SyncApplyRejection || error instanceof SyncWireValidationError)) throw error
+        const { code, message } = error
         const operationId = typeof envelope?.operationId === 'string' ? envelope.operationId : null
         rejected.push({ operationId, code, message })
-        diagnostics.push({ code: code as SyncDiagnostic['code'], message, retryable: code === 'AUTH_FAILED', at: now })
+        diagnostics.push({ code, message, retryable: code === 'AUTH_FAILED', at: now })
       }
     }
     return { acceptedOperationIds, duplicateOperationIds, rejected, diagnostics }
@@ -208,7 +209,7 @@ export class SyncApplyCoordinator {
           const operation = this.runtime.findOperation(inbox.operationId)
           const localDeviceId = this.runtime.findDeviceIdentity()?.deviceId ?? null
           if (operation && localDeviceId && operation.authorDeviceId === localDeviceId) {
-            this.runtime.transaction(() => this.confirmLocalOperation(operation, now))
+            this.runtime.writeTransaction(() => this.confirmLocalOperation(operation, now))
             appliedOperationIds.push(operation.operationId)
             continue
           }
@@ -228,7 +229,7 @@ export class SyncApplyCoordinator {
             continue
           }
           try {
-            this.runtime.transaction(() => {
+            this.runtime.writeTransaction(() => {
               const lifecycle = this.runtime.findBindingBySpace(syncSpaceId)?.lifecycleState
               if (lifecycle === 'GENESIS_CAPTURING') {
                 throw new SyncApplyDeferredError(
@@ -426,7 +427,7 @@ export class SyncApplyCoordinator {
     revokeCutoffByActorLane?: SyncCoverage | null,
     now = Date.now()
   ): SyncRevocationRollbackResult {
-    return this.runtime.transaction(() => {
+    return this.runtime.writeTransaction(() => {
       const operations = this.state.listAppliedProvisionalInbox(syncSpaceId)
         .map((inbox) => this.runtime.findOperation(inbox.operationId))
         .filter((op): op is SyncOperationRecord => Boolean(op && op.authorDeviceId === targetDeviceId &&
@@ -459,7 +460,7 @@ export class SyncApplyCoordinator {
     newAuthEpoch: number,
     now = Date.now()
   ): SyncRevocationRollbackResult {
-    return this.runtime.transaction(() => {
+    return this.runtime.writeTransaction(() => {
       const operations = this.state.listAppliedProvisionalInbox(syncSpaceId)
         .map((inbox) => this.runtime.findOperation(inbox.operationId))
         .filter((op): op is SyncOperationRecord => Boolean(

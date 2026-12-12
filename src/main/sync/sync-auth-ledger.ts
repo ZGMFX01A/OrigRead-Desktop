@@ -27,7 +27,7 @@ export class DesktopAuthLedgerService {
     acceptedSnapshotBundleId?: string,
     verifiedExternalCoverage?: SyncCoverage
   ): SyncAuthProtocolObject | null {
-    return this.runtime.transaction(() => {
+    return this.runtime.writeTransaction(() => {
       if (verifiedExternalCoverage && !acceptedSnapshotBundleId) {
         throw new Error('AUTH_FAILED: external stable coverage requires an accepted Snapshot')
       }
@@ -62,7 +62,8 @@ export class DesktopAuthLedgerService {
   }
 
   append(space: string, incoming: SyncAuthProtocolObject[], now = Date.now()): void {
-    this.runtime.transaction(() => {
+    // 重放已有授权也会刷新对端身份，必须与历史读取共用同一个写事务。
+    this.runtime.writeTransaction(() => {
       const history = this.runtime.listAuthObjects(space)
       for (const object of [...incoming].sort(order)) {
         validateSyncAuthProtocolObject(object)

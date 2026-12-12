@@ -72,21 +72,43 @@ export class SyncRuntimeRepository {
 
   constructor(database: DatabaseSync) {
     this.liveDatabase = database
-}
+  }
 
   /** Internal Sync Core handle; business repositories must not depend on this. */
   databaseHandle(): DatabaseSync { return this.database }
 
-  transaction<T>(work: () => T): T {
-    const savepoint = `origread_sync_${++this.savepointCounter}`
-    this.database.exec(`SAVEPOINT ${savepoint}`)
+  /** 先读后写的同步操作须在建立 WAL 读视图前取得写锁，避免被其他连接的提交打断。 */
+  writeTransaction<T>(work: () => T): T {
+    const database = this.database
+    // 配对、快照安装等外层事务拥有提交权，内部失败只回滚本次保存点。
+    if (database.isTransaction) return this.transaction(work)
+    database.exec('BEGIN IMMEDIATE')
     try {
       const result = work()
-      this.database.exec(`RELEASE SAVEPOINT ${savepoint}`)
+      database.exec('COMMIT')
       return result
     } catch (error) {
-      this.database.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`)
-      this.database.exec(`RELEASE SAVEPOINT ${savepoint}`)
+      // SQLite 可能已因存储错误自动回滚，不能用二次回滚异常覆盖原始错误。
+      if (database.isTransaction) database.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  /** 保留延迟事务和嵌套保存点，读取固定视图时不抢占其他连接的写锁。 */
+  transaction<T>(work: () => T): T {
+    const database = this.database
+    const savepoint = `origread_sync_${++this.savepointCounter}`
+    database.exec(`SAVEPOINT ${savepoint}`)
+    try {
+      const result = work()
+      database.exec(`RELEASE SAVEPOINT ${savepoint}`)
+      return result
+    } catch (error) {
+      // 整个事务被 SQLite 自动回滚后，保存点也已消失，应直接保留最初的存储错误。
+      if (database.isTransaction) {
+        database.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+        database.exec(`RELEASE SAVEPOINT ${savepoint}`)
+      }
       throw error
     }
   }
