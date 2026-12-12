@@ -1,15 +1,16 @@
-import type { SyncCoverage } from '../../shared/sync-protocol'
+import { coverageDominates, type SyncCoverage } from '../../shared/sync-protocol'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import { canonicalJson, sha256Hex } from './sync-operation-canonicalizer'
 import { snapshotCoverageCommitment } from './sync-snapshot-wire'
-import { pagedSnapshotRoot, pagedSnapshotSigningMaterial, reusePublishedPagedManifest } from './sync-paged-snapshot-wire'
+import { pagedSnapshotRoot, pagedSnapshotSigningMaterial, reuseSignedScope } from './sync-paged-snapshot-wire'
 
 interface Dependencies {
   runtime: SyncRuntimeRepository
   store: SyncPagedSnapshotStore
   sign(deviceId: string, material: string): string
+  publicKey(deviceId: string): string
 }
 interface Promotion {
   source: SyncPagedSnapshotManifest
@@ -35,9 +36,9 @@ export function promotePagedSnapshot(deps: Dependencies, input: Promotion): Sync
     rootHash: '', authorSignature: '' }
   const rooted = { ...unsigned, rootHash: pagedSnapshotRoot(unsigned) }
   const existing = deps.store.find(bundleId)
-  const published = reusePublishedPagedManifest({ rooted, existingJson: existing?.state === 'VERIFIED' ? existing.manifestJson : undefined })
-  if (published && deps.runtime.findSnapshotBundle(bundleId)) return published
-  const manifest = published ?? { ...rooted, authorSignature: deps.sign(rooted.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
+  const signed = reuseSignedScope({ rooted, existing, publicKey: deps.publicKey })
+  if (signed && existing?.state === 'VERIFIED' && deps.runtime.findSnapshotBundle(bundleId)) return signed
+  const manifest = signed ?? { ...rooted, authorSignature: deps.sign(rooted.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
   const origin = deps.runtime.findSnapshotBundle(input.source.sourceSnapshotBundleId)
   if (!origin) throw new Error('SNAPSHOT_INCOMPATIBLE: promotion source has no published bundle')
   // 私有复制先按批完成；即使在登记前中断，也能从已验证的不可变页恢复。
@@ -55,8 +56,7 @@ function verifyCheckpoint(deps: Dependencies, input: Promotion & { bundleId: str
   const latest = deps.runtime.listAuthObjects(input.source.syncSpaceId).filter(value => value.objectType === 'AUTH_STABILITY_CHECKPOINT').at(-1)
   if (!latest || latest.authObjectId !== input.checkpointId) throw new Error('REBASE_UNSAFE: promotion requires the current verified checkpoint')
   const payload = JSON.parse(latest.payloadJson) as { acceptedPrefixByActorLane?: SyncCoverage; acceptedSnapshotBundleId?: string }
-  if (!payload.acceptedPrefixByActorLane || Object.entries(input.source.coverage).some(([lane, actors]) =>
-    Object.entries(actors).some(([actor, prefix]) => (payload.acceptedPrefixByActorLane?.[lane]?.[actor] ?? 0) < prefix))) {
+  if (!payload.acceptedPrefixByActorLane || !coverageDominates(payload.acceptedPrefixByActorLane, input.source.coverage)) {
     throw new Error('REBASE_UNSAFE: paged Snapshot exceeds accepted coverage')
   }
   if (input.snapshotClass === 'BOOTSTRAP_RECOVERY' && payload.acceptedSnapshotBundleId !== input.bundleId) {

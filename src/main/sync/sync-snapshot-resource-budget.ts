@@ -24,6 +24,9 @@ export class SyncSnapshotResourceBudget {
       FROM sync_snapshot_resource_budget b LEFT JOIN sync_snapshot_resource_usage u ON u.bundle=b.bundle`)
   }
 
+  /** 区分按需修复派生索引的临时预算与原作业已持有的预约。 */
+  reserved(bundle: string): boolean { return !!this.reservation.get(bundle) }
+
   /** 源库大小是 typed staging/转换副本上界；相同持久作业不重复创建预算。 */
   reserve(bundle: string, inputBytes: number, sourceBytes = 0): void {
     if (!this.path) return
@@ -102,12 +105,7 @@ export class SyncSnapshotResourceBudget {
       const row = this.database.prepare(`SELECT s.pending_bytes,s.raw_complete,b.source_bytes FROM sync_snapshot_source_budget s
         JOIN sync_snapshot_resource_budget b USING(bundle) WHERE bundle=?`).get(bundle)
       if (!row) throw new Error('SNAPSHOT_SOURCE_RESERVATION_MISSING')
-      if (input.copiedBytes != null) {
-        if (!input.source || !Number.isSafeInteger(input.copiedBytes) || input.copiedBytes < 0) throw new Error('SNAPSHOT_SOURCE_PROGRESS_INVALID')
-        this.database.prepare(`INSERT INTO sync_snapshot_source_copy_usage VALUES(?,?,?)
-          ON CONFLICT(bundle,source) DO UPDATE SET copied_bytes=MAX(copied_bytes,excluded.copied_bytes)`)
-          .run(bundle, input.source, input.copiedBytes)
-      }
+      if (input.copiedBytes != null) this.recordSourceCopy(bundle, input.source, input.copiedBytes)
       const copied = Number(this.database.prepare('SELECT COALESCE(SUM(copied_bytes),0) AS bytes FROM sync_snapshot_source_copy_usage WHERE bundle=?').get(bundle)!.bytes)
       const rawComplete = input.frozen || Number(row.raw_complete)
       const remaining = Math.max(0, Number(row.source_bytes) * (rawComplete ? 1 : SOURCE_COPIES) - copied)
@@ -116,6 +114,14 @@ export class SyncSnapshotResourceBudget {
         .run(pending, input.frozen || Number(row.raw_complete) ? 1 : 0, bundle)
       this.expandLocked({ bundle })
     })
+  }
+
+  /** 复制进度按来源单调累加，重复提交旧断点不会降低实际已分配量。 */
+  private recordSourceCopy(bundle: string, source: string | undefined, bytes: number): void {
+    if (!source || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error('SNAPSHOT_SOURCE_PROGRESS_INVALID')
+    this.database.prepare(`INSERT INTO sync_snapshot_source_copy_usage VALUES(?,?,?)
+      ON CONFLICT(bundle,source) DO UPDATE SET copied_bytes=MAX(copied_bytes,excluded.copied_bytes)`)
+      .run(bundle, source, bytes)
   }
 
   /** 扩张前读取文件系统可用空间，SQLite freelist 不计入物理释放。 */
@@ -149,13 +155,14 @@ export class SyncSnapshotResourceBudget {
   private free(): number { const disk = statfsSync(this.path); return disk.bavail * disk.bsize }
 
   /** 继承调用方已有短事务，不擅自提交或回滚业务批次。 */
-  private atomic(action: () => void): void {
+  atomic(action: () => void): void {
     if (this.database.isTransaction) { action(); return }
     this.database.exec('BEGIN IMMEDIATE')
     try { action(); this.database.exec('COMMIT') }
     catch (error) {
       // 预约失败显式回滚，不能留下虚假的容量占用或释放事实。
-      this.database.exec('ROLLBACK'); throw error
+      if (this.database.isTransaction) this.database.exec('ROLLBACK')
+      throw error
     }
   }
 }

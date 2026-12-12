@@ -1,3 +1,4 @@
+import type { PublicPairingStatusDto } from '../shared/sync-pairing-status'
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC_CHANNELS, type ArticleListOptions, type FeedSettingsPatch, type OrigReadDesktopApi } from '../shared/contracts'
 import type { DesktopSettingsPatch } from '../shared/settings'
@@ -161,8 +162,14 @@ const api: OrigReadDesktopApi = Object.freeze({
   revokeSyncTrustedDevice: (deviceId: string) => ipcRenderer.invoke(IPC_CHANNELS.revokeSyncTrustedDevice, deviceId),
   connectManualSyncPeer: (urlOrHost: string) => ipcRenderer.invoke(IPC_CHANNELS.connectManualSyncPeer, urlOrHost),
   getSyncDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.getSyncDiagnostics),
-  onSyncPairingUpdated: (listener: (session: any) => void) => {
-    const wrapped = (_event: Electron.IpcRendererEvent, session: any): void => listener(session)
+  // 只通知归属失效，不把账号信息或会话秘密发给页面。
+  onSyncPairingReset: (listener: () => void) => {
+    const wrapped = (): void => listener()
+    ipcRenderer.on(IPC_CHANNELS.syncPairingReset, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.syncPairingReset, wrapped)
+  },
+  onSyncPairingUpdated: (listener: (session: PublicPairingStatusDto) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, session: PublicPairingStatusDto): void => listener(session)
     ipcRenderer.on(IPC_CHANNELS.syncPairingUpdated, wrapped)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.syncPairingUpdated, wrapped)
   },
@@ -315,4 +322,3 @@ const api: OrigReadDesktopApi = Object.freeze({
 })
 
 contextBridge.exposeInMainWorld('origread', api)
-

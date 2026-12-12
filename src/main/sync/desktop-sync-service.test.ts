@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it, vi } from 'vitest'
+import { AccountRepository } from '../accounts/account-repository'
 import { applyMigrations } from '../database/migrations'
 import { ArticleFilterRepository } from '../filter/article-filter-repository'
 import { MemorySecretStore } from '../security/secret-store'
@@ -73,13 +74,15 @@ function fixture() {
     apply
   })
   const genesis = new DesktopGenesisSnapshotService(database, runtime, coordinator, new ArticleFilterRepository('unused'))
-  const service = new DesktopSyncService(runtime, state, identity, sessions, keys, secrets, () => 1, genesis,
+  const accounts = new AccountRepository(database, secrets)
+  const service = new DesktopSyncService(runtime, state, identity, sessions, keys, secrets, () => accounts.currentId(), genesis,
     undefined, undefined, { signer, apply })
+  accounts.onCurrentChanged(() => service.getPairingCoordinator().invalidate())
   for (const endpointId of ['a', 'b']) {
     service.configureEndpoint({ endpointId, displayName: endpointId, kind: 'SERVER', syncSpaceId: 'space',
       url: 'http://localhost/' + endpointId })
   }
-  return { database, service, sessions, state, runtime, signer, apply, keys }
+  return { database, service, sessions, state, runtime, signer, apply, keys, accounts }
 }
 
 /** 真实空间根和旧端点，模拟远端已受理、响应仍在路上的初始化。 */
@@ -128,7 +131,7 @@ function blobFixture(directory: string) {
 
 /** 手动与自动探测共用可控的 TLS 响应，删除发生在设备身份返回之前。 */
 function lanFixture() {
-  const { database, service, state } = fixture()
+  const { database, service, state, accounts, runtime } = fixture()
   const pending = barrier()
   const entered = barrier()
   const identity = { deviceId: 'device', publicKeySpkiBase64: 'key' }
@@ -146,7 +149,7 @@ function lanFixture() {
     })
   })
   const run = vi.spyOn(service, 'run').mockResolvedValue({ endpointId: endpoint.endpointId, ...result() })
-  return { database, service, state, pending, entered, endpoint, run }
+  return { database, service, state, pending, entered, endpoint, run, accounts, runtime }
 }
 
 afterEach(() => {
@@ -218,6 +221,30 @@ it.each(['address', 'space'])('does not overwrite a changed server %s after setu
   expect(state.findEndpoint(endpoint.endpointId)).toEqual(newer)
   await service.close()
   database.close()
+})
+
+it.each(['switch-back', 'pause', 'rebind'])('does not re-enable a trusted endpoint after %s during TLS', async mode => {
+  const { service, state, pending, entered, endpoint, run, accounts, runtime, database } = lanFixture()
+  try {
+    service.configureEndpoint({ ...endpoint, enabled: false })
+    const before = state.findEndpoint(endpoint.endpointId)
+    const operation = service.connectManual('other-host.local')
+    await entered.waiting
+    const binding = runtime.findBinding(1)!
+    if (mode === 'switch-back') {
+      accounts.add({ type: 'local' })
+      accounts.switchTo(1)
+    } else if (mode === 'pause') runtime.upsertBinding({ ...binding, lifecycleState: 'PAUSED' })
+    else runtime.upsertBinding({ ...binding, updatedAt: binding.updatedAt + 1 })
+    pending.release()
+    await expect(operation).rejects.toThrow(/changed|PAUSED/)
+    expect(state.findEndpoint(endpoint.endpointId)).toEqual(before)
+    expect(run).not.toHaveBeenCalled()
+  } finally {
+    pending.release()
+    await service.close()
+    database.close()
+  }
 })
 
 it('uses system routing when a new manual hostname probe has no bound interface', async () => {

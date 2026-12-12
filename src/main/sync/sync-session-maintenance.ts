@@ -39,14 +39,12 @@ export class SessionMaintenance {
   /** 维护时钟与网络交付独立，不能在同空间在线晋升和提交之间提前压缩。 */
   local(space: string, now: number): void {
     const { runtime, genesis } = this.sources
-    if (!genesis || this.publishing.has(space) || runtime.findBindingBySpace(space)?.lifecycleState !== 'ACTIVE') return
+    if (!genesis || genesis.snapshotOwners?.pending(space) || this.publishing.has(space) || runtime.findBindingBySpace(space)?.lifecycleState !== 'ACTIVE') return
     const database = runtime.databaseHandle()
     const key = 'local:' + space
     if (!maintenanceDue(database, key, now)) return
     const baseline = runtime.findLatestExportableSnapshotBundle(space, 'GC_BASELINE')
-    const roots = this.protectedRoots()
-    if (baseline) roots.add(baseline.snapshotBundleId)
-    genesis.pagedSnapshotStore.lifecycle.collect({ now, protected: roots })
+    genesis.pagedSnapshotStore.lifecycle.collect({ space, now, protected: new Set(baseline ? [baseline.snapshotBundleId] : []) })
     if (baseline && baseline.authStabilityCheckpointId === this.checkpoint(space)) {
       this.compactLocal(space, baseline.snapshotBundleId, now)
     }
@@ -135,18 +133,10 @@ export class SessionMaintenance {
     const database = runtime.databaseHandle()
     const key = 'collection:' + round.space
     if (!maintenanceDue(database, key, round.now)) return
-    const roots = this.protectedRoots()
-    const active = round.localAccountId == null ? null : runtime.findBinding(round.localAccountId)?.genesisSessionId
-    const session = active ? runtime.findGenesisSession(active) : null
-    if (session) roots.add('snapshot:' + session.genesisBaselineId)
-    genesis.pagedSnapshotStore.lifecycle.collect({ now: round.now, protected: roots })
+    // Worker 受理至首个业务断点之间还没有 capsule；此时只能按控制库的真实 owner 延后该空间回收。
+    if (genesis.snapshotOwners?.pending(round.space)) return
+    genesis.pagedSnapshotStore.lifecycle.collect({ space: round.space, now: round.now, protected: new Set() })
     recordMaintenance(database, key, round.now)
-  }
-
-  /** 生命周期回收跨空间扫描，所有未决恢复依赖都要保留。 */
-  private protectedRoots(): Set<string> {
-    const rows = this.sources.runtime.databaseHandle().prepare('SELECT target_snapshot_bundle_id FROM sync_recovery_capsule').all()
-    return new Set(rows.map(row => String(row.target_snapshot_bundle_id)))
   }
 
   /** 只使用当前账本末尾最近的稳定证明，旧证明不能替代新前缀。 */

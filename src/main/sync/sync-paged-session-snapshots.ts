@@ -89,9 +89,25 @@ export class SyncPagedSessionSnapshots {
     await this.flush(this.lazyUploads.values(), index => this.deps.uploadBlobs(index))
     this.lazyUploads.clear()
     await this.flush(this.lazyDownloads.values(), index => this.deps.fetchBlobs(index))
+    this.completeConsumption()
     this.lazyDownloads.clear()
-    for (const id of this.publishedMerges) finishMergeDelivery(this.deps.runtime, this.deps.peer, id)
     this.publishedMerges.clear()
+  }
+
+  /** 双向正文都已处理才结清本端义务；两份下载共享同一原根时最后一条交付释放容量。 */
+  private completeConsumption(): void {
+    if (!this.lazyDownloads.size && !this.publishedMerges.size) return
+    const { runtime, genesis, peer, installer } = this.deps
+    const store = genesis.pagedSnapshotStore
+    runtime.writeTransaction(() => {
+      for (const id of this.publishedMerges) finishMergeDelivery({ runtime, store, downloads: this.lazyDownloads }, peer, id)
+      for (const manifest of this.lazyDownloads.values()) {
+        // 控制库可能已受理同一根的独立安装，尚未写入业务 journal。
+        if (installer.snapshotJobs?.pending(manifest.syncSpaceId)?.bundle !== manifest.snapshotBundleId) {
+          store.lifecycle.consumed(manifest.snapshotBundleId)
+        }
+      }
+    })
   }
 
   /** 只处理本次发布新增的延迟清单；每个正文都重新确认传输授权。 */

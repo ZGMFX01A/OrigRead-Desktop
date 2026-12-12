@@ -17,18 +17,23 @@ export class SyncPagedSnapshotTransfer {
 
   /** 接收固定清单覆盖的缺失页面，再原子建立跨页业务索引；不聚合 lane 正文。 */
   async receive(options: TransferOptions): Promise<void> {
-    const owner = this.store.lifecycle.pin(options.manifest.snapshotBundleId)
+    const owner = this.store.lifecycle.hold(options.manifest.snapshotBundleId)
     try { await this.receivePinned(options) } finally { this.store.lifecycle.release(options.manifest.snapshotBundleId, owner) }
   }
 
-  /** 持有 lease 时恢复缺页，私有接收预约在发布成功时释放。 */
+  /** 持有 lease 时恢复缺页，接收预约由会话完成正文消费后结清。 */
   private async receivePinned(options: TransferOptions): Promise<void> {
     const { manifest, session, authorize, now } = options
     if (!session.fetchSnapshotPage) throw new Error('SNAPSHOT_INCOMPATIBLE: paged fetch is not supported')
     authorize()
-    this.store.beginReceive(manifest, now)
+    this.store.stageTransfer(manifest, manifest.authorDeviceId, now)
     if (this.store.reusable(manifest)) return
-    if (this.store.find(manifest.snapshotBundleId)?.state !== 'VERIFIED') this.store.lifecycle.reserve(manifest, manifest.authorDeviceId, now)
+    // 原先已发布的完整页在 Worker 中重建索引并逐页核验，主线程不能在加入前重复扫描所有字节。
+    if (this.store.rebuildingIndex(manifest)) {
+      await this.publishReceived({ manifest, now })
+      authorize()
+      return
+    }
     for (const lane of manifest.lanes) {
       for (let index = 0; index < lane.pageHashes.length; index++) {
         authorize()
@@ -58,7 +63,7 @@ export class SyncPagedSnapshotTransfer {
 
   /** 先发送清单，再使用接收端持久化页号续传，最后请求验证和安装。 */
   async push(options: TransferOptions): Promise<void> {
-    const owner = this.store.lifecycle.pin(options.manifest.snapshotBundleId)
+    const owner = this.store.lifecycle.hold(options.manifest.snapshotBundleId)
     try { await this.pushPinned(options) } finally { this.store.lifecycle.release(options.manifest.snapshotBundleId, owner) }
   }
 
@@ -127,12 +132,17 @@ function validatePageStatus(manifest: SyncPagedSnapshotManifest, status: SyncSna
   const lanes = new Map(manifest.lanes.map(lane => [lane.replicationLaneId, lane]))
   for (const [id, indices] of Object.entries(status.receivedPages)) {
     const lane = lanes.get(id)
-    if (!lane || !Array.isArray(indices) || new Set(indices).size !== indices.length ||
-      indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= lane.pageHashes.length)) {
+    if (!lane || !validPageIndices(indices, lane.pageHashes.length)) {
       throw new Error('SNAPSHOT_CORRUPTED: invalid persisted page status')
     }
   }
   if (manifest.lanes.some(lane => !Object.hasOwn(status.receivedPages, lane.replicationLaneId))) {
     throw new Error('SNAPSHOT_CORRUPTED: page status omits a signed lane')
   }
+}
+
+/** 页索引必须是范围内的唯一整数，不能借错误回执跳过缺页。 */
+function validPageIndices(indices: readonly number[], pageCount: number): boolean {
+  return Array.isArray(indices) && new Set(indices).size === indices.length &&
+    indices.every(index => Number.isSafeInteger(index) && index >= 0 && index < pageCount)
 }

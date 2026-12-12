@@ -409,32 +409,7 @@ export class SyncRuntimeRepository {
         observed.set(lane, new Set([latest.genesisBaselineId]))
       }
     }
-    const rows = this.database.prepare(`
-      SELECT replication_lane_id,genesis_coverage_json
-      FROM sync_snapshot_shard
-      WHERE sync_space_id=?
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    for (const row of rows) {
-      const lane = String(row.replication_lane_id)
-      let baselines: unknown = []
-      try { baselines = JSON.parse(String(row.genesis_coverage_json ?? '[]')) } catch { baselines = [] }
-      if (!Array.isArray(baselines)) continue
-      const values = observed.get(lane) ?? new Set<string>()
-      for (const baseline of baselines) if (typeof baseline === 'string' && baseline) values.add(baseline)
-      if (values.size) observed.set(lane, values)
-    }
-    // 只使用已入业务快照 journal 的记录；已收到但未安装的页面不能变成因果观察。
-    const paged = this.database.prepare(`SELECT r.replication_lane_id,
-      json_extract(r.record_json,'$.value.genesisBaselineId') AS baseline
-      FROM sync_paged_snapshot_record r JOIN sync_snapshot_bundle b ON b.snapshot_bundle_id=r.snapshot_bundle_id
-      WHERE b.sync_space_id=? AND r.kind='GENESIS' AND (
-        EXISTS(SELECT 1 FROM sync_genesis_session g WHERE g.genesis_session_id=b.genesis_session_id
-          AND g.sync_space_id=b.sync_space_id AND g.genesis_baseline_id=b.genesis_baseline_id
-          AND b.snapshot_bundle_id NOT LIKE 'snapshot:merge:%')
-        OR EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.sync_space_id=b.sync_space_id
-          AND c.target_snapshot_bundle_id=b.snapshot_bundle_id AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')))
-      ORDER BY r.replication_lane_id,r.record_key`).iterate(syncSpaceId)
-    for (const row of paged) {
+    for (const row of this.genesisObservations(syncSpaceId)) {
       const lane = String(row.replication_lane_id)
       const values = observed.get(lane) ?? new Set<string>()
       values.add(String(row.baseline))
@@ -445,6 +420,45 @@ export class SyncRuntimeRepository {
         .sort(([left], [right]) => left.localeCompare(right))
         .map(([lane, values]) => [lane, [...values].sort()])
     )
+  }
+
+  /** 旧分片直接记录观察数组，分页根则必须通过下方的目录和安装身份核对。 */
+  private *genesisObservations(space: string) {
+    const rows = this.database.prepare(`SELECT replication_lane_id,genesis_coverage_json
+      FROM sync_snapshot_shard WHERE sync_space_id=?`).iterate(space)
+    for (const row of rows) {
+      let baselines: unknown
+      try { baselines = JSON.parse(String(row.genesis_coverage_json)) }
+      catch {
+        // 沿用旧分片的观察规则：不可解析的历史数组不贡献任何观察，不能将其用作分页根证明。
+        continue
+      }
+      if (!Array.isArray(baselines)) continue
+      for (const baseline of baselines) {
+        if (typeof baseline === 'string' && baseline) yield { replication_lane_id: row.replication_lane_id, baseline }
+      }
+    }
+    yield* this.pagedGenesisObservations(space)
+  }
+
+  /** 目录可比分页对象活得更久。必须是原空间、原根的已发布页面，且已由本机切点或同根安装回执观察。 */
+  private pagedGenesisObservations(space: string) {
+    return this.database.prepare(`SELECT r.replication_lane_id,
+      json_extract(r.record_json,'$.value.genesisBaselineId') AS baseline
+      FROM sync_snapshot_bundle b JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=b.snapshot_bundle_id
+        AND p.sync_space_id=b.sync_space_id AND p.state='VERIFIED'
+      JOIN sync_paged_snapshot_record r ON r.snapshot_bundle_id=p.snapshot_bundle_id
+      WHERE b.sync_space_id=? AND r.kind='GENESIS'
+        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
+        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id
+        AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash AND (
+        EXISTS(SELECT 1 FROM sync_genesis_session g WHERE g.genesis_session_id=b.genesis_session_id
+          AND g.sync_space_id=b.sync_space_id AND g.genesis_baseline_id=b.genesis_baseline_id
+          AND b.snapshot_bundle_id NOT LIKE 'snapshot:merge:%')
+        OR EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.sync_space_id=b.sync_space_id
+          AND c.target_snapshot_bundle_id=b.snapshot_bundle_id AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')
+          AND json_extract(c.recovery_state_json,'$.rootHash')=b.root_hash))
+      ORDER BY r.replication_lane_id,r.record_key`).iterate(space)
   }
 
   upsertSnapshotBundle(value: SyncSnapshotBundleRecord): void {

@@ -5,6 +5,7 @@ import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot
 import type { SnapshotInstallResult } from './desktop-snapshot-install-service'
 import { SyncSnapshotSpaceOwner } from './sync-snapshot-space-owner'
 import { installInWorker } from './sync-snapshot-install-executor'
+import { cancelSnapshotPublications } from './sync-snapshot-publication-executor'
 
 export interface SnapshotJobStatus { snapshotBundleId: string; rootHash: string; generation: number; state: string; phase: string; error: string | null }
 interface Input { space: string; peer: string; account: number; manifest: SyncPagedSnapshotManifest; now: number }
@@ -22,6 +23,7 @@ interface Receipt { state: string; result?: SnapshotInstallResult; error?: strin
 export class SyncSnapshotJobs {
   private readonly database: DatabaseSync
   private readonly owners = new Map<string, Owner>()
+  private readonly startup = new Set<Promise<void>>()
   readonly spaceOwner: SyncSnapshotSpaceOwner
   constructor(private readonly options: Options) {
     this.database = openSnapshotControlDatabase(options.path)
@@ -143,8 +145,9 @@ export class SyncSnapshotJobs {
     return this.status(input)
   }
 
-  /** 安装和合并分别通知真实执行者，不提前释放任一 owner。 */
+  /** 安装、发布和合并分别通知真实执行者，不提前释放任一 owner。 */
   cancelForSpace(space: string): void {
+    cancelSnapshotPublications(this.options.path, space)
     const row = this.database.prepare("SELECT peer,bundle FROM snapshot_job WHERE space=? AND state='RUNNING'").get(space)
     if (row) this.cancel({ space, peer: String(row.peer), manifest: { snapshotBundleId: String(row.bundle) } })
     this.spaceOwner.requestCancel(space)
@@ -220,11 +223,18 @@ export class SyncSnapshotJobs {
     }
   }
 
+  /** 冷启动可能先恢复分页索引再派发安装任务，两段之间也必须保持主库和控制库可用。 */
+  async trackStartup(recovery: Promise<void>): Promise<void> {
+    this.startup.add(recovery)
+    try { await recovery } finally { this.startup.delete(recovery) }
+  }
+
   /** 调用方先停止所有新入口；最后一个真实 Worker 退出后才能关闭控制库和 Reader 连接。 */
   async close(): Promise<void> {
-    const results = await Promise.allSettled([...this.owners.values()].map(owner => owner.completion))
+    const recovering = await Promise.allSettled(this.startup)
+    const running = await Promise.allSettled([...this.owners.values()].map(owner => owner.completion))
     this.database.close()
-    const failures = results.filter(item => item.status === 'rejected').map(item => item.reason)
+    const failures = [...recovering, ...running].filter(item => item.status === 'rejected').map(item => item.reason)
     if (failures.length) throw new AggregateError(failures, 'Snapshot shutdown failed')
   }
 }

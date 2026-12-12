@@ -380,10 +380,11 @@ export class DesktopSnapshotInstallService {
     const scoped = { ...manifest, lanes: manifest.lanes.filter(lane => selected.has(lane.replicationLaneId)),
       coverage: Object.fromEntries(Object.entries(manifest.coverage).filter(([lane]) => selected.has(lane))) }
     const now = input.now ?? Date.now()
+    // 已发布 scope 的复制预算已经结束，本次安装按真实输入单独持有工作集。
     if (selected.has('AI_HISTORY')) {
       if (!this.aiHistory) throw new Error('SNAPSHOT_BODY_OWNER_UNSUPPORTED: AI_HISTORY projection missing')
       this.aiHistory.reserveSnapshotBodies({ manifest: scoped, store })
-    }
+    } else store.reserveInstallation(scoped)
     const result = executePagedInstall({ database: this.database, runtime: this.runtime, state: this.state,
       budget: store.lifecycle.budget,
       beginFence: () => this.snapshotFence?.begin(),
@@ -403,6 +404,7 @@ export class DesktopSnapshotInstallService {
         this.aiHistory.requireSnapshotBodies(manifest.syncSpaceId, manifest.snapshotBundleId)
       }
     }, { localAccountId: input.localAccountId, manifest: scoped, now })
+    store.lifecycle.completed(manifest.snapshotBundleId)
     return result
   }
 

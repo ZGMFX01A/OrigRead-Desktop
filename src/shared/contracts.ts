@@ -1,3 +1,4 @@
+import type { PublicPairingStatusDto } from './sync-pairing-status'
 import type { ArticleRecord, ArticleSearchResult, FeedArticleStats, FeedRecord, GroupRecord, LibrarySnapshot, RecentArticleRecord } from './library'
 import type { DesktopSettings, DesktopSettingsPatch } from './settings'
 import type { RssSubscriptionResult } from './rss'
@@ -175,15 +176,16 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   syncNow(endpointId: string): Promise<SyncDesktopRunResult>
   discoverSyncPeers(timeoutMs?: number): Promise<SyncDiscoverySnapshot>
   toggleLanSync(enabled: boolean): Promise<{ enabled: boolean; port: number | null }>
-  initiateSyncPairing(targetHost: string, targetPort: number, localBindAddress?: string): Promise<any>
-  confirmSyncPairing(sessionId: string): Promise<any>
-  listSyncPairingSessions(): Promise<any[]>
+  initiateSyncPairing(targetHost: string, targetPort: number, localBindAddress?: string): Promise<PublicPairingStatusDto>
+  confirmSyncPairing(sessionId: string): Promise<PublicPairingStatusDto>
+  listSyncPairingSessions(): Promise<PublicPairingStatusDto[]>
   cancelSyncPairing(sessionId: string): Promise<void>
   listSyncTrustedDevices(): Promise<SyncTrustedDeviceSummary[]>
   revokeSyncTrustedDevice(deviceId: string): Promise<void>
   connectManualSyncPeer(urlOrHost: string): Promise<SyncDesktopRunResult>
   getSyncDiagnostics(): Promise<SyncNetworkDiagnostics>
-  onSyncPairingUpdated(listener: (session: any) => void): () => void
+  onSyncPairingReset(listener: () => void): () => void
+  onSyncPairingUpdated(listener: (session: PublicPairingStatusDto) => void): () => void
   getReaderContent(articleId: string, preferFull?: boolean): Promise<ReaderArticleContent>
   fetchFullContent(articleId: string, requestId?: string): Promise<FullContentFetchResult>
   cancelFullContent(articleId: string, requestId?: string): Promise<boolean>
@@ -390,6 +392,7 @@ export const IPC_CHANNELS = {
   connectManualSyncPeer: 'sync:manual-peer:connect',
   getSyncDiagnostics: 'sync:diagnostics:get',
   syncPairingUpdated: 'sync:pairing:updated',
+  syncPairingReset: 'sync:pairing:reset',
   listSyncPairingSessions: 'sync:pairing:list',
   getReaderContent: 'reader:get-content',
   fetchFullContent: 'reader:fetch-full-content',
@@ -507,4 +510,3 @@ export const IPC_CHANNELS = {
   originalArticleStateChanged: 'reader:original:state-changed',
   openExternalUrl: 'shell:open-external'
 } as const
-

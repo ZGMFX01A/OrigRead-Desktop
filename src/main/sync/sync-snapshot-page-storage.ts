@@ -58,10 +58,17 @@ class SyncSnapshotPageStorage {
 
   /** 原始页面不可替换，容量核对在实际写入之前执行。 */
   write(page: PageInput): string {
-    this.input.budget.requireRemaining(page.snapshotBundleId, page.bytes.byteLength)
     const hash = createHash('sha256').update(page.bytes).digest('hex')
     const row = this.queries.existing.get(page.snapshotBundleId, page.lane, page.index)
     if (row && row.content_hash !== hash) throw new Error('SNAPSHOT_CONFLICT: immutable page content changed')
+    // 已完成根的重复 PUT 不再分配新页，仍核对现有字节而非只信持久摘要。
+    if (row) {
+      if (this.hash({ bundle: page.snapshotBundleId, lane: page.lane, index: page.index }) !== hash) {
+        throw new Error('SNAPSHOT_CORRUPTED: immutable page bytes changed')
+      }
+      return hash
+    }
+    this.input.budget.requireRemaining(page.snapshotBundleId, page.bytes.byteLength)
     this.queries.insert.run(page.snapshotBundleId, page.lane, page.index, hash, page.bytes)
     return hash
   }

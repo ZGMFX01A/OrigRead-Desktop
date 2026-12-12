@@ -3,142 +3,356 @@ import { createPublicKey, randomUUID, verify as cryptoVerify, X509Certificate } 
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AccountRepository } from '../accounts/account-repository'
 import { DesktopDatabase } from '../database/database'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
 import { MemorySecretStore } from '../security/secret-store'
+import { ownerRecoverySigningMaterial } from './sync-auth-wire'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
-import { DesktopPairingCoordinator } from './sync-pairing-coordinator'
+import { createDesktopPairing, type DesktopPairingCoordinator } from './sync-pairing-coordinator'
+import { lanDeviceId, lanEndpointId } from './sync-lan-endpoint'
+import { DesktopSyncRunHistory } from './sync-run-history'
 import { DesktopSyncLanListener } from './desktop-sync-lan-listener'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { computeActiveGrant } from './sync-runtime-repository'
-import { pairingCancelPayload } from './sync-pairing'
+import { pairingCancelPayload, pairingConfirmPayload, pairingConfirmResponsePayload, verifyWithSpkiKey } from './sync-pairing'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
 
-describe('Desktop R11 LAN Sync & Pairing', () => {
-  it('pairs over real listeners, imports owner AUTH, commits a durable grant, and joins the target Space (C03)', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'origread-r11-pairing-'))
-    const initiatorDatabasePath = join(tempDir, 'initiator.sqlite')
-    const ownerDatabasePath = join(tempDir, 'owner.sqlite')
-    const createOwner = (deviceId: string, spaceId: string, databasePath: string) => {
-      const database = new DesktopDatabase(databasePath)
-      const runtime = new SyncRuntimeRepository(database.connection)
-      const state = new SyncStateRepository(database.connection)
-      const secrets = new MemorySecretStore()
-      const keys = new DesktopSyncDeviceSigningKeyStore(secrets)
-      const authLedger = new DesktopAuthLedgerService(runtime, state)
-      const now = Date.now()
-      runtime.replaceDeviceIdentity({ deviceId, witnessId: `witness-${deviceId}`, createdAt: now, updatedAt: now })
-      const identity = new SyncIdentityRepository(database.connection)
-      const witness = new DesktopSyncRollbackWitnessStore(secrets, `pairing-${deviceId}`)
-      witness.replaceDevice(deviceId, `witness-${deviceId}`)
-      const runtimeCoordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
-      runtimeCoordinator.prepareSpace(1, spaceId, now)
+// 每台设备使用独立 SQLite、见证和真实监听器，授权初始状态与激活后的设备一致。
+const createOwner = (deviceId: string, spaceId: string, databasePath: string) => {
+  const database = new DesktopDatabase(databasePath)
+  const runtime = new SyncRuntimeRepository(database.connection)
+  const state = new SyncStateRepository(database.connection)
+  const secrets = new MemorySecretStore()
+  const keys = new DesktopSyncDeviceSigningKeyStore(secrets)
+  const authLedger = new DesktopAuthLedgerService(runtime, state)
+  const now = Date.now()
+  runtime.replaceDeviceIdentity({ deviceId, witnessId: `witness-${deviceId}`, createdAt: now, updatedAt: now })
+  const identity = new SyncIdentityRepository(database.connection)
+  const witness = new DesktopSyncRollbackWitnessStore(secrets, `pairing-${deviceId}`)
+  witness.replaceDevice(deviceId, `witness-${deviceId}`)
+  const runtimeCoordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+  runtimeCoordinator.prepareSpace(1, spaceId, now)
 
-      const publicKeySpkiBase64 = keys.publicKeySpkiBase64(deviceId)
-      state.registerPeer({ syncSpaceId: spaceId, deviceId, publicKeySpkiBase64, status: 'ACTIVE', authEpoch: 0, updatedAt: now })
-      const signer = new DesktopSyncOperationSigner(runtime, keys)
-      const root = signer.signAuth({
-        protocolVersion: 1,
-        authObjectId: 'pending',
-        syncSpaceId: spaceId,
-        authEpoch: 0,
-        authSequence: 0,
-        objectType: 'SPACE_ROOT',
-        authorDeviceId: deviceId,
-        ownerDeviceId: deviceId,
-        targetDeviceId: null,
-        previousEpochFinalAcceptedPrefixByActorLane: {},
-        revokeCutoffByActorLane: null,
-        payloadJson: JSON.stringify({ ownerPublicKeySpkiBase64: publicKeySpkiBase64, publicKeySpkiBase64, spaceRootPublicKey: publicKeySpkiBase64 }),
-        payloadHash: 'pending',
-        signingDigest: 'pending',
-        authorSignature: 'pending'
-      })
-      authLedger.append(spaceId, [root], now)
-      let listenerTlsPort = 0
-      const pairing = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1, () => listenerTlsPort)
-      const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, {} as any, pairing, undefined, { port: 0, host: '127.0.0.1' })
-      return { database, runtime, state, keys, authLedger, pairing, listener, getBootstrapPort: () => listener.bootstrapPort, setTlsPort: (port: number) => { listenerTlsPort = port } }
-    }
+  const publicKeySpkiBase64 = keys.publicKeySpkiBase64(deviceId)
+  state.registerPeer({ syncSpaceId: spaceId, deviceId, publicKeySpkiBase64, status: 'ACTIVE', authEpoch: 0, updatedAt: now })
+  const signer = new DesktopSyncOperationSigner(runtime, keys)
+  const root = signer.signAuth({
+    protocolVersion: 1,
+    authObjectId: 'pending',
+    syncSpaceId: spaceId,
+    authEpoch: 0,
+    authSequence: 0,
+    objectType: 'SPACE_ROOT',
+    authorDeviceId: deviceId,
+    ownerDeviceId: deviceId,
+    targetDeviceId: null,
+    previousEpochFinalAcceptedPrefixByActorLane: {},
+    revokeCutoffByActorLane: null,
+    payloadJson: JSON.stringify({ ownerPublicKeySpkiBase64: publicKeySpkiBase64, publicKeySpkiBase64, spaceRootPublicKey: publicKeySpkiBase64 }),
+    payloadHash: 'pending',
+    signingDigest: 'pending',
+    authorSignature: 'pending'
+  })
+  authLedger.append(spaceId, [root], now)
+  const accounts = new AccountRepository(database.connection, secrets)
+  const pairing: DesktopPairingCoordinator = createDesktopPairing({
+    runtime, state, keys, authLedger, signer, accountId: () => accounts.currentId(), listenerPort: () => listener.tlsPort
+  })
+  const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, {} as any, pairing, undefined, { port: 0, host: '127.0.0.1' })
+  accounts.onCurrentChanged(() => pairing.invalidate())
+  return { accounts, runtimeCoordinator, database, runtime, state, keys, pairing, listener, signer, authLedger }
+}
 
-    const initiator = createOwner('desktop-joining', 'space-local', initiatorDatabasePath)
-    const owner = createOwner('desktop-owner', 'space-target', ownerDatabasePath)
-    let initiatorStarted = false
-    let ownerStarted = false
-    let originalDatabasesClosed = false
+type PairingDevice = ReturnType<typeof createOwner>
+type Pair = { initiator: PairingDevice; owner: PairingDevice }
+
+/** 监听、后台轮询和数据库资源按归属释放；重开检查在原数据库关闭后执行。 */
+async function withDevices(action: (pair: Pair) => Promise<void>, afterClose?: (path: string) => void): Promise<void> {
+  const tempDir = mkdtempSync(join(tmpdir(), 'origread-r11-pairing-'))
+  try {
+    const path = join(tempDir, 'initiator.sqlite')
+    const initiator = createOwner('desktop-joining', 'space-local', path)
+    const owner = createOwner('desktop-owner', 'space-target', join(tempDir, 'owner.sqlite'))
     try {
-      const initiatorListen = await initiator.listener.listen()
-      initiator.setTlsPort(initiator.listener.tlsPort)
-      initiatorStarted = true
-      const ownerListen = await owner.listener.listen()
-      owner.setTlsPort(owner.listener.tlsPort)
-      ownerStarted = true
+      await initiator.listener.listen()
+      await owner.listener.listen()
+      await action({ initiator, owner })
+    } finally {
+      await Promise.all([initiator.pairing.stop(), owner.pairing.stop()])
+      await Promise.all([initiator.listener.close(), owner.listener.close()])
+      initiator.database.close()
+      owner.database.close()
+    }
+    afterClose?.(path)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+}
 
-      const cancelledByInitiator = await initiator.pairing.initiatePairing('127.0.0.1', owner.getBootstrapPort())
-      const cancelledByInitiatorPeer = owner.pairing.getSession(cancelledByInitiator.sessionId)
-      expect(cancelledByInitiatorPeer?.status).toBe('WAITING_CONFIRMATION')
-      await initiator.pairing.cancelSession(cancelledByInitiator.sessionId)
-      expect(initiator.pairing.getSession(cancelledByInitiator.sessionId)?.status).toBe('CANCELLED')
-      expect(cancelledByInitiatorPeer?.status).toBe('CANCELLED')
-      expect(cancelledByInitiatorPeer?.cancellationOrigin).toBe('PEER')
+/** 关闭重开后仍有真实 grant、端点及目标空间绑定。 */
+function checkReopened(initiatorDatabasePath: string): void {
+  const reopened = new DesktopDatabase(initiatorDatabasePath)
+  try {
+    const reopenedRuntime = new SyncRuntimeRepository(reopened.connection)
+    const reopenedState = new SyncStateRepository(reopened.connection)
+    expect(reopenedRuntime.findBinding(1)?.syncSpaceId).toBe('space-target')
+    expect(reopenedRuntime.listAuthObjects('space-target')).toHaveLength(2)
+    expect(computeActiveGrant(reopenedRuntime.listAuthObjects('space-target'), 'desktop-joining')).not.toBeNull()
+    expect(reopenedState.findTrustedDevice('space-target', 'desktop-owner')?.trustState).toBe('TRUSTED')
+    expect(reopenedState.listEndpoints('space-target').some((endpoint) => endpoint.endpointId === 'lan:desktop-owner' && endpoint.enabled)).toBe(true)
+  } finally {
+    reopened.close()
+  }
+}
 
-      const duplicateTimestamp = Date.now()
-      const duplicateReason = 'USER_CANCELLED'
-      const duplicatePayload = pairingCancelPayload(
-        cancelledByInitiator.sessionId,
-        'desktop-joining',
-        duplicateReason,
-        duplicateTimestamp,
-      )
-      const tlsClient = await SyncLanPeerTlsClient.connect(
-        `https://127.0.0.1:${owner.listener.tlsPort}`,
-        owner.keys.publicKeySpkiBase64('desktop-owner'),
-        'desktop-owner'
-      )
+/** 用真实签名请求独立控制“发起方先同意”和其本机是否已保存的顺序。 */
+async function signedConsent({ initiator, owner }: Pair) {
+  const session = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+  const { sessionId, syncSpaceId, sasCode } = session
+  const fields = { sessionId, syncSpaceId, sasCode, deviceId: 'desktop-joining', confirmed: true, timestamp: Date.now() }
+  const signature = initiator.keys.signBase64(fields.deviceId, pairingConfirmPayload(fields).toString('utf8'))
+  const request = { ...fields, signature }
+  expect((await owner.pairing.handleConfirmRequest(request)).status).toBe('WAITING_PEER')
+  return request
+}
+
+/** 用真实根密钥证明一次恢复，生成已验签的非零 epoch。 */
+function recoverOwner(owner: PairingDevice): void {
+  const space = 'space-target'
+  const device = 'desktop-owner'
+  const root = owner.runtime.listAuthObjects(space)[0]!
+  const authEpoch = root.authEpoch + 1
+  const recoveryProof = owner.keys.signBase64(device, ownerRecoverySigningMaterial(space, authEpoch, device, {}))
+  const publicKeySpkiBase64 = owner.keys.publicKeySpkiBase64(device)
+  const recovery = owner.signer.signAuth({
+    ...root, authEpoch, objectType: 'OWNER_RECOVERY', targetDeviceId: device,
+    payloadJson: JSON.stringify({ publicKeySpkiBase64, recoveryProof })
+  })
+  owner.authLedger.append(space, [recovery])
+}
+
+// 等真实轮询拿到加入方回执，不把本机写入授权当作双方完成。
+function waitForReceipt(owner: PairingDevice, sessionId: string): Promise<void> {
+  return new Promise(resolve => {
+    const stop = owner.pairing.onSessionUpdated(session => {
+      if (session.sessionId !== sessionId || session.status !== 'CONFIRMED') return
+      stop()
+      resolve()
+    })
+  })
+}
+
+// 同一安装切换独立本机账户，生成第二个受同一设备密钥签名的真实根。
+function secondSpace(peer: PairingDevice, previous: string, space: string): void {
+  const account = peer.accounts.add({ type: 'local' })
+  peer.runtimeCoordinator.prepareSpace(account.id, space)
+  const root = peer.runtime.listAuthObjects(previous)[0]!
+  const deviceId = root.authorDeviceId
+  peer.state.registerPeer({
+    syncSpaceId: space, deviceId, publicKeySpkiBase64: peer.keys.publicKeySpkiBase64(deviceId),
+    status: 'ACTIVE', authEpoch: root.authEpoch, updatedAt: Date.now()
+  })
+  peer.authLedger.append(space, [peer.signer.signAuth({ ...root, syncSpaceId: space })])
+}
+
+// 加入方先确认，两端都使用真实 TLS 和 AUTH。
+async function pairTwoDevices({ initiator, owner }: Pair): Promise<void> {
+  const { sessionId } = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+  expect((await initiator.pairing.confirmSession(sessionId)).status).toBe('WAITING_PEER')
+  expect((await owner.pairing.confirmSession(sessionId)).status).toBe('CONFIRMED')
+  expect(initiator.pairing.getSession(sessionId)?.status).toBe('CONFIRMED')
+}
+
+// 与正式撤销同样基于本空间 AUTH 头签出下一条记录。
+function revokeInSpace(owner: PairingDevice, space: string): void {
+  const head = owner.runtime.listAuthObjects(space).at(-1)!
+  owner.authLedger.append(space, [owner.signer.signAuth({
+    ...head, objectType: 'MEMBER_REVOKE', authSequence: (head.authSequence ?? 0) + 1,
+    targetDeviceId: 'desktop-joining', payloadJson: JSON.stringify({ targetDeviceId: 'desktop-joining' }),
+    revokeCutoffByActorLane: {}
+  })])
+}
+
+describe('Desktop R11 LAN Sync & Pairing', () => {
+  it('keeps legacy and scoped LAN endpoints, history and cursors independent after reopening', () =>
+    withDevices(async pair => {
+      const { initiator, owner } = pair
+      await pairTwoDevices(pair)
+      const legacy = 'lan:desktop-owner'
+      const initial = initiator.state.findEndpoint(legacy)
+      const history = new DesktopSyncRunHistory(initiator.database.connection)
+      const record = history.start({ syncSpaceId: 'space-target', endpointId: legacy, transport: 'LAN', remoteDeviceId: 'desktop-owner' })
+      history.succeed(record)
+      initiator.state.saveCursor(legacy, 'space-target', { serverEpoch: 'epoch', logOffset: 5, checkpointHash: 'cut' })
+      secondSpace(owner, 'space-target', 'space:b')
+      secondSpace(initiator, 'space-local', 'second-local')
+      await pairTwoDevices(pair)
+      expect(initiator.state.findEndpoint(legacy)).toEqual(initial)
+      const isolated = lanEndpointId(initiator.state, 'space:b', 'desktop-owner')
+      expect(isolated).not.toBe(legacy)
+      expect(lanDeviceId('space:b', isolated)).toBe('desktop-owner')
+      expect(() => lanDeviceId('space-target', isolated)).toThrow(/another Sync Space/)
+      revokeInSpace(owner, 'space:b')
+      expect(owner.state.findEndpoint('lan:desktop-joining')?.enabled).toBe(true)
+      expect(owner.state.findEndpoint(lanEndpointId(owner.state, 'space:b', 'desktop-joining'))?.enabled).toBe(false)
+    }, path => {
+      const database = new DesktopDatabase(path)
       try {
-        const duplicateCancel = await tlsClient.fetch(`https://127.0.0.1:${owner.listener.tlsPort}/v1/pairing/cancel`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: cancelledByInitiator.sessionId,
-            reason: duplicateReason,
-            deviceId: 'desktop-joining',
-            timestamp: duplicateTimestamp,
-            signature: initiator.keys.signBase64('desktop-joining', duplicatePayload.toString('utf8')),
-          }),
-        })
-        expect(duplicateCancel.status).toBe(204)
+        const state = new SyncStateRepository(database.connection)
+        const history = new DesktopSyncRunHistory(database.connection)
+        expect(history.list('space-target')[0]?.endpointId).toBe('lan:desktop-owner')
+        expect(state.readCursor('lan:desktop-owner', 'space-target')?.logOffset).toBe(5)
+        const isolated = lanEndpointId(state, 'space:b', 'desktop-owner')
+        expect(state.findEndpoint(isolated)?.syncSpaceId).toBe('space:b')
+        state.deleteEndpoint('lan:desktop-owner')
+        expect(lanEndpointId(state, 'space:b', 'desktop-owner')).toBe(isolated)
       } finally {
-        tlsClient.close()
+        database.close()
       }
-      const cancelledConfirm = await initiator.pairing.confirmSession(cancelledByInitiator.sessionId)
-      expect(cancelledConfirm.status).toBe('CANCELLED')
+    }))
+
+  it('keeps the owner waiting when the joining account cannot import AUTH', () =>
+    withDevices(async ({ owner, initiator }) => {
+      const second = initiator.accounts.add({ type: 'local' })
+      initiator.runtimeCoordinator.prepareSpace(second.id, 'space-target')
+      initiator.accounts.switchTo(1)
+      const { sessionId } = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+      await owner.pairing.confirmSession(sessionId)
+      const states: string[] = []
+      owner.pairing.onSessionUpdated(session => states.push(session.status))
+      await expect(initiator.pairing.confirmSession(sessionId)).rejects.toThrow(/PAIRING_SPACE_ALREADY_BOUND/)
+      expect(states).not.toContain('CONFIRMED')
+      expect(owner.pairing.getSession(sessionId)?.status).toBe('WAITING_PEER')
+      expect(owner.runtime.listAuthObjects('space-target')).toHaveLength(2)
+    }))
+
+  it('separates an owner grant from peer acceptance and signs replay without a second grant', () =>
+    withDevices(async pair => {
+      const { owner, initiator } = pair
+      const request = await signedConsent(pair)
+      const { sessionId, syncSpaceId } = request
+      const states: string[] = []
+      owner.pairing.onSessionUpdated(current => states.push(current.status))
+      expect((await owner.pairing.confirmSession(sessionId)).status).toBe('WAITING_PEER')
+      expect(states).not.toContain('CONFIRMED')
+      const first = owner.state.findTrustedDevice(syncSpaceId, 'desktop-joining')
+      expect(first?.trustState).toBe('TRUSTED')
+      expect((await owner.pairing.handleConfirmRequest(request)).status).toBe('CONFIRMED')
+      expect(owner.pairing.getSession(sessionId)?.status).toBe('WAITING_PEER')
+      expect((await initiator.pairing.confirmSession(sessionId)).status).toBe('CONFIRMED')
+      expect((await owner.pairing.confirmSession(sessionId)).status).toBe('CONFIRMED')
+      expect(owner.state.findTrustedDevice(syncSpaceId, 'desktop-joining')).toEqual(first)
+      expect(owner.runtime.listAuthObjects(syncSpaceId)).toHaveLength(2)
+    }))
+
+  it.each(['REJECTED', 'EXPIRED'])('does not publish success when the peer returns %s after an owner grant', status =>
+    withDevices(async pair => {
+      const { initiator, owner } = pair
+      const request = await signedConsent(pair)
+      if (status === 'EXPIRED') initiator.pairing.invalidate()
+      else {
+        const fields = { ...request, deviceId: 'desktop-owner', confirmed: false }
+        const signature = owner.keys.signBase64(fields.deviceId, pairingConfirmPayload(fields).toString('utf8'))
+        await initiator.pairing.handleConfirmRequest({ ...fields, signature })
+      }
+      const states: string[] = []
+      owner.pairing.onSessionUpdated(current => states.push(current.status))
+      const result = await owner.pairing.confirmSession(request.sessionId)
+      expect(states).not.toContain('CONFIRMED')
+      expect(result.status).toBe(status)
+      expect(result.failureMessage).toContain('本机已授权')
+      expect(owner.runtime.listAuthObjects(request.syncSpaceId)).toHaveLength(2)
+    }))
+
+  it('reopens paired trust and the peer cache at the verified recovery epoch', () =>
+    withDevices(async ({ initiator, owner }) => {
+      recoverOwner(owner)
+      const { sessionId } = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+      await owner.pairing.confirmSession(sessionId)
+      expect((await initiator.pairing.confirmSession(sessionId)).status).toBe('CONFIRMED')
+      expect(owner.state.findTrustedDevice('space-target', 'desktop-joining')?.authEpoch).toBe(1)
+      expect(owner.state.findPeer('space-target', 'desktop-joining')?.authEpoch).toBe(1)
+    }, path => {
+      const db = new DesktopDatabase(path)
+      try {
+        const state = new SyncStateRepository(db.connection)
+        expect(state.findTrustedDevice('space-target', 'desktop-owner')?.authEpoch).toBe(1)
+        expect(state.findPeer('space-target', 'desktop-owner')?.authEpoch).toBe(1)
+      } finally {
+        db.close()
+      }
+    }))
+
+  it('authenticates repeated cancellation without reviving the session', () => withDevices(async ({ initiator, owner }) => {
+    const cancelledByInitiator = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+    const cancelledByInitiatorPeer = owner.pairing.getSession(cancelledByInitiator.sessionId)
+    expect(cancelledByInitiatorPeer?.status).toBe('WAITING_CONFIRMATION')
+    await initiator.pairing.cancelSession(cancelledByInitiator.sessionId)
+    expect(initiator.pairing.getSession(cancelledByInitiator.sessionId)?.status).toBe('CANCELLED')
+    expect(owner.pairing.getSession(cancelledByInitiator.sessionId)?.status).toBe('CANCELLED')
+    expect(owner.pairing.getSession(cancelledByInitiator.sessionId)?.cancellationOrigin).toBe('PEER')
+
+    const duplicateTimestamp = Date.now()
+    const duplicateReason = 'USER_CANCELLED'
+    const duplicatePayload = pairingCancelPayload({
+      sessionId: cancelledByInitiator.sessionId, deviceId: 'desktop-joining',
+      reason: duplicateReason, timestamp: duplicateTimestamp
+    })
+    const tlsClient = await SyncLanPeerTlsClient.connect(
+      `https://127.0.0.1:${owner.listener.tlsPort}`,
+      owner.keys.publicKeySpkiBase64('desktop-owner'),
+      'desktop-owner'
+    )
+    try {
+      const duplicateCancel = await tlsClient.fetch(`https://127.0.0.1:${owner.listener.tlsPort}/v1/pairing/cancel`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: cancelledByInitiator.sessionId,
+          reason: duplicateReason,
+          deviceId: 'desktop-joining',
+          timestamp: duplicateTimestamp,
+          signature: initiator.keys.signBase64('desktop-joining', duplicatePayload.toString('utf8')),
+        }),
+      })
+      expect(duplicateCancel.status).toBe(204)
+    } finally {
+      tlsClient.close()
+    }
+    const cancelledConfirm = await initiator.pairing.confirmSession(cancelledByInitiator.sessionId)
+    expect(cancelledConfirm.status).toBe('CANCELLED')
+    expect(initiator.state.listTrustedDevices('space-target')).toHaveLength(0)
+  }))
+
+  it('allows simultaneous cancellation from both roles', () => withDevices(async ({ initiator, owner }) => {
+    const cancelledSimultaneously = await owner.pairing.initiatePairing('127.0.0.1', initiator.listener.bootstrapPort)
+    const initiatorSimultaneousPeer = initiator.pairing.getSession(cancelledSimultaneously.sessionId)
+    expect(initiatorSimultaneousPeer?.status).toBe('WAITING_CONFIRMATION')
+    await Promise.all([
+      owner.pairing.cancelSession(cancelledSimultaneously.sessionId),
+      initiator.pairing.cancelSession(cancelledSimultaneously.sessionId),
+    ])
+    expect(owner.pairing.getSession(cancelledSimultaneously.sessionId)?.status).toBe('CANCELLED')
+    expect(initiator.pairing.getSession(cancelledSimultaneously.sessionId)?.status).toBe('CANCELLED')
+  }))
+
+  it.each(['owner', 'joiner'])('pairs over real listeners and persists exactly one grant: %s first', first =>
+    withDevices(async ({ owner, initiator }) => {
+      const { sessionId } = await initiator.pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+      expect(owner.pairing.getSession(sessionId)?.syncSpaceId).toBe('space-target')
       expect(initiator.state.listTrustedDevices('space-target')).toHaveLength(0)
-
-      const cancelledSimultaneously = await owner.pairing.initiatePairing('127.0.0.1', initiator.getBootstrapPort())
-      const initiatorSimultaneousPeer = initiator.pairing.getSession(cancelledSimultaneously.sessionId)
-      expect(initiatorSimultaneousPeer?.status).toBe('WAITING_CONFIRMATION')
-      await Promise.all([
-        owner.pairing.cancelSession(cancelledSimultaneously.sessionId),
-        initiator.pairing.cancelSession(cancelledSimultaneously.sessionId),
-      ])
-      expect(owner.pairing.getSession(cancelledSimultaneously.sessionId)?.status).toBe('CANCELLED')
-      expect(initiatorSimultaneousPeer?.status).toBe('CANCELLED')
-
-      const initiatingSession = await initiator.pairing.initiatePairing('127.0.0.1', owner.getBootstrapPort())
-      const ownerSession = owner.pairing.getSession(initiatingSession.sessionId)
-      expect(ownerSession?.syncSpaceId).toBe('space-target')
-      expect(initiator.state.listTrustedDevices('space-target')).toHaveLength(0)
-
-      const ownerWaiting = await owner.pairing.confirmSession(initiatingSession.sessionId)
-      expect(ownerWaiting.status).toBe('WAITING_PEER')
-      const joined = await initiator.pairing.confirmSession(initiatingSession.sessionId)
-
+      const [earlier, later] = first === 'owner' ? [owner, initiator] as const : [initiator, owner] as const
+      expect((await earlier.pairing.confirmSession(sessionId)).status).toBe('WAITING_PEER')
+      const completed = waitForReceipt(owner, sessionId)
+      const joined = await later.pairing.confirmSession(sessionId)
+      await completed
+      expect(earlier.pairing.getSession(sessionId)?.status).toBe('CONFIRMED')
       expect(joined.status).toBe('CONFIRMED')
       expect(initiator.runtime.findBinding(1)?.syncSpaceId).toBe('space-target')
       expect(initiator.runtime.listAuthObjects('space-target').map((object) => object.objectType)).toEqual(['SPACE_ROOT', 'MEMBER_GRANT'])
@@ -147,37 +361,49 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       expect(owner.state.findTrustedDevice('space-target', 'desktop-joining')?.trustState).toBe('TRUSTED')
       expect(owner.runtime.findActiveGrant('space-target', 'desktop-joining')).not.toBeNull()
       expect(initiator.state.listEndpoints('space-target').some((endpoint) => endpoint.endpointId === 'lan:desktop-owner' && endpoint.enabled)).toBe(true)
-
-      await owner.listener.close()
-      ownerStarted = false
-      await initiator.listener.close()
-      initiatorStarted = false
-      owner.database.close()
-      initiator.database.close()
-      originalDatabasesClosed = true
-
-      const reopened = new DesktopDatabase(initiatorDatabasePath)
-      try {
-        const reopenedRuntime = new SyncRuntimeRepository(reopened.connection)
-        const reopenedState = new SyncStateRepository(reopened.connection)
-        expect(reopenedRuntime.findBinding(1)?.syncSpaceId).toBe('space-target')
-        expect(reopenedRuntime.listAuthObjects('space-target')).toHaveLength(2)
-        expect(computeActiveGrant(reopenedRuntime.listAuthObjects('space-target'), 'desktop-joining')).not.toBeNull()
-        expect(reopenedState.findTrustedDevice('space-target', 'desktop-owner')?.trustState).toBe('TRUSTED')
-        expect(reopenedState.listEndpoints('space-target').some((endpoint) => endpoint.endpointId === 'lan:desktop-owner' && endpoint.enabled)).toBe(true)
-      } finally {
-        reopened.close()
+      // 模拟已成功授权但确认回包丢失，两个方向的合法重放均须可验签，且不重写信任。
+      for (const [peer, local, localId, peerId] of [
+        [owner, initiator, 'desktop-joining', 'desktop-owner'],
+        [initiator, owner, 'desktop-owner', 'desktop-joining']
+      ] as const) {
+        const { sessionId, syncSpaceId, sasCode } = joined
+        const before = peer.state.findTrustedDevice(syncSpaceId, localId)
+        const fields = { sessionId, syncSpaceId, sasCode, deviceId: localId, confirmed: true, timestamp: Date.now() }
+        const signature = local.keys.signBase64(localId, pairingConfirmPayload(fields).toString('utf8'))
+        const receipt = await peer.pairing.handleConfirmRequest({ ...fields, signature })
+        expect(receipt.status).toBe('CONFIRMED')
+        const payload = pairingConfirmResponsePayload(sessionId, receipt.status, receipt.timestamp!)
+        expect(verifyWithSpkiKey(peer.keys.publicKeySpkiBase64(peerId), payload, receipt.signature!)).toBe(true)
+        expect(peer.state.findTrustedDevice(syncSpaceId, localId)).toEqual(before)
+        expect(peer.runtime.listAuthObjects(syncSpaceId)).toHaveLength(2)
       }
-    } finally {
-      if (ownerStarted) await owner.listener.close()
-      if (initiatorStarted) await initiator.listener.close()
-      if (!originalDatabasesClosed) {
-        owner.database.close()
-        initiator.database.close()
-      }
-      rmSync(tempDir, { recursive: true, force: true })
-    }
-  })
+    }, checkReopened))
+
+  it.each(['switch', 'delete'])('does not adopt the target Space after a late confirmation: %s', change =>
+    withDevices(async ({ owner, initiator }) => {
+      const { accounts, runtime, runtimeCoordinator, pairing } = initiator
+      const other = accounts.add({ type: 'local' })
+      runtimeCoordinator.prepareSpace(other.id, 'space-b')
+      accounts.switchTo(1)
+      const before = runtime.findBinding(other.id)
+      const { sessionId } = await pairing.initiatePairing('127.0.0.1', owner.listener.bootstrapPort)
+      await owner.pairing.confirmSession(sessionId)
+      // OWNER 已提交但尚未发出回执，此时切换或删除发起账户。
+      const unsubscribe = owner.pairing.onSessionUpdated(session => {
+        if (!session.ownerGrantCommitted) return
+        unsubscribe()
+        if (change === 'switch') accounts.switchTo(other.id)
+        else runtimeCoordinator.detachLocalAccount(1, () => accounts.delete(1))
+      })
+      await expect(pairing.confirmSession(sessionId)).rejects.toThrow()
+      expect(owner.pairing.getSession(sessionId)?.status).toBe('WAITING_PEER')
+      expect(accounts.currentId()).toBe(other.id)
+      expect(runtime.findBinding(other.id)).toEqual(before)
+      expect(runtime.findBindingBySpace('space-target')).toBeNull()
+      expect(initiator.state.listTrustedDevices('space-target')).toEqual([])
+      expect(runtime.listAuthObjects('space-target')).toEqual([])
+      expect(pairing.listSessions()).toEqual([])
+    }))
 
   it('durable trust persistence stores, lists, and updates trusted devices', () => {
     const database = new DesktopDatabase(':memory:')
@@ -219,13 +445,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     const secretStore = new MemorySecretStore()
     const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
     const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing = new DesktopPairingCoordinator(
-      runtime,
-      state,
-      keys,
-      authLedger,
-      () => 1
-    )
+    const pairing: DesktopPairingCoordinator = createDesktopPairing({
+      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
+      accountId: () => 1, listenerPort: () => listener.tlsPort
+    })
     runtime.replaceDeviceIdentity({
       deviceId: 'desk-listener-test',
       witnessId: 'witness-listener-test',
@@ -282,7 +505,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     const secretStore = new MemorySecretStore()
     const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
     const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
+    const pairing: DesktopPairingCoordinator = createDesktopPairing({
+      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
+      accountId: () => 1, listenerPort: () => listener.tlsPort
+    })
     runtime.replaceDeviceIdentity({
       deviceId: 'desk-null-test',
       witnessId: 'witness-null-test',
@@ -329,7 +555,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     const secretStore = new MemorySecretStore()
     const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
     const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
+    const pairing: DesktopPairingCoordinator = createDesktopPairing({
+      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
+      accountId: () => 1, listenerPort: () => listener.tlsPort
+    })
 
     const listener = new DesktopSyncLanListener(
       runtime,
@@ -358,7 +587,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     const secretStore = new MemorySecretStore()
     const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
     const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
+    const pairing: DesktopPairingCoordinator = createDesktopPairing({
+      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
+      accountId: () => 1, listenerPort: () => listener.tlsPort
+    })
 
     // 初始化设备身份
     runtime.replaceDeviceIdentity({

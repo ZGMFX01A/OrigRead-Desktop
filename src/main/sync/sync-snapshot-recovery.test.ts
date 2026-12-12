@@ -6,6 +6,8 @@ import { negotiate, SessionScope } from './sync-session-scope'
 import { SyncPagedSessionSnapshots } from './sync-paged-session-snapshots'
 import { handlePagedSnapshotRoute } from './sync-paged-snapshot-routes'
 import { SyncPagedSnapshotTransfer } from './sync-paged-snapshot-transfer'
+import { createWorkerSnapshotTransfer, publishReceivedSnapshotInWorker } from './sync-snapshot-publication-executor'
+import { withSnapshotCancellation } from './sync-snapshot-execution'
 import { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
 import { SyncMemoryHub } from './sync-memory-session'
 import { snapshotInstallRuntime } from './sync-snapshot-install-runtime'
@@ -40,14 +42,20 @@ import { openSnapshotControlDatabase } from './sync-snapshot-control-database'
 import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { SyncSnapshotJobs } from './sync-snapshot-jobs'
 import { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
+import { SyncSnapshotSourcePool } from './sync-snapshot-source-pool'
+import { canonicalJsonValue, sha256Hex } from './sync-operation-canonicalizer'
+import { SNAPSHOT_INDEX_VERSION } from './sync-snapshot-validation-cache'
 import { SyncStateRepository } from './sync-state-repository'
 
 /** 在项目所在卷生成独立入口，真实 Worker 使用当前源码及项目的原生依赖，不读取旧 out。 */
 const directory = mkdtempSync(join(process.cwd(), '.snapshot-recovery-'))
 /** 与正式构建一样，安装器以独立 ESM Worker 启动。 */
 const worker = join(directory, 'sync-snapshot-install-worker.mjs')
+/** 接收与恢复必须共用真实发布入口，不能回落到测试线程同步重建。 */
+const publicationWorkerUrl = pathToFileURL(join(directory, 'sync-snapshot-publication-worker.mjs'))
 beforeAll(async () => {
-  await build({ entryPoints: ['src/main/sync/sync-snapshot-install-worker.ts', 'src/main/sync/sync-snapshot-merge-worker.ts'],
+  await build({ entryPoints: ['src/main/sync/sync-snapshot-install-worker.ts', 'src/main/sync/sync-snapshot-merge-worker.ts',
+    'src/main/sync/sync-snapshot-publication-worker.ts'],
     bundle: true, format: 'esm', platform: 'node', packages: 'external', outdir: directory, outExtension: { '.js': '.mjs' } })
 })
 afterAll(() => rmSync(directory, { recursive: true }))
@@ -93,22 +101,24 @@ function fixture(seed?: { database: DatabaseSync; keys: DesktopSyncDeviceSigning
 type Fixture = ReturnType<typeof fixture>
 
 /** 使用原生写页器和账户真实 AUTH 生成两个可区分的固定根。 */
-function signedView(f: Fixture, id: string, options: { observation?: string; library?: boolean } = {}): SyncPagedSnapshotManifest {
+function signedView(f: Fixture, id: string, options: {
+  observation?: string; library?: boolean; policy?: string; prefix?: Record<string, number>; now?: number
+} = {}): SyncPagedSnapshotManifest {
   const { runtime, keys, store, cut } = f
   const authorDeviceId = runtime.findDeviceIdentity()!.deviceId
-  const now = Date.now()
+  const now = options.now ?? Date.now()
   store.beginCapture({ snapshotBundleId: id, syncSpaceId: cut.syncSpaceId, now })
   const writer = new SyncSnapshotPageWriter({ snapshotBundleId: id, storage: store })
   for (const item of runtime.listAuthObjects(cut.syncSpaceId)) writer.append({ lane: 'AUTH', kind: 'AUTH_OBJECT', value: { ...item } })
   const observation = { genesisBaselineId: options.observation ?? cut.genesisBaselineId }
   writer.append({ lane: 'CORE_META', kind: 'GENESIS', value: observation })
   if (options.library) writer.append({ lane: 'LIBRARY', kind: 'GENESIS', value: observation })
-  const coverage = { AUTH: {}, CORE_META: {}, ...(options.library ? { LIBRARY: {} } : {}) }
-  const lanes = writer.finish(Object.fromEntries(Object.keys(coverage).map(lane => [lane, encodeGenesisFrontiers({ [lane]: {} })])))
+  const coverage = { AUTH: {}, CORE_META: options.prefix ?? {}, ...(options.library ? { LIBRARY: {} } : {}) }
+  const lanes = writer.finish(Object.fromEntries(Object.entries(coverage).map(([lane, actors]) => [lane, encodeGenesisFrontiers({ [lane]: actors })])))
   const input: SyncPagedSnapshotManifest = {
     formatVersion: PAGED_SNAPSHOT_FORMAT, snapshotBundleId: id, sourceSnapshotBundleId: cut.snapshotBundleId,
     syncSpaceId: cut.syncSpaceId, snapshotClass: 'WORKING', genesisBaselineId: cut.genesisBaselineId,
-    crossDbCutId: cut.crossDbCutId, policyHash: 'policy', capturedAt: now, lanes, coverage,
+    crossDbCutId: cut.crossDbCutId, policyHash: options.policy ?? 'policy', capturedAt: now, lanes, coverage,
     requiredCoreShardIds: ['AUTH', 'CORE_META'], authStabilityCheckpoint: null, coverageCommitment: null,
     authorDeviceId, rootHash: '', authorSignature: ''
   }
@@ -321,7 +331,13 @@ async function previewFor(sender: Fixture, jobs: SyncSnapshotJobs, library = fal
   sender.genesis.snapshotOwners = jobs.spaceOwner
   sender.installer.snapshotJobs = jobs
   const local = signedView(sender, 'local', { library })
-  const target = signedView(sender, 'remote', { observation: 'remote-genesis', library })
+  const origin = fixture(sender)
+  const target = signedView(origin, 'remote', { observation: 'remote-genesis', library })
+  try {
+    // 从独立 SQLite 页库拉取原始目标；安装完成时它仍有双向正文交付义务。
+    const { session } = link(origin, sender, target)
+    await new SyncPagedSnapshotTransfer(sender.store).receive({ manifest: target, session, authorize: vi.fn(), now: Date.now() })
+  } finally { origin.db.close() }
   const lanes = new Set(local.lanes.map(lane => lane.replicationLaneId))
   const session = { space: 'space', account: 1, peer: 'phone', lanes }
   const preview = await sender.genesis.mergePagedRecoveryAsync({ localBundleId: local.snapshotBundleId, target, session, now: Date.now() })
@@ -338,6 +354,8 @@ async function assertBodyRecovery(next: Awaited<ReturnType<typeof reconnect>>, s
   scan.mockImplementationOnce(() => { throw new Error('body-index-interrupted') })
   await expect(next.snapshots.flushLazyBlobs()).rejects.toThrow('body-index-interrupted')
   expect(pendingDeliveries(sender, input.session)).toMatchObject([{ published: true }])
+  expect(reservations(sender, input.target.snapshotBundleId)).toEqual({ staged: 1, working: 1 })
+  expect(reservations(sender, input.preview.snapshotBundleId)).toEqual({ staged: 0, working: 1 })
   scan.mockClear()
   await next.snapshots.flushLazyBlobs()
   expect(scan.mock.calls.map(([view]) => view.snapshotBundleId)).toEqual([input.preview.snapshotBundleId, input.target.snapshotBundleId])
@@ -415,6 +433,8 @@ describe('合并预览与交付分别恢复', () => {
         expect(pendingDeliveries(sender, session)).toEqual([])
         expect(connection.commit).toHaveBeenCalledTimes(1)
         expect(connection.commit).toHaveBeenCalledWith(preview.snapshotBundleId)
+        expect(reservations(sender, target.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
+        expect(reservations(sender, preview.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
         for (const site of [sender, receiver]) {
           expect(site.runtime.observedGenesisBaselinesByLane('space').CORE_META)
             .toEqual(expect.arrayContaining([sender.cut.genesisBaselineId, 'remote-genesis']))
@@ -445,14 +465,14 @@ describe('旧版无控制行断点', () => {
         baselineReady: false, previous, now })
       accounts.delete(old.id)
       writePagedInstallJournal(f.database, { manifest, baselineReady: false, previous, now })
-      const isolated = isolateInterruptedInstalls(f.runtime, jobs)
+      const isolated = isolateInterruptedInstalls(f.runtime, jobs, f.store)
       expect(isolated).toEqual({ spaces: new Set(['space']), unbound: new Set([gone]) })
       expect(jobs.isInstalling(gone)).toBe(false)
       expect(jobs.isInstalling('space')).toBe(true)
       expect(() => f.database.prepare('SELECT * FROM llm_messages').all()).toThrow('SYNC_INSTALLING_RETRYABLE')
       await resumePagedInstall({ ...f, jobs }, { space: 'space', now })
       expect(jobs.isInstalling()).toBe(false)
-      expect(isolateInterruptedInstalls(f.runtime, jobs)).toEqual({ spaces: new Set(), unbound: new Set([gone]) })
+      expect(isolateInterruptedInstalls(f.runtime, jobs, f.store)).toEqual({ spaces: new Set(), unbound: new Set([gone]) })
       expect(f.runtime.findBinding(1)?.syncSpaceId).toBe('space')
     } finally { await jobs.close(); f.db.close() }
   })
@@ -463,7 +483,7 @@ describe('旧版无控制行断点', () => {
     const jobs = f.open()
     try {
       writePagedInstallJournal(f.database, { manifest, baselineReady, previous: emptySyncCoverageVector(), now: Date.now() })
-      expect(isolateInterruptedInstalls(f.runtime, jobs)).toEqual({ spaces: new Set(['space']), unbound: new Set() })
+      expect(isolateInterruptedInstalls(f.runtime, jobs, f.store)).toEqual({ spaces: new Set(['space']), unbound: new Set() })
       expect(() => f.database.prepare('SELECT * FROM llm_messages').all()).toThrow('SYNC_INSTALLING_RETRYABLE')
       await resumePagedInstall({ ...f, jobs }, { space: 'space', now: Date.now() })
       expect(jobs.status({ space: 'space', peer: 'local:1', manifest }).state).toBe('COMPLETED')
@@ -478,10 +498,349 @@ describe('旧版无控制行断点', () => {
     try {
       writePagedInstallJournal(f.database, { manifest, baselineReady: false, previous: emptySyncCoverageVector(), now: Date.now() })
       f.database.prepare('DELETE FROM sync_snapshot_bundle WHERE snapshot_bundle_id=?').run(manifest.sourceSnapshotBundleId)
-      isolateInterruptedInstalls(f.runtime, jobs)
+      isolateInterruptedInstalls(f.runtime, jobs, f.store)
       await expect(resumePagedInstall({ ...f, jobs }, { space: 'space', now: Date.now() })).rejects.toThrow('original transport source missing')
       expect(jobs.isInstalling()).toBe(true)
       expect(jobs.pending('space')).toBeNull()
+    } finally { await jobs.close(); f.db.close() }
+  })
+})
+
+/** 超过单来源同时暂存的 16 个清单，不能靠增大上限才能连续接收。 */
+const RECEIVED_ROOTS = 17
+/** 由测试时钟跨过 LAN 续传窗口，不修改正式保留时长。 */
+const TWO_DAYS = 2 * 24 * 60 * 60 * 1000
+/** 跨过 SQLite 溢出页，释放后可由 freelist_count 直接观测。 */
+const ORPHAN_BYTES = 256 * 1024
+
+/** 复现旧版已删完链接、尚未收走来源的现场，另一个来源仍有两条真实持久链接。 */
+function prepareSourcePool(f: Fixture) {
+  const pool = new SyncSnapshotSourcePool(f.database)
+  // 为两个来源保存真实签名字节，重开后按池键复核完整内容。
+  const encode = (payloadJson: string) => {
+    const authorDeviceId = f.runtime.findDeviceIdentity()!.deviceId
+    const encoded = canonicalJsonValue({ payloadJson, authorDeviceId, authorSignature: f.keys.signBase64(authorDeviceId, payloadJson) })
+    return { key: sha256Hex(encoded), encoded }
+  }
+  const retained = encode('{"value":true}')
+  const orphan = encode(JSON.stringify({ value: 'x'.repeat(ORPHAN_BYTES) }))
+  f.runtime.writeTransaction(() => {
+    for (const bundle of ['consumer-a', 'consumer-b']) {
+      const record = { kind: 'FIELD_VERSION' as const, key: 'article:title', value: {} }
+      pool.persist(pool.prepareCanonical({ bundle, lane: 'ARTICLE_STATE', record }, retained))
+    }
+    f.database.prepare('INSERT INTO sync_snapshot_source VALUES(?,?)').run(orphan.key, orphan.encoded)
+  })
+  return retained
+}
+
+/** 同时检查文件库真实工作预算与接收名额，不能只释放其中一个。 */
+function reservations(f: Fixture, bundle: string) {
+  return f.database.prepare(`SELECT
+    (SELECT count(*) FROM sync_snapshot_reservation WHERE bundle_id=?) AS staged,
+    (SELECT count(*) FROM sync_snapshot_resource_budget WHERE bundle=?) AS working`).get(bundle, bundle)
+}
+
+/** 使用真实分页接收和业务校验；目标未包含陌生 Genesis 时也必须消费完下载队列。 */
+async function download(origin: Fixture, receiver: Fixture, manifest: SyncPagedSnapshotManifest) {
+  const { snapshots } = await reconnect(receiver, link(origin, receiver, manifest))
+  try {
+    expect(await snapshots.latest(new Set(['AUTH', 'CORE_META']))).toEqual(manifest)
+    await snapshots.flushLazyBlobs()
+  } finally { snapshots.close() }
+}
+
+describe('分页工作集与安装证据退役', () => {
+  it('已退役的本机目录拒绝相同 ID 的其他签名根，原始签名页仍可重新接收', async () => {
+    const origin = fixture()
+    const changed = fixture(origin)
+    const receiver = fixture(origin)
+    try {
+      const now = Date.now()
+      const previous = signedView(origin, 'fixed', { observation: 'observed', now })
+      const next = signedView(origin, 'successor', { observation: 'observed', now: now + 1 })
+      const other = signedView(changed, 'fixed', { observation: 'not-observed', now })
+      const cut = receiver.runtime.findSnapshotBundle(receiver.cut.snapshotBundleId)!
+      for (const view of [previous, next]) {
+        await download(origin, receiver, view)
+        receiver.runtime.upsertSnapshotBundle({ ...cut, snapshotBundleId: view.snapshotBundleId, policyHash: view.policyHash,
+          rootHash: view.rootHash, capturedAt: view.capturedAt, createdAt: view.capturedAt })
+      }
+      expect(receiver.store.lifecycle.collect({ space: 'space', now: now + TWO_DAYS, protected: new Set() })).toBe(1)
+      expect(receiver.store.find('fixed')).toBeNull()
+      await expect(download(changed, receiver, other)).rejects.toThrow('SNAPSHOT_CONFLICT')
+      expect(receiver.store.find('fixed')).toBeNull()
+      expect(reservations(receiver, 'fixed')).toEqual({ staged: 0, working: 0 })
+      await download(origin, receiver, previous)
+      expect(receiver.store.reusable(previous)).toBe(true)
+      expect(receiver.runtime.observedGenesisBaselinesByLane('space').CORE_META).not.toContain('not-observed')
+    } finally { receiver.db.close(); changed.db.close(); origin.db.close() }
+  })
+
+  it.each([true, false])('原合并输入升级中断，从冷启动入口恢复且只解除升级本身取得的预算：%s', async temporary => {
+    const f = fixture()
+    const manifest = signedView(f, 'upgrade')
+    const pair = { local: manifest, target: signedView(f, 'remote') }
+    const session = { space: 'space', account: 1, peer: 'phone', lanes: new Set(['AUTH', 'CORE_META']) }
+    const first = f.open()
+    try {
+      if (temporary) f.store.lifecycle.completed('upgrade')
+      const identity = claimMergeInputs({ ...f, owners: first.spaceOwner }, session, pair)
+      first.spaceOwner.claim({ space: session.space, identity, phase: 'MERGE' })
+      f.database.prepare('UPDATE sync_snapshot_index_receipt SET index_version=? WHERE bundle=?')
+        .run(SNAPSHOT_INDEX_VERSION - 1, 'upgrade')
+      f.database.exec(`CREATE TEMP TRIGGER pause_upgrade BEFORE INSERT ON sync_snapshot_batch_progress
+        WHEN NEW.phase LIKE 'index:v2:%' BEGIN SELECT RAISE(ABORT,'stop-upgrade'); END`)
+      const cold = new SyncPagedSnapshotStore(f.database)
+      expect(() => cold.verifyAndPublish(manifest, Date.now())).toThrow('stop-upgrade')
+      expect(cold.find('upgrade')?.state).toBe('INDEXING')
+      expect(reservations(f, 'upgrade')).toEqual({ staged: 0, working: 1 })
+    } finally { await first.close(); f.db.close() }
+    const reopened = new DesktopDatabase(f.path)
+    const jobs = f.open()
+    try {
+      const store = new SyncPagedSnapshotStore(reopened.connection)
+      const runtime = new SyncRuntimeRepository(reopened.connection)
+      const sources = { runtime, jobs, store, publicationWorkerUrl, policy: new SyncLocalLanePolicy(reopened.connection),
+        state: new SyncStateRepository(reopened.connection) }
+      const owners = jobs.spaceOwner
+      expect(() => pausedMerge({ runtime, store, owners }, session)).toThrow('missing merge input')
+      const interrupted = isolateInterruptedInstalls(runtime, jobs, store)
+      expect(interrupted.spaces).toEqual(new Set([session.space]))
+      const replace = reopened.connection.prepare('UPDATE sync_paged_snapshot SET manifest_json=? WHERE snapshot_bundle_id=?')
+      const original = store.find('upgrade')!.manifestJson
+      replace.run(canonicalJsonValue({ ...manifest, authorSignature: '' }), 'upgrade')
+      await expect(resumePagedInstall(sources, { space: session.space, now: Date.now() })).rejects.toThrow('signature mismatch')
+      expect(store.find('upgrade')?.state).toBe('INDEXING')
+      replace.run(original, 'upgrade')
+      const inline = vi.spyOn(store, 'verifyAndPublish')
+      for (const space of interrupted.spaces) await resumePagedInstall(sources, { space, now: Date.now() })
+      expect(inline).not.toHaveBeenCalled()
+      expect(pausedMerge({ runtime, store, owners }, session)).toEqual(pair)
+      expect(store.reusable(manifest)).toBe(true)
+      expect(store.lifecycle.budget.reserved('upgrade')).toBe(!temporary)
+      expect(isolateInterruptedInstalls(runtime, jobs, store).spaces.size).toBe(0)
+    } finally { await jobs.close(); reopened.close() }
+  })
+
+  it('接收与恢复从不同连接加入同一发布，Worker 失败原样传播，退出后才允许接管', async () => {
+    const f = fixture()
+    const manifest = signedView(f, 'shared')
+    const observer = new DesktopDatabase(f.path)
+    const jobs = f.open()
+    try {
+      const database = observer.connection
+      const store = new SyncPagedSnapshotStore(database)
+      const sources = { runtime: new SyncRuntimeRepository(database), jobs, store, publicationWorkerUrl,
+        policy: new SyncLocalLanePolicy(database), state: new SyncStateRepository(database) }
+      const round = { space: 'space', now: Date.now() }
+      const receivingStore = new SyncPagedSnapshotStore(f.database)
+      const inlinePages = vi.spyOn(receivingStore, 'hasVerifiedPage')
+      const transfer = createWorkerSnapshotTransfer({ database: f.database, store: receivingStore, workerUrl: publicationWorkerUrl })
+      f.store.lifecycle.completed('shared')
+      f.database.prepare('UPDATE sync_snapshot_index_receipt SET index_version=? WHERE bundle=?')
+        .run(SNAPSHOT_INDEX_VERSION - 1, 'shared')
+      f.database.exec(`CREATE TRIGGER stop_shared BEFORE INSERT ON sync_snapshot_batch_progress
+        WHEN NEW.phase LIKE 'index:v2:%' BEGIN SELECT RAISE(ABORT,'shared-worker-failed'); END`)
+      const receiving = transfer.receive({ manifest, session: link(f, f, manifest).session,
+        now: round.now, authorize: () => f.installer.verifyPagedAuthor(manifest) })
+      const restoring = resumePagedInstall(sources, round)
+      const conflict = publishReceivedSnapshotInWorker({ database, store, workerUrl: publicationWorkerUrl,
+        manifest: { ...manifest, rootHash: 'different' }, now: round.now })
+      const [left, right, rejected] = await Promise.allSettled([receiving, restoring, conflict])
+      expect(inlinePages).not.toHaveBeenCalled()
+      expect(rejected).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('SNAPSHOT_CONFLICT') } })
+      if (left.status !== 'rejected' || right.status !== 'rejected') throw new Error('发布与恢复必须共同失败')
+      expect(left.reason.message).toContain('shared-worker-failed')
+      expect(right.reason).toBe(left.reason)
+      expect(store.find('shared')?.state).toBe('INDEXING')
+      f.database.exec('DROP TRIGGER stop_shared')
+      await resumePagedInstall(sources, round)
+      expect(store.reusable(manifest)).toBe(true)
+      expect(store.lifecycle.budget.reserved('shared')).toBe(false)
+    } finally { await jobs.close(); observer.close(); f.db.close() }
+  })
+
+  it('单独取消加入者不影响原发布；按空间取消时执行者和加入者都等 Worker 退出', async () => {
+    const f = fixture()
+    const jobs = f.open()
+    try {
+      const manifest = signedView(f, 'cancel')
+      const input = { database: f.database, store: f.store, manifest, workerUrl: publicationWorkerUrl, now: Date.now() }
+      const cancellation = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+      const leader = publishReceivedSnapshotInWorker(input)
+      const follower = withSnapshotCancellation(cancellation, () => publishReceivedSnapshotInWorker(input))
+      Atomics.store(new Int32Array(cancellation), 0, 1)
+      const done = await Promise.allSettled([leader, follower])
+      expect(done[0].status).toBe('fulfilled')
+      expect(done[1]).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+      const cancelled = [publishReceivedSnapshotInWorker(input), publishReceivedSnapshotInWorker(input)]
+      jobs.cancelForSpace(manifest.syncSpaceId)
+      const results = await Promise.allSettled(cancelled)
+      for (const result of results) {
+        expect(result).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('SNAPSHOT_JOB_CANCELLED') } })
+      }
+      await publishReceivedSnapshotInWorker(input)
+      expect(f.store.reusable(manifest)).toBe(true)
+    } finally { await jobs.close(); f.db.close() }
+  })
+
+  it('最后一根退役后来源回收中断，无新根重启仍释放空闲页且保留共享来源', () => {
+    const f = fixture()
+    const now = Date.now()
+    const round = { space: 'space', now: now + TWO_DAYS, protected: new Set<string>() }
+    const source = prepareSourcePool(f)
+    try {
+      for (const view of [signedView(f, 'first', { now }), signedView(f, 'last', { now: now + 1 })]) {
+        f.store.lifecycle.completed(view.snapshotBundleId)
+      }
+      f.database.exec(`CREATE TEMP TRIGGER stop_source BEFORE DELETE ON sync_snapshot_source
+        BEGIN SELECT RAISE(ABORT,'stop-source'); END`)
+      expect(() => f.store.lifecycle.collect(round)).toThrow('stop-source')
+      expect(f.store.find('first')).toBeNull()
+      expect(f.store.find('last')?.state).toBe('VERIFIED')
+    } finally { f.db.close() }
+    const reopened = new DesktopDatabase(f.path)
+    try {
+      const store = new SyncPagedSnapshotStore(reopened.connection)
+      // 统计 SQLite 可重新分配的物理页，而非按已删除的行数估计空间。
+      const free = () => Number(reopened.connection.prepare('PRAGMA freelist_count').get()!.freelist_count)
+      const before = free()
+      expect(store.lifecycle.collect(round)).toBe(0)
+      expect(free()).toBeGreaterThan(before)
+      expect(reopened.connection.prepare('SELECT source_key FROM sync_snapshot_source').all()).toEqual([{ source_key: source.key }])
+      expect(new SyncSnapshotSourcePool(reopened.connection).readCanonical(source.key)).toEqual(source)
+      expect(store.find('last')?.state).toBe('VERIFIED')
+    } finally { reopened.close() }
+  })
+  it('同一作者连续接收 17 个根，重复最后一个根和重开文件库后无残留预约', async () => {
+    const origin = fixture()
+    const receiver = fixture(origin)
+    try {
+      for (let index = 0; index < RECEIVED_ROOTS; index++) {
+        const manifest = signedView(origin, 'received:' + index)
+        origin.store.lifecycle.completed(manifest.snapshotBundleId)
+        await download(origin, receiver, manifest)
+        if (index === RECEIVED_ROOTS - 1) await download(origin, receiver, manifest)
+        expect(reservations(receiver, manifest.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
+      }
+      expect(receiver.database.prepare('SELECT count(*) AS n FROM sync_paged_snapshot').get()).toEqual({ n: RECEIVED_ROOTS })
+    } finally { origin.db.close(); receiver.db.close() }
+    const reopened = new DesktopDatabase(receiver.path)
+    try {
+      const store = new SyncPagedSnapshotStore(reopened.connection)
+      expect(reopened.connection.prepare('SELECT count(*) AS n FROM sync_snapshot_resource_budget').get()).toEqual({ n: 0 })
+      const now = Date.now() + TWO_DAYS
+      expect(store.lifecycle.collect({ space: 'space', now, protected: new Set() })).toBe(RECEIVED_ROOTS - 1)
+      expect(reopened.connection.prepare('SELECT count(DISTINCT snapshot_bundle_id) AS n FROM sync_paged_snapshot_page').get()).toEqual({ n: 1 })
+    } finally { reopened.close() }
+  })
+
+  it('收窄复制批次中断后沿用签名和原始输入，独立发布后不占安装预约', () => {
+    const f = fixture()
+    try {
+      const source = signedView(f, 'wide', { library: true })
+      const request = { snapshotBundleId: source.snapshotBundleId, selectedLanes: new Set(['AUTH', 'CORE_META']) }
+      f.database.exec(`CREATE TRIGGER stop_copy BEFORE INSERT ON sync_snapshot_batch_progress
+        WHEN NEW.phase LIKE 'scope.records:%' BEGIN SELECT RAISE(ABORT,'stop-copy'); END`)
+      expect(() => f.genesis.exportPagedManifest(request)).toThrow('stop-copy')
+      f.database.exec('DROP TRIGGER stop_copy')
+      const row = f.database.prepare("SELECT manifest_json FROM sync_paged_snapshot WHERE state='RECEIVING'").get()!
+      const staged = JSON.parse(String(row.manifest_json)) as SyncPagedSnapshotManifest
+      expect(f.store.lifecycle.inputs(staged.snapshotBundleId)).toEqual(['wide'])
+      expect(reservations(f, staged.snapshotBundleId)).toEqual({ staged: 0, working: 1 })
+      const replace = f.database.prepare('UPDATE sync_paged_snapshot SET manifest_json=? WHERE snapshot_bundle_id=?')
+      replace.run(JSON.stringify({ ...staged, authorSignature: '' }), staged.snapshotBundleId)
+      expect(() => f.genesis.exportPagedManifest(request)).toThrow('signature mismatch')
+      replace.run(String(row.manifest_json), staged.snapshotBundleId)
+      expect(f.genesis.exportPagedManifest(request)).toEqual(staged)
+      expect(f.store.lifecycle.inputs(staged.snapshotBundleId)).toEqual([])
+      expect(reservations(f, staged.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
+      expect(f.genesis.exportPagedManifest(request)).toEqual(staged)
+    } finally { f.db.close() }
+  })
+
+  it('未提交接收断点跨库重开后从缺页继续；过期的孤立接收才释放其工作集', () => {
+    const origin = fixture()
+    const receiver = fixture(origin)
+    const resumed = signedView(origin, 'resume')
+    const expired = signedView(origin, 'expired')
+    const now = Date.now()
+    try {
+      for (const manifest of [resumed, expired]) {
+        receiver.store.stageTransfer(manifest, manifest.authorDeviceId, now)
+        const first = origin.genesis.exportPagedPage({ snapshotBundleId: manifest.snapshotBundleId, lane: 'AUTH', pageIndex: 0 })
+        receiver.store.receivePage(manifest, first)
+      }
+    } finally { receiver.db.close() }
+    const reopened = new DesktopDatabase(receiver.path)
+    try {
+      const store = new SyncPagedSnapshotStore(reopened.connection)
+      expect(store.pageStatus(resumed).receivedPages).toEqual({ AUTH: [0], CORE_META: [] })
+      const owner = store.lifecycle.hold('resume')
+      expect(store.lifecycle.collect({ space: 'space', now, protected: new Set() })).toBe(0)
+      expect(store.lifecycle.collect({ space: 'space', now: now + TWO_DAYS, protected: new Set() })).toBe(1)
+      expect(store.find('expired')).toBeNull()
+      expect(reopened.connection.prepare("SELECT 1 FROM sync_snapshot_resource_budget WHERE bundle='expired'").get()).toBeUndefined()
+      store.receivePage(resumed, origin.genesis.exportPagedPage({ snapshotBundleId: 'resume', lane: 'CORE_META', pageIndex: 0 }))
+      store.verifyAndPublish(resumed, now)
+      expect(store.reusable(resumed)).toBe(true)
+      store.lifecycle.release('resume', owner)
+    } finally { reopened.close(); origin.db.close() }
+  })
+
+  it('同域不可比较头、不同策略或扩大范围都不替代原根；物理回收中断只续删已退役内容', () => {
+    const f = fixture()
+    const now = Date.now()
+    const prefix = { left: 1 }
+    const collect = () => f.store.lifecycle.collect({ space: 'space', now: now + TWO_DAYS, protected: new Set() })
+    try {
+      const heads = [
+        signedView(f, 'old', { prefix, now }),
+        signedView(f, 'right', { prefix: { right: 1 } }),
+        signedView(f, 'wide', { prefix, library: true }),
+        signedView(f, 'other', { prefix, policy: 'other' })
+      ]
+      for (const head of heads) f.store.lifecycle.completed(head.snapshotBundleId)
+      expect(collect()).toBe(0)
+      const next = signedView(f, 'next', { prefix, now: now + 1 })
+      f.store.lifecycle.completed(next.snapshotBundleId)
+      f.database.exec(`CREATE TRIGGER stop_gc BEFORE DELETE ON sync_paged_snapshot_page
+        WHEN OLD.snapshot_bundle_id='old' BEGIN SELECT RAISE(ABORT,'stop-gc'); END`)
+      expect(collect).toThrow('stop-gc')
+      expect(f.store.find('old')?.state).toBe('RETIRING')
+      f.database.exec('DROP TRIGGER stop_gc')
+      expect(collect()).toBe(1)
+      expect(f.store.find('old')).toBeNull()
+      expect(f.store.find('next')?.state).toBe('VERIFIED')
+      expect(collect()).toBe(0)
+    } finally { f.db.close() }
+  })
+
+  it('过期 READY 仅由同域已观察后继替换，未安装的同头和活跃读取均不能退役旧证据', async () => {
+    const f = fixture()
+    const jobs = f.open()
+    const session = { space: 'space', peer: 'local:1', account: 1 }
+    const collect = () => f.store.lifecycle.collect({ space: 'space', now: Date.now() + TWO_DAYS, protected: new Set() })
+    try {
+      const previous = signedView(f, 'previous', { observation: 'zero' })
+      await jobs.install({ ...session, manifest: previous, now: Date.now() })
+      const different = signedView(f, 'different')
+      await jobs.install({ ...session, manifest: different, now: Date.now() })
+      const candidate = signedView(f, 'candidate', { observation: 'zero' })
+      f.store.lifecycle.completed(candidate.snapshotBundleId)
+      collect()
+      expect(f.store.find('previous')?.state).toBe('VERIFIED')
+      const owner = f.store.lifecycle.hold('previous')
+      await jobs.install({ ...session, manifest: candidate, now: Date.now() })
+      collect()
+      expect(f.store.find('previous')?.state).toBe('VERIFIED')
+      f.store.lifecycle.release('previous', owner)
+      expect(collect()).toBe(1)
+      expect(f.store.find('previous')).toBeNull()
+      expect(f.store.find('different')?.state).toBe('VERIFIED')
+      expect(f.runtime.observedGenesisBaselinesByLane('space').CORE_META).toContain('zero')
+      expect(f.database.prepare('SELECT 1 FROM sync_recovery_capsule WHERE target_snapshot_bundle_id=?').get('previous')).toBeUndefined()
     } finally { await jobs.close(); f.db.close() }
   })
 })

@@ -22,6 +22,7 @@ type RunResult = SyncDesktopRunResult & Pick<SyncSessionRunResult, 'status'>
 type WaitingRun = {
   target: OutboundTarget
   signal?: AbortSignal
+  beforeStart?: () => void
   cancel: () => void
   resolve: (result: RunResult) => void
   reject: (error: unknown) => void
@@ -45,7 +46,7 @@ export class SyncOutboundQueue {
   constructor(private readonly execute: (attempt: OutboundAttempt) => Promise<RunResult>) {}
 
   /** 手动意图不借用已经固定目标的轮次，取消等待者只移除该意图。 */
-  async manual(target: OutboundTarget, signal?: AbortSignal): Promise<RunResult> {
+  async manual(target: OutboundTarget, signal?: AbortSignal, beforeStart?: () => void): Promise<RunResult> {
     signal?.throwIfAborted()
     if (this.closed) throw new Error('Sync queue is closed')
     const lane = this.lanes.get(target.endpointId) ?? this.open(target)
@@ -55,7 +56,7 @@ export class SyncOutboundQueue {
         lane.waiting.splice(lane.waiting.indexOf(request), 1)
         reject(signal?.reason)
       }
-      const request = { target, signal, resolve, reject, cancel }
+      const request = { target, signal, resolve, reject, cancel, beforeStart }
       lane.waiting.push(request)
       signal?.addEventListener('abort', cancel, { once: true })
       if (!lane.running) this.advance(lane)
@@ -95,6 +96,8 @@ export class SyncOutboundQueue {
     const signal = request.signal ? AbortSignal.any([owner, request.signal]) : owner
     try {
       signal.throwIfAborted()
+      // 手动探测完成后仍可能排队；首次真正启动前复核探测时的绑定。
+      request.beforeStart?.()
       const result = await this.execute({ target, signal, onPause: pause => { lane.pause = pause } })
       signal.throwIfAborted()
       if (result.status === 'MORE_WORK') this.schedule(lane, request)

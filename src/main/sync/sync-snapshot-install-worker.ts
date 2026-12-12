@@ -32,7 +32,6 @@ try {
     return installer.installPaged({ localAccountId: input.account, manifest: input.manifest, store, now: input.now })
   })))
   snapshotCheckpoint()
-  store.lifecycle.completed(input.manifest.snapshotBundleId)
   parentPort!.postMessage(result)
 } finally {
   // 主进程只在 exit 后发布终态，此处先关闭实际 SQLite 连接及未提交事务。

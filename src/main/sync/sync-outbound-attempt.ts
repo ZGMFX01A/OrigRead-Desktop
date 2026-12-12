@@ -1,3 +1,4 @@
+import { lanDeviceId } from './sync-lan-endpoint'
 import type { SyncHttpEndpointOptions, SyncHttpEndpointSession } from './sync-http-session'
 import { cloudAddress } from './sync-cloud-endpoint'
 import { SyncEndpointUrl } from './sync-endpoint-url'
@@ -8,8 +9,6 @@ import type { SyncSessionCoordinator, SyncSessionRunResult } from './sync-sessio
 import type { SyncEndpointConfigRecord, SyncStateRepository } from './sync-state-repository'
 import { errorMessage, withRelease } from './sync-session-release'
 
-/** LAN 端点以配对设备 ID 索引，不能用普通地址替代身份。 */
-const LAN_PREFIX = 'lan:'
 /** 旧 LAN 配置的 HTTP 引导端口与相邻 TLS 业务端口约束。 */
 const DEFAULT_BOOTSTRAP_PORT = 80
 const MAX_BOOTSTRAP_PORT = 65_534
@@ -39,7 +38,7 @@ export class SyncOutboundAttempt {
     const endpoint = this.currentEndpoint(target)
     const device = runtime.findDeviceIdentity()
     if (!device) throw new Error('Activate a Sync Space before starting anti-entropy')
-    const remoteDeviceId = endpointId.startsWith(LAN_PREFIX) ? endpointId.slice(LAN_PREFIX.length) : null
+    const remoteDeviceId = lanDeviceId(syncSpaceId, endpointId)
     let record = history.start({ syncSpaceId, endpointId, transport: endpoint.kind, remoteDeviceId })
     const progress = (value: SyncSessionProgress): void => {
       signal.throwIfAborted()
@@ -107,11 +106,11 @@ export class SyncOutboundAttempt {
   /** LAN 使用配对公钥，云端保留原 HTTP/HTTPS 地址和可选代理令牌。 */
   private connect(endpoint: SyncEndpointConfigRecord, deviceId: string, signal: AbortSignal): SyncHttpEndpointSession {
     const { endpointId, syncSpaceId } = endpoint
-    if (endpoint.kind !== 'SERVER' && !endpointId.startsWith(LAN_PREFIX)) {
+    const remoteDeviceId = lanDeviceId(syncSpaceId, endpointId)
+    if (endpoint.kind !== 'SERVER' && !remoteDeviceId) {
       throw new Error('AUTH_FAILED: LAN endpoint must identify a paired device')
     }
-    const authorize = endpointId.startsWith(LAN_PREFIX)
-      ? () => this.peerKey(syncSpaceId, endpointId.slice(LAN_PREFIX.length)) : undefined
+    const authorize = remoteDeviceId ? () => this.peerKey(syncSpaceId, remoteDeviceId) : undefined
     signal.throwIfAborted()
     return this.deps.open({
       baseUrl: endpoint.url, syncSpaceId, deviceId, signal, accessToken: this.deps.token(endpointId),

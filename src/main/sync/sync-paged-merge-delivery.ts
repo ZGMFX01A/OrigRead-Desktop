@@ -80,11 +80,20 @@ export function markMergePublished(runtime: SyncRuntimeRepository, peer: string,
 }
 
 /** 仅已发布且本轮正文上传、下载均结束的原始投递允许解除保护。 */
-export function finishMergeDelivery(runtime: SyncRuntimeRepository, peer: string, bundle: string): void {
+export function finishMergeDelivery({ runtime, store, downloads }: Source & {
+  downloads: ReadonlyMap<string, SyncPagedSnapshotManifest>
+}, peer: string, bundle: string): void {
   const id = deliveryId(bundle, peer)
   runtime.writeTransaction(() => {
-    const released = runtime.databaseHandle().prepare("DELETE FROM sync_recovery_capsule WHERE capsule_id=? AND reason='MERGE_PUBLISHED'").run(id)
-    if (!released.changes) throw new Error('SNAPSHOT_JOB_CONFLICT: no published merge delivery')
+    const released = runtime.databaseHandle().prepare(`DELETE FROM sync_recovery_capsule WHERE capsule_id=?
+      AND reason='MERGE_PUBLISHED' RETURNING recovery_state_json`).get(id)
+    if (!released) throw new Error('SNAPSHOT_JOB_CONFLICT: no published merge delivery')
+    const commitment = JSON.parse(String(released.recovery_state_json)) as Commitment
+    if (downloads.get(commitment.target)?.rootHash !== commitment.targetRoot) {
+      throw new Error('SNAPSHOT_JOB_CONFLICT: original download was not consumed')
+    }
     runtime.databaseHandle().prepare('DELETE FROM sync_snapshot_job_input WHERE job_id=?').run(id)
+    // 目标下载在同一事务内由会话统一结清，预览可能仍有其他 peer 的交付依赖。
+    store.lifecycle.completed(bundle)
   })
 }

@@ -1,3 +1,4 @@
+import { lanDeviceId } from './sync-lan-endpoint'
 import {
   SYNC_PROTOCOL_VERSION, type SyncCoverage, type SyncEndpointSession, type SyncPeerCapabilities,
   type SyncPolicyByLane, type SyncSessionNegotiation, type SyncStateVectorResponse
@@ -14,8 +15,6 @@ const DEFAULT_OPERATIONS = 500
 const DEFAULT_BATCHES = 20
 /** 端点给出上限后，单次传输仍不超过本地块预算。 */
 const LOCAL_CHUNK_BYTES = 1024 * 1024
-/** 仅 LAN 端点将设备身份编码在端点键中。 */
-const LAN_PREFIX = 'lan:'
 
 export interface RoundLimits {
   readonly maxOperations: number
@@ -56,12 +55,13 @@ function verifyIdentities(hello: SyncSessionNegotiation, expected: {
 
 /** LAN 身份必须与端点登记一致，不能因缺少版本或分页能力而切换成旧传输。 */
 function verifyLan(hello: SyncSessionNegotiation, endpointId?: string): boolean {
-  const lan = endpointId?.startsWith(LAN_PREFIX)
+  const device = lanDeviceId(hello.syncSpaceId, endpointId)
+  const lan = device !== null
   const version = hello.capabilities.syncCompatibilityVersion
   if (!lan && version == null) return false
   requireSyncCompatibility(version)
   if (hello.capabilities.pagedSnapshots !== true) throw new Error('SNAPSHOT_INCOMPATIBLE: LAN requires paged Snapshot support')
-  if (lan && hello.remoteDeviceId !== endpointId?.slice(LAN_PREFIX.length)) {
+  if (lan && hello.remoteDeviceId !== device) {
     throw new Error('LAN endpoint identity does not match the negotiated remote device')
   }
   return true

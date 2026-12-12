@@ -4,6 +4,8 @@ import type { SyncStateRepository } from './sync-state-repository'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import type { SyncSnapshotJobs } from './sync-snapshot-jobs'
 import { readPagedInstallJournal } from './sync-paged-install-journal'
+import { verifyPagedSnapshotManifest } from './sync-paged-snapshot-wire'
+import { activeIndexUpgrades, publishReceivedSnapshotInWorker } from './sync-snapshot-publication-executor'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import { laneIsEnabled } from './sync-session-scope'
 import { requireLanMember } from './sync-session-auth'
@@ -14,6 +16,7 @@ interface Sources {
   state: SyncStateRepository
   jobs?: SyncSnapshotJobs
   store?: SyncPagedSnapshotStore
+  publicationWorkerUrl?: URL
   policy: SyncLocalLanePolicy
 }
 interface Round {
@@ -32,7 +35,7 @@ function journalBundle(runtime: SyncRuntimeRepository, space: string): string | 
 }
 
 /** 老版本没有 Worker 控制行；窗口和全局聊天查询之前，根据真实业务断点恢复持久可见性隔离。 */
-export function isolateInterruptedInstalls(runtime: SyncRuntimeRepository, jobs: SyncSnapshotJobs) {
+export function isolateInterruptedInstalls(runtime: SyncRuntimeRepository, jobs: SyncSnapshotJobs, store: SyncPagedSnapshotStore) {
   const spaces = new Set<string>()
   const unbound = new Set<string>()
   const rows = runtime.databaseHandle().prepare(`SELECT sync_space_id,recovery_state_json FROM sync_recovery_capsule
@@ -52,6 +55,11 @@ export function isolateInterruptedInstalls(runtime: SyncRuntimeRepository, jobs:
   for (const space of jobs.restartedSpaces()) {
     if (runtime.findBindingBySpace(space)) spaces.add(space)
     else unbound.add(space)
+  }
+  // 独立导出和暂停合并没有安装记录。已显式暂停的安装仍由下一次会话恢复，不能借升级自动续装。
+  for (const { space } of store.interruptedUpgrades()) {
+    if (!runtime.findBindingBySpace(space)) unbound.add(space)
+    else if (!jobs.pending(space)) spaces.add(space)
   }
   return { spaces, unbound }
 }
@@ -117,9 +125,43 @@ function requireAllowedLanes(manifest: SyncPagedSnapshotManifest, round: Round, 
   }
 }
 
+/** 等待 Worker 时设备、授权或账户可能变化。加入者不能继承其他端点的访问权限。 */
+function requireUpgradeAuthority(sources: Sources, round: Round, manifest: SyncPagedSnapshotManifest): void {
+  const { runtime, state } = sources
+  boundAccount(runtime, round)
+  if (round.session) requireLanMember({ runtime, state }, round.space, round.session.peer)
+  const author = state.findPeer(round.space, manifest.authorDeviceId)
+  if (author?.status !== 'ACTIVE' || !runtime.findActiveGrant(round.space, manifest.authorDeviceId)) {
+    throw new Error('AUTH_REVOKED: Snapshot upgrade author is no longer authorized')
+  }
+  verifyPagedSnapshotManifest(manifest, author.publicKeySpkiBase64)
+}
+
+/** 已发布根的派生索引先恢复，再让原安装或合并 owner 读它。活跃写入者清掉断点后仍须等它退出。 */
+async function resumeIndexUpgrades(sources: Sources, round: Round): Promise<void> {
+  const { store, jobs, runtime } = sources
+  if (!store) return
+  const database = runtime.databaseHandle()
+  const upgrades = new Map(activeIndexUpgrades(database, round.space).map(view => [view.snapshotBundleId, view]))
+  for (const { bundle, space } of store.interruptedUpgrades(round.space)) {
+    if (!upgrades.has(bundle)) upgrades.set(bundle, store.upgradeManifest(bundle, space))
+  }
+  if (!upgrades.size) return
+  const owner = jobs?.spaceOwner.pending(round.space)
+  if (owner && ['RUNNING', 'CANCELLING'].includes(owner.state)) {
+    throw new Error('SNAPSHOT_JOB_BUSY: original Snapshot executor is still running')
+  }
+  for (const manifest of upgrades.values()) {
+    requireUpgradeAuthority(sources, round, manifest)
+    await publishReceivedSnapshotInWorker({ database, store, manifest, now: round.now, workerUrl: sources.publicationWorkerUrl })
+    requireUpgradeAuthority(sources, round, manifest)
+  }
+}
+
 /** 重启和已授权会话只解析原始输入；验签、恢复实体批次、尾部和解除围栏统一由正式作业完成。 */
 export async function resumePagedInstall(sources: Sources, round: Round): Promise<void> {
   const { runtime, jobs, store } = sources
+  await resumeIndexUpgrades(sources, round)
   const journal = journalBundle(runtime, round.space)
   const pending = jobs?.pending(round.space)
   const bundle = pending?.bundle ?? journal

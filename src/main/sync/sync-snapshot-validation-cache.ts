@@ -37,9 +37,12 @@ export class SyncSnapshotValidationCache {
   /** 必须在完整字节/关联验证与发布成功之后记录，失败路径不会生成缓存。 */
   mark(bundle: string, root: string): void {
     const revision = this.revision(bundle)
-    this.queries.mark.run(bundle, root, revision, INDEX_VERSION)
+    this.queries.mark.run(bundle, root, revision, SNAPSHOT_INDEX_VERSION)
     this.verified.set(bundle, { root, revision, checkedAt: Date.now() })
   }
+
+  /** 页面退役会连同修订行一起删除，同名重传不得继承旧进程内验证回执。 */
+  forget(bundle: string): void { this.verified.delete(bundle) }
 
   /** 同一进程的实际 Worker 已完整校验，退出后修订仍一致才接续它的内存证明。 */
   accept(input: { bundle: string; root: string; revision: number }): void {
@@ -51,7 +54,7 @@ export class SyncSnapshotValidationCache {
   /** 派生完成回执只避免重建索引；重启仍完整核验字节、关联和当前授权。 */
   indexed(bundle: string, root: string): boolean {
     const receipt = this.queries.receipt.get(bundle)
-    return receipt?.root === root && Number(receipt.index_version) === INDEX_VERSION && Number(receipt.revision) === this.revision(bundle)
+    return receipt?.root === root && Number(receipt.index_version) === SNAPSHOT_INDEX_VERSION && Number(receipt.revision) === this.revision(bundle)
   }
 
   revision(bundle: string): number {
@@ -62,4 +65,4 @@ export class SyncSnapshotValidationCache {
 /** 进程内每日重校验不可变页；重启时缓存为空，自然触发首次完整 scrub。 */
 const SCRUB_INTERVAL_MS = 24 * 60 * 60 * 1000
 /** 完整来源池与可恢复派生索引的当前本地格式。 */
-const INDEX_VERSION = 2
+export const SNAPSHOT_INDEX_VERSION = 2

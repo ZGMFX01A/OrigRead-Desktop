@@ -1,3 +1,4 @@
+import { lanEndpointId } from './sync-lan-endpoint'
 import type { SyncAuthProtocolObject, SyncCoverage } from '../../shared/sync-protocol'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import {
@@ -180,7 +181,7 @@ export class DesktopAuthLedgerService {
               this.state.updateTrustedDeviceState(space, trustedDeviceId, nextState, object.authEpoch, now)
             }
             if (nextState === 'REVOKED') {
-              const endpoint = this.state.findEndpoint(`lan:${trustedDeviceId}`)
+              const endpoint = this.state.findEndpoint(lanEndpointId(this.state, space, trustedDeviceId))
               if (endpoint && endpoint.syncSpaceId === space && endpoint.enabled) {
                 this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: now })
               }

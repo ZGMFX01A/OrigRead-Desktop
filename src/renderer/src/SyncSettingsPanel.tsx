@@ -1,3 +1,4 @@
+import { useSyncPairing } from './useSyncPairing'
 import { Check, CheckCircle2, ChevronRight, Copy, Globe2, Info, Laptop, Link2, Monitor, Network, Radio, RefreshCw, RotateCcw, Shield, ShieldAlert, ShieldCheck, Smartphone, Tablet, Trash2, Wifi, WifiOff, X } from 'lucide-react'
 import './sync-settings.css'
 import { SyncServerSettings } from './SyncServerSettings'
@@ -10,7 +11,14 @@ interface SyncSettingsPanelProps {
   onStatusChange?(): void
 }
 
-export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): React.JSX.Element {
+// 账户切换时销毁旧订阅和页面状态，迟到的列表或操作结果不能写入新页面。
+export function SyncSettingsPanel(props: SyncSettingsPanelProps): React.JSX.Element {
+  const [generation, setGeneration] = useState(0)
+  useEffect(() => window.origread.onSyncPairingReset(() => setGeneration(value => value + 1)), [])
+  return <AccountSyncSettings key={generation} {...props} />
+}
+
+function AccountSyncSettings({ onStatusChange }: SyncSettingsPanelProps): React.JSX.Element {
   const { t } = useTranslation()
   const [status, setStatus] = useState<SyncDesktopStatus | null>(null)
   const [trustedDevices, setTrustedDevices] = useState<SyncTrustedDeviceSummary[]>([])
@@ -18,7 +26,6 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
   const [isDiscovering, setIsDiscovering] = useState(false)
   const [diagnostics, setDiagnostics] = useState<SyncNetworkDiagnostics | null>(null)
   const [runHistory, setRunHistory] = useState<SyncRunHistorySummary[]>([])
-  const [activeSession, setActiveSession] = useState<any | null>(null)
   const [activating, setActivating] = useState(false)
   const [manualAddress, setManualAddress] = useState('')
   const [syncingEndpointId, setSyncingEndpointId] = useState<string | null>(null)
@@ -42,40 +49,9 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
     }
   }
 
-  useEffect(() => {
-    void refreshAll()
-
-    // 监听局域网配对事件
-    let receivedPairingEvent = false
-    let disposed = false
-    const unsubscribePairing = window.origread.onSyncPairingUpdated((session: any) => {
-      receivedPairingEvent = true
-      setActiveSession(session)
-      if (session.status === 'CANCELLED' && session.cancellationOrigin === 'PEER') {
-        setNotice({ type: 'info', message: session.failureMessage ?? '对端已取消配对' })
-      } else if (session.failureMessage) {
-        setNotice({ type: 'error', message: `配对尚未完成: ${session.failureMessage}` })
-      }
-      if (session.status === 'CONFIRMED' || session.status === 'REJECTED') {
-        void refreshAll()
-      }
-    })
-
-    // 先订阅，再读取当前请求；新事件优先，防止迟到的状态查询覆盖用户确认结果。
-    void window.origread.listSyncPairingSessions().then((sessions) => {
-      if (disposed || receivedPairingEvent) return
-      setActiveSession(sessions.filter((session) => session && session.expiresAt > Date.now() &&
-        (session.status === 'WAITING_CONFIRMATION' || session.status === 'WAITING_PEER')).at(-1) ?? null)
-    }).catch((error) => {
-      // 状态读取失败向用户暴露，不能假装没有收到配对请求。
-      if (!disposed) setNotice({ type: 'error', message: error.message })
-    })
-
-    return () => {
-      disposed = true
-      unsubscribePairing()
-    }
-  }, [])
+  const { activeSession, handleInitiatePairing, handleConfirmPairing, handleCancelPairing } =
+    useSyncPairing(refreshAll, setNotice)
+  useEffect(() => { void refreshAll() }, [])
 
   const handleToggleLan = async (enabled: boolean): Promise<void> => {
     try {
@@ -100,49 +76,6 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
       setNotice({ type: 'error', message: err.message ?? '扫描失败' })
     } finally {
       setIsDiscovering(false)
-    }
-  }
-
-  const handleInitiatePairing = async (peer: SyncDiscoveredPeer): Promise<void> => {
-    setNotice(null)
-    try {
-      const session = await window.origread.initiateSyncPairing(
-        peer.host,
-        peer.port,
-        peer.localBindAddress
-      )
-      setActiveSession(session)
-    } catch (err: any) {
-      setNotice({ type: 'error', message: `发起配对失败: ${err.message}` })
-    }
-  }
-
-  const handleConfirmPairing = async (): Promise<void> => {
-    if (!activeSession) return
-    try {
-      const res = await window.origread.confirmSyncPairing(activeSession.sessionId)
-      setActiveSession(res)
-      await refreshAll()
-      if (res.status === 'CONFIRMED') {
-        setNotice({ type: 'success', message: '设备信任已保存，双方可开始同步' })
-      } else if (res.status === 'WAITING_PEER') {
-        setNotice({ type: 'info', message: '本机确认已发送，等待对方确认；完成前不会建立同步信任' })
-      } else {
-        setNotice({ type: 'error', message: res.message ?? `配对未完成：${res.status}` })
-      }
-    } catch (err: any) {
-      setNotice({ type: 'error', message: `确认配对失败: ${err.message}` })
-    }
-  }
-
-  const handleCancelPairing = async (): Promise<void> => {
-    if (!activeSession) return
-    try {
-      await window.origread.cancelSyncPairing(activeSession.sessionId)
-      setActiveSession(null)
-      setNotice({ type: 'info', message: '已取消配对' })
-    } catch (err: any) {
-      setNotice({ type: 'error', message: `取消失败: ${err.message}` })
     }
   }
 
@@ -647,7 +580,7 @@ export function SyncSettingsPanel({ onStatusChange }: SyncSettingsPanelProps): R
           <div className="modal-content" style={{ background: 'var(--color-surface, #fff)', padding: '24px', borderRadius: '12px', width: '420px', maxWidth: '90vw', boxShadow: '0 8px 32px rgba(0, 0, 0, 0.2)' }}>
             <h3 style={{ fontSize: '18px', fontWeight: 600, marginTop: 0 }}>等待对方完成配对确认</h3>
             <p style={{ fontSize: '13px', color: activeSession.failureMessage ? 'var(--color-error, #b3261e)' : 'var(--color-text-secondary, #666)' }}>
-              {activeSession.failureMessage ?? '本机确认已发送；在双方确认且授权数据成功保存前，不会建立同步信任。'}
+              {activeSession.failureMessage ?? '正在等待对端完成授权并返回签名回执。'}
             </p>
             <div style={{ display: 'flex', gap: '10px', marginTop: '20px' }}>
               <button type="button" className="button button-secondary" onClick={handleCancelPairing} style={{ flex: 1, padding: '8px' }}>取消</button>

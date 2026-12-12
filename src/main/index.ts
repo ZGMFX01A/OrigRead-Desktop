@@ -2323,13 +2323,17 @@ function registerIpcHandlers(): void {
       : validateText(localBindAddress, 'localBindAddress', 256)
     const session = await desktopSyncService.initiatePairing(host, port, bindAddress)
     // 页面只接收公开状态，临时私钥和会话密钥始终保留在主进程。
-    return desktopSyncService.getPairingCoordinator().getSessionPublicDto(session.sessionId)
+    const current = desktopSyncService.getPairingCoordinator().getSessionPublicDto(session.sessionId)
+    if (!current || session.origin.signal.aborted) throw new Error('配对会话已失效')
+    return current
   })
   ipcMain.handle(IPC_CHANNELS.confirmSyncPairing, async (event, sessionId: unknown) => {
     assertTrustedSender(event)
     if (!desktopSyncService) throw new Error('Sync service is not ready')
     const session = await desktopSyncService.confirmPairingSession(validateId(sessionId, 'sessionId'))
-    return desktopSyncService.getPairingCoordinator().getSessionPublicDto(session.sessionId)
+    const current = desktopSyncService.getPairingCoordinator().getSessionPublicDto(session.sessionId)
+    if (!current || session.origin.signal.aborted) throw new Error('配对会话已失效')
+    return current
   })
   ipcMain.handle(IPC_CHANNELS.listSyncPairingSessions, (event) => {
     assertTrustedSender(event)
@@ -3141,13 +3145,13 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   syncSnapshotInstaller.snapshotJobs = jobs
   // 只有真实进程中断才在冷启动自动继续。原授权或依赖缺失时保持围栏并向用户显示错误，允许从设置恢复。
   const policy = new SyncLocalLanePolicy(desktopDatabase.connection)
-  const interruptedInstalls = isolateInterruptedInstalls(syncRuntimeRepository, jobs)
+  const interruptedInstalls = isolateInterruptedInstalls(syncRuntimeRepository, jobs, syncPagedSnapshotStore)
   for (const space of interruptedInstalls.unbound) {
     console.error('[OrigRead] SPACE_MISMATCH: interrupted Snapshot retained without a bound account', space)
   }
   for (const space of interruptedInstalls.spaces) {
-    void resumePagedInstall({ runtime: syncRuntimeRepository, state: syncStateRepository, store: syncPagedSnapshotStore, jobs, policy },
-      { space, now: Date.now() }).catch(error => {
+    void jobs.trackStartup(resumePagedInstall({ runtime: syncRuntimeRepository, state: syncStateRepository, store: syncPagedSnapshotStore, jobs, policy },
+      { space, now: Date.now() })).catch(error => {
       // 不把异常伪装成已安装；保留控制记录，避免失败后自动重试。
       console.error('[OrigRead] interrupted Snapshot installation failed', space, error)
       if (!isAppQuitting) dialog.showErrorBox(localizedAppName(), String(error))
@@ -3217,6 +3221,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   })
   // 仅新进程初始化时回收上次异常退出的记录，先于任何后台或手动执行。
   new DesktopSyncRunHistory(syncRuntimeRepository.databaseHandle()).recoverInterrupted()
+  // 同步入口始终使用同一账户仓库，不能在账户不可用时退回默认账号。
+  const syncAccounts = accountRepository
   desktopSyncService = new DesktopSyncService(
     syncRuntimeRepository,
     syncStateRepository,
@@ -3224,7 +3230,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     syncSessionCoordinator,
     syncSigningKeys,
     secretStore,
-    () => accountRepository?.current().id ?? 1,
+    () => syncAccounts.currentId(),
     syncGenesisService,
     (syncSpaceId) => {
       if (!libraryRepository || !articleFilterRepository || !websitePreferenceRepository || !librarySyncMutations) {
@@ -3269,6 +3275,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     if (accountRepository?.current().id === localAccountId && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send(IPC_CHANNELS.syncLibraryChanged)
     }
+  })
+  // 显式切换、添加、删除及添加失败回切都废弃握手和旧窗口状态。
+  const pairing = desktopSyncService.getPairingCoordinator()
+  syncAccounts.onCurrentChanged(() => pairing.invalidate())
+  pairing.onSessionsReset(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.syncPairingReset)
   })
   desktopSyncService.getPairingCoordinator().onSessionUpdated((session) => {
     if (mainWindow && !mainWindow.isDestroyed()) {

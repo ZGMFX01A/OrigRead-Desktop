@@ -13,7 +13,7 @@ import { statSync } from 'node:fs'
 import type { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { PAGED_SNAPSHOT_FORMAT, type SyncPagedSnapshotManifest, type SyncSnapshotLanePages } from '../../shared/sync-paged-snapshot'
-import { pagedSnapshotRoot, pagedSnapshotSigningMaterial, reusePublishedPagedManifest } from './sync-paged-snapshot-wire'
+import { pagedSnapshotRoot, pagedSnapshotSigningMaterial, requireExportScope, reuseSignedScope } from './sync-paged-snapshot-wire'
 import { pagedPromotionId, promotePagedSnapshot } from './sync-paged-snapshot-promotion'
 import { recordMergeDelivery } from './sync-paged-merge-delivery'
 import { claimMergeInputs, pausedMerge, type MergeSession } from './sync-paged-merge-inputs'
@@ -376,6 +376,7 @@ export class DesktopGenesisSnapshotService {
       const cut = this.coordinator.captureGenesisCut(localAccountId, now)
       const captured = this.captureUnderBarrier({ input, cut })
       const tailOperationsBuilt = captured.active ? 0 : this.activateGenesisTail({ localAccountId, cut, now })
+      if (input.paged) this.pagedSnapshotStore.lifecycle.completed(captured.bundleId)
       return { syncSpaceId: prepared.syncSpaceId, genesisSessionId: cut.genesisSessionId,
         genesisBaselineId: cut.genesisBaselineId, crossDbCutId: cut.crossDbCutId,
         snapshotBundleId: captured.bundleId, capturedAt: cut.capturedAt, tailOperationsBuilt }
@@ -478,11 +479,7 @@ export class DesktopGenesisSnapshotService {
     const manifest = JSON.parse(stored.manifestJson) as SyncPagedSnapshotManifest
     const selected = input.selectedLanes ?? new Set(manifest.lanes.map(lane => lane.replicationLaneId))
     if (selected.size === manifest.lanes.length && manifest.lanes.every(lane => selected.has(lane.replicationLaneId))) return manifest
-    if (!selected.has('AUTH') || !selected.has('CORE_META') || [...selected].some(lane => !manifest.lanes.some(item => item.replicationLaneId === lane))) {
-      throw new Error('SNAPSHOT_INCOMPATIBLE: invalid paged Snapshot lane scope')
-    }
-    // Recovery acceptance 绑定最终 ID，收窄必须在 OWNER 接受之前完成。
-    if (manifest.snapshotClass === 'BOOTSTRAP_RECOVERY') throw new Error('REBASE_UNSAFE: recovery scope must be determined before OWNER acceptance')
+    requireExportScope(manifest, selected)
     const policyHash = sha256Hex(canonicalJson(JSON.stringify({ basePolicyHash: manifest.policyHash, lanes: [...selected].sort() })))
     const bundleId = manifest.snapshotBundleId + ':scope:' + policyHash.slice(0, 16)
     const unsigned = { ...manifest, snapshotBundleId: bundleId, policyHash,
@@ -490,9 +487,9 @@ export class DesktopGenesisSnapshotService {
       coverage: Object.fromEntries(Object.entries(manifest.coverage).filter(([lane]) => selected.has(lane))), rootHash: '', authorSignature: '' }
     const rooted = { ...unsigned, rootHash: pagedSnapshotRoot(unsigned) }
     const existing = this.pagedGenesis.store.find(bundleId)
-    const published = reusePublishedPagedManifest({ rooted, existingJson: existing?.state === 'VERIFIED' ? existing.manifestJson : undefined })
-    if (published) return published
-    const scoped = { ...rooted, authorSignature: this.signingKeys.signBase64(manifest.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
+    const signed = reuseSignedScope({ rooted, existing, publicKey: id => this.signingKeys!.publicKeySpkiBase64(id) })
+    if (signed && existing?.state === 'VERIFIED') return signed
+    const scoped = signed ?? { ...rooted, authorSignature: this.signingKeys.signBase64(manifest.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
     // 复制器按页提交数据与断点，外层事务会破坏独立批次和崩溃续传。
     this.pagedGenesis.store.copyScope({ sourceBundleId: manifest.snapshotBundleId, manifest: scoped, now: Date.now() })
     return scoped
@@ -525,6 +522,7 @@ export class DesktopGenesisSnapshotService {
     checkpointId: string; now: number }): string {
     if (!this.signingKeys) throw new Error('Paged Snapshot signing keys are unavailable')
     return promotePagedSnapshot({ runtime: this.runtime, store: this.pagedSnapshotStore,
+      publicKey: id => this.signingKeys!.publicKeySpkiBase64(id),
       sign: (deviceId, material) => this.signingKeys!.signBase64(deviceId, material) },
       { source: this.exportPagedManifest(input), snapshotClass: input.snapshotClass, checkpointId: input.checkpointId, now: input.now }).snapshotBundleId
   }

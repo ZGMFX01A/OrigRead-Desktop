@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi, afterEach } from 'vitest'
 import {
-  generateEphemeralKeyPair,
+  generateEphemeralKeyPair, pairingStartInitiatorPayload, pairingConfirmPayload, pairingCancelPayload,
   computeSharedSecret,
   deriveSessionKey,
   formatSyncUrl,
@@ -14,7 +14,44 @@ import { SyncStateRepository } from './sync-state-repository'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
 import { MemorySecretStore } from '../security/secret-store'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
-import { DesktopPairingCoordinator } from './sync-pairing-coordinator'
+import { createDesktopPairing } from './sync-pairing-coordinator'
+import { DesktopSyncOperationSigner } from './sync-operation-signer'
+import { AccountRepository } from '../accounts/account-repository'
+
+/** 用真实密钥与 SQLite 构建可由对端签名确认的会话，不依赖协调器内部 Map。 */
+function pairingFixture() {
+  const database = new DesktopDatabase(':memory:')
+  const runtime = new SyncRuntimeRepository(database.connection)
+  const state = new SyncStateRepository(database.connection)
+  const secrets = new MemorySecretStore()
+  const accounts = new AccountRepository(database.connection, secrets)
+  const keys = new DesktopSyncDeviceSigningKeyStore(secrets)
+  const authLedger = new DesktopAuthLedgerService(runtime, state)
+  const now = Date.now()
+  const binding = { localAccountId: accounts.currentId(), syncSpaceId: 'space-1', lifecycleState: 'ACTIVE' as const,
+    createdAt: now, updatedAt: now, genesisSessionId: null }
+  runtime.upsertBinding(binding)
+  runtime.replaceDeviceIdentity({ deviceId: 'local', witnessId: 'witness', createdAt: now, updatedAt: now })
+  const coordinator = createDesktopPairing({
+    runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
+    accountId: () => accounts.currentId(), listenerPort: () => 8788
+  })
+  accounts.onCurrentChanged(() => coordinator.invalidate())
+  const request = {
+    protocolVersion: 1, syncSpaceId: binding.syncSpaceId, initiatorDeviceId: 'peer', initiatorDisplayName: 'Phone',
+    initiatorPlatform: 'ANDROID', initiatorEphemeralPublicKey: generateEphemeralKeyPair().publicKeySpkiBase64,
+    initiatorStaticPublicKey: keys.publicKeySpkiBase64('peer'), initiatorPort: 8788, nonce: 'nonce', timestamp: now
+  }
+  const signature = keys.signBase64('peer', pairingStartInitiatorPayload(request).toString('utf8'))
+  const start = coordinator.handleStartRequest({ ...request, signature }, '127.0.0.1', 1234)
+  // 使用与握手相同的设备密钥，可独立改变 SAS 和确认意图。
+  const signed = (sasCode: string, confirmed: boolean) => {
+    const fields = { sessionId: start.sessionId, syncSpaceId: start.syncSpaceId, deviceId: 'peer', sasCode,
+      confirmed, timestamp: Date.now() }
+    return { ...fields, signature: keys.signBase64('peer', pairingConfirmPayload(fields).toString('utf8')) }
+  }
+  return { database, coordinator, start, signed, keys, accounts, runtime, binding, state }
+}
 
 describe('R11 Pairing Cryptography and Coordination Tests', () => {
   it('P-256 ECDH derives identical shared secrets and HKDF session keys on both peers (B12, U03)', () => {
@@ -74,112 +111,6 @@ describe('R11 Pairing Cryptography and Coordination Tests', () => {
     expect(fp).toMatch(/^([0-9A-F]{4}:){7}[0-9A-F]{4}$/)
   })
 
-  it('DesktopPairingCoordinator rejects expired sessions on confirm (B27)', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const coordinator = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
-
-    // 构造一个已过期的 session
-    const expiredSessionId = 'test-expired-session'
-    ;(coordinator as any).sessions.set(expiredSessionId, {
-      sessionId: expiredSessionId,
-      syncSpaceId: 'space-1',
-      role: 'INITIATOR',
-      remoteDeviceId: 'peer-dev',
-      remoteDisplayName: 'Peer',
-      remotePlatform: 'ANDROID',
-      remoteStaticPublicKey: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeer',
-      remoteFingerprint: '1234',
-      localFingerprint: '5678',
-      sasCode: 'AAAA-BBBB-CCCC',
-      status: 'WAITING_CONFIRMATION',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt: Date.now() - 1000 // 已经超时
-    })
-
-    await expect(coordinator.confirmSession(expiredSessionId)).rejects.toThrow('Pairing session expired')
-    expect(coordinator.getSession(expiredSessionId)?.status).toBe('EXPIRED')
-  })
-
-  it('DesktopPairingCoordinator handles terminal state without replay vulnerability', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const coordinator = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
-
-    const rejectedSessionId = 'test-rejected-session'
-    ;(coordinator as any).sessions.set(rejectedSessionId, {
-      sessionId: rejectedSessionId,
-      syncSpaceId: 'space-1',
-      role: 'RESPONDER',
-      remoteDeviceId: 'peer-dev',
-      remoteDisplayName: 'Peer',
-      remotePlatform: 'ANDROID',
-      remoteStaticPublicKey: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeer',
-      remoteFingerprint: '1234',
-      localFingerprint: '5678',
-      sasCode: 'AAAA-BBBB-CCCC',
-      status: 'REJECTED',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt: Date.now() + 60000
-    })
-
-    const response = await coordinator.handleConfirmRequest({
-      sessionId: rejectedSessionId,
-      syncSpaceId: 'space-1',
-      deviceId: 'peer-dev',
-      sasCode: 'AAAA-BBBB-CCCC',
-      confirmed: true,
-      timestamp: Date.now(),
-      signature: 'dummy-sig'
-    })
-
-    expect(response.status).toBe('REJECTED')
-  })
-
-  it('DesktopPairingCoordinator getSessionPublicDto does not leak private key or session key (B28)', () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const coordinator = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
-
-    const sessId = 'sec-session-1'
-    ;(coordinator as any).sessions.set(sessId, {
-      sessionId: sessId,
-      syncSpaceId: 'space-1',
-      role: 'INITIATOR',
-      remoteDeviceId: 'peer-dev',
-      remoteDisplayName: 'Peer',
-      remotePlatform: 'ANDROID',
-      remoteStaticPublicKey: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeer',
-      remoteFingerprint: '1234',
-      localFingerprint: '5678',
-      sasCode: 'AAAA-BBBB-CCCC',
-      status: 'WAITING_CONFIRMATION',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt: Date.now() + 60000,
-      ephemeralPrivateKeyPem: '-----BEGIN EC PRIVATE KEY-----\nMIGk...SECRET\n-----END EC PRIVATE KEY-----',
-      sessionKey: Buffer.from('super-secret-session-key-32bytes')
-    })
-
-    const publicDto = coordinator.getSessionPublicDto(sessId)
-    expect(publicDto).not.toBeNull()
-    expect((publicDto as any).ephemeralPrivateKeyPem).toBeUndefined()
-    expect((publicDto as any).sessionKey).toBeUndefined()
-    expect(publicDto?.sessionId).toBe(sessId)
-    expect(publicDto?.sasCode).toBe('AAAA-BBBB-CCCC')
-  })
-
   it('Cross-platform HKDF info constant matches PAIRING_HKDF_INFO_SESSION_KEY (B29)', () => {
     const secret = Buffer.from('shared-ecdh-secret-32-bytes-test')
     const salt = Buffer.from('SAS-1234-5678', 'utf8')
@@ -192,70 +123,89 @@ describe('R11 Pairing Cryptography and Coordination Tests', () => {
     expect(derived.toString('hex')).toBe(derived2.toString('hex'))
   })
 
-  it('PublicPairingStatusDto includes both sas and sasCode aliases for cross-platform compatibility (C03)', () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const coordinator = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
+})
 
-    const sessId = 'compat-session-1'
-    ;(coordinator as any).sessions.set(sessId, {
-      sessionId: sessId,
-      syncSpaceId: 'space-1',
-      role: 'INITIATOR',
-      remoteDeviceId: 'peer-dev-id',
-      remoteDisplayName: 'Android-Peer',
-      remotePlatform: 'ANDROID',
-      remoteStaticPublicKey: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeer',
-      remoteFingerprint: '1234',
-      localFingerprint: '5678',
-      sasCode: 'SAS-1234-ABCD',
-      status: 'WAITING_CONFIRMATION',
-      localConfirmed: true,
-      remoteConfirmed: false,
-      expiresAt: Date.now() + 60000
-    })
-
-    const dto = coordinator.getSessionPublicDto(sessId)
-    expect(dto).not.toBeNull()
-    expect(dto?.sas).toBe('SAS-1234-ABCD')
-    expect(dto?.sasCode).toBe('SAS-1234-ABCD')
-    expect(dto?.peerDeviceId).toBe('peer-dev-id')
-    expect(dto?.isLocalConfirmed).toBe(true)
-    expect(dto?.isPeerConfirmed).toBe(false)
+describe('R11 authenticated pairing state', () => {
+  const fixtures: ReturnType<typeof pairingFixture>[] = []
+  // 每项独立建库，并回收所有签名和时钟资源。
+  function open() {
+    const fixture = pairingFixture()
+    fixtures.push(fixture)
+    return fixture
+  }
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const fixture of fixtures.splice(0)) fixture.database.close()
   })
 
-  it('DesktopPairingCoordinator confirmSession ignores in-flight responses if session is in terminal state (C04)', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const coordinator = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1)
+  it('rejects expired sessions on confirm (B27)', async () => {
+    const { coordinator, start } = open()
+    vi.spyOn(Date, 'now').mockReturnValue(start.expiresAt)
+    await expect(coordinator.confirmSession(start.sessionId)).rejects.toThrow('Pairing session expired')
+    expect(coordinator.getSession(start.sessionId)?.status).toBe('EXPIRED')
+  })
 
-    const sessId = 'cancelled-session-1'
-    ;(coordinator as any).sessions.set(sessId, {
-      sessionId: sessId,
-      syncSpaceId: 'space-1',
-      role: 'INITIATOR',
-      remoteDeviceId: 'peer-dev-id',
-      remoteDisplayName: 'Peer',
-      remotePlatform: 'ANDROID',
-      remoteStaticPublicKey: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpeer',
-      remoteFingerprint: '1234',
-      localFingerprint: '5678',
-      sasCode: 'SAS-1234-ABCD',
-      status: 'CANCELLED',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt: Date.now() + 60000
-    })
+  it('validates the signature before consuming a mismatched SAS or a rejection', async () => {
+    const { coordinator, signed, start } = open()
+    const request = signed(start.sasCode, true)
+    for (const forged of [{ ...request, sasCode: 'wrong' }, { ...request, confirmed: false },
+      { ...request, deviceId: 'other' }, { ...request, syncSpaceId: 'different' }]) {
+      expect((await coordinator.handleConfirmRequest(forged)).status).toBe('REJECTED')
+      expect(coordinator.getSession(start.sessionId)?.status).toBe('WAITING_CONFIRMATION')
+    }
+    expect((await coordinator.handleConfirmRequest(request)).status).toBe('WAITING_PEER')
+    expect(coordinator.getSession(start.sessionId)?.remoteConfirmed).toBe(true)
+  })
 
-    // 终态会话直接返回当前状态，严禁转为 CONFIRMED
-    const res = await coordinator.confirmSession(sessId)
-    expect(res.status).toBe('CANCELLED')
-    expect(coordinator.getSession(sessId)?.status).toBe('CANCELLED')
+  it.each(['sas', 'reject'])('makes an authenticated refusal irreversible: %s', async reason => {
+    const { coordinator, signed, start } = open()
+    const refusal = reason === 'sas' ? signed('wrong', true) : signed(start.sasCode, false)
+    expect((await coordinator.handleConfirmRequest(refusal)).status).toBe('REJECTED')
+    expect((await coordinator.handleConfirmRequest(signed(start.sasCode, true))).status).toBe('REJECTED')
+    expect(coordinator.getSession(start.sessionId)?.status).toBe('REJECTED')
+  })
+
+  it('keeps compatible public aliases and excludes secrets and account data (B28/C03)', async () => {
+    const { coordinator, signed, start } = open()
+    await coordinator.handleConfirmRequest(signed(start.sasCode, true))
+    const dto = coordinator.getSessionPublicDto(start.sessionId)
+    expect(dto).toMatchObject({ sessionId: start.sessionId, sas: start.sasCode, sasCode: start.sasCode,
+      peerDeviceId: 'peer', isLocalConfirmed: false, isPeerConfirmed: true })
+    expect(dto).not.toHaveProperty('origin')
+    expect(dto).not.toHaveProperty('localEphemeralPrivateKeyPem')
+    expect(dto).not.toHaveProperty('sessionKeyBase64')
+  })
+
+  it('cannot revive a cancelled session (C04)', async () => {
+    const { coordinator, keys, start } = open()
+    const fields = { sessionId: start.sessionId, deviceId: 'peer', timestamp: Date.now(), reason: 'USER_CANCELLED' }
+    coordinator.handleCancelRequest({ ...fields, signature: keys.signBase64('peer', pairingCancelPayload(fields).toString('utf8')) })
+    vi.spyOn(Date, 'now').mockReturnValue(start.expiresAt)
+    expect((await coordinator.confirmSession(start.sessionId)).status).toBe('CANCELLED')
+  })
+
+  it('invalidates old requests on implicit account selection, switch back and deletion', async () => {
+    const { accounts, coordinator, binding, signed, start, runtime, state } = open()
+    const origin = coordinator.captureOrigin()
+    const other = accounts.add({ type: 'local' })
+    runtime.upsertBinding({ ...binding, localAccountId: other.id, syncSpaceId: 'other' })
+    expect(coordinator.listSessions()).toEqual([])
+    expect(coordinator.getSessionPublicDto(start.sessionId)).toBeNull()
+    expect((await coordinator.handleConfirmRequest(signed(start.sasCode, true))).status).toBe('EXPIRED')
+    expect(runtime.findBinding(other.id)?.syncSpaceId).toBe('other')
+    expect(state.listTrustedDevices('other')).toEqual([])
+    accounts.switchTo(binding.localAccountId)
+    expect(origin.signal.aborted).toBe(true)
+    await expect(coordinator.confirmSession(start.sessionId)).rejects.toThrow('not found')
+    const restored = coordinator.captureOrigin()
+    accounts.delete(binding.localAccountId)
+    expect(restored.signal.aborted).toBe(true)
+  })
+
+  it('refuses confirmation after rebinding the same local account', async () => {
+    const { runtime, coordinator, binding, start, signed } = open()
+    runtime.upsertBinding({ ...binding, syncSpaceId: 'another' })
+    await expect(coordinator.handleConfirmRequest(signed(start.sasCode, true))).rejects.toThrow('PAIRING_ACCOUNT_CHANGED')
+    expect(coordinator.getSession(start.sessionId)?.remoteConfirmed).toBe(false)
   })
 })

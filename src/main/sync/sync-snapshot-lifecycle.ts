@@ -1,16 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { statfsSync } from 'node:fs'
-import { SNAPSHOT_PAGE_BYTES, type SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
-import { coverageDominates } from '../../shared/sync-protocol'
+import { PAGED_SNAPSHOT_FORMAT, SNAPSHOT_PAGE_BYTES, type SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
+import { dominatedSnapshots, snapshotDependencies, type Collection } from './sync-snapshot-retirement'
+import type { SyncSnapshotValidationCache } from './sync-snapshot-validation-cache'
 import { SyncSnapshotResourceBudget } from './sync-snapshot-resource-budget'
-import { clearSnapshotContent, clearSnapshotTail, collectSnapshotSources } from './sync-snapshot-content-cleanup'
+import { clearSnapshotContent, clearSnapshotTail, collectSnapshotSources, scheduleSourceSweep } from './sync-snapshot-content-cleanup'
 
 /** 分页对象的租约与预约独立于传输；删除只针对已证明被后继覆盖的无引用对象。 */
 export class SyncSnapshotLifecycle {
   readonly budget: SyncSnapshotResourceBudget
   private readonly active = new Map<string, Set<string>>()
-  constructor(private readonly database: DatabaseSync) {
+  constructor(private readonly database: DatabaseSync, private readonly validation: Pick<SyncSnapshotValidationCache, 'forget'>) {
     this.budget = new SyncSnapshotResourceBudget(database)
     database.exec(`CREATE TABLE IF NOT EXISTS sync_snapshot_lease(bundle_id TEXT NOT NULL,owner TEXT NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(bundle_id,owner));
       CREATE TABLE IF NOT EXISTS sync_snapshot_reservation(bundle_id TEXT PRIMARY KEY,peer TEXT NOT NULL,bytes INTEGER NOT NULL,updated_at INTEGER NOT NULL);
@@ -19,6 +20,11 @@ export class SyncSnapshotLifecycle {
 
   /** 与已有暂存约束一致：每 Peer 512 MiB、全局 1 GiB，失败明确返回容量错误。 */
   reserve(manifest: SyncPagedSnapshotManifest, peer: string, now: number): void {
+    this.budget.atomic(() => this.reserveLocked(manifest, peer, now))
+  }
+
+  /** 预约文件工作集与占用 Peer 名额一次提交，限额失败不能留下孤立预算。 */
+  private reserveLocked(manifest: SyncPagedSnapshotManifest, peer: string, now: number): void {
     const bytes = manifest.lanes.reduce((total, lane) => total + lane.pageHashes.length * SNAPSHOT_PAGE_BYTES, 0)
     this.budget.reserve(manifest.snapshotBundleId, bytes)
     if (this.database.prepare('SELECT 1 FROM sync_snapshot_reservation WHERE bundle_id=?').get(manifest.snapshotBundleId)) return
@@ -56,11 +62,30 @@ export class SyncSnapshotLifecycle {
   }
   /** 发布只是中间阶段，尾部和真实正文验收完成前保留容量预约。 */
   published(bundle: string): void { this.database.prepare('UPDATE sync_snapshot_reservation SET updated_at=? WHERE bundle_id=?').run(Date.now(), bundle) }
-  /** 安装执行器完成全部 obligations 后解除预约。 */
+  /** 作业完成后只解除自己的输入；每个对端的交付行独立保留，不能提前解除共用预算。 */
   completed(bundle: string): void {
+    this.budget.atomic(() => {
+      this.database.prepare('DELETE FROM sync_snapshot_job_input WHERE job_id=?').run(bundle)
+      this.releaseCapacity(bundle)
+    })
+  }
+
+  /** 下载正文消费完毕不等于并发安装也完成。未结束的投递、原始安装或合并继续持有预算。 */
+  consumed(bundle: string): void {
+    this.budget.atomic(() => {
+      if (!this.database.prepare('SELECT 1 FROM sync_snapshot_reservation WHERE bundle_id=?').get(bundle)) return
+      const pending = this.database.prepare(`SELECT 1 FROM sync_snapshot_stream_stage WHERE snapshot_bundle_id=? AND state<>'READY'
+        UNION ALL SELECT 1 FROM sync_recovery_capsule WHERE target_snapshot_bundle_id=?
+          AND reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY') LIMIT 1`).get(bundle, bundle)
+      if (!pending) this.releaseCapacity(bundle)
+    })
+  }
+
+  /** 依赖边与工作预算同库提交，重新领用相同根不重复记账。 */
+  private releaseCapacity(bundle: string): void {
+    if (this.database.prepare('SELECT 1 FROM sync_snapshot_job_input WHERE bundle_id=? LIMIT 1').get(bundle)) return
     this.budget.complete(bundle)
     this.database.prepare('DELETE FROM sync_snapshot_reservation WHERE bundle_id=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_job_input WHERE job_id=?').run(bundle)
   }
 
   /** 仅供已核验的私有 capture 重试/丢弃，保留公开清单与保护状态的原有判断。 */
@@ -82,54 +107,97 @@ export class SyncSnapshotLifecycle {
     this.database.prepare('INSERT INTO sync_snapshot_job_input SELECT ?,value FROM json_each(?)').run(job, JSON.stringify([...inputs]))
   }
 
-  /** 不可比较 heads、恢复 capsule、当前 baseline 和活动 lease 均禁止回收。 */
-  collect(input: { now: number; protected: ReadonlySet<string> }): number {
+  /** 仅扫描本轮空间；控制库仍持有原作业时调用者不进入回收。 */
+  collect(input: { space: string; now: number; protected: ReadonlySet<string> }): number {
     this.database.prepare('DELETE FROM sync_snapshot_lease WHERE expires_at<=?').run(input.now)
-    const retained = new Set([...this.active.keys(), ...input.protected])
-    for (const row of this.database.prepare('SELECT DISTINCT bundle_id FROM sync_snapshot_lease').all()) retained.add(String(row.bundle_id))
-    const rows = this.database.prepare('SELECT snapshot_bundle_id,sync_space_id,state,manifest_json,updated_at FROM sync_paged_snapshot').all()
-    const verified = rows.filter(row => row.state === 'VERIFIED').map(row => ({ row, manifest: JSON.parse(String(row.manifest_json)) as SyncPagedSnapshotManifest }))
-    let removed = 0
-    for (const row of rows) {
-      const bundle = String(row.snapshot_bundle_id)
-      if (retained.has(bundle) || Number(row.updated_at) > input.now - RETENTION_MS) continue
-      if (this.hasJobDependency(bundle)) continue
-      if (row.state === 'VERIFIED') {
-        const candidate = verified.find(item => item.row === row)!
-        if (!verified.some(other => other !== candidate && Number(other.row.updated_at) > Number(row.updated_at) && this.covers(other.manifest, candidate.manifest))) continue
-      }
-      this.remove(bundle)
-      removed++
+    this.settlePublishedCopies(input.space)
+    const cutoff = input.now - RETENTION_MS
+    const retained = snapshotDependencies(this.database, input.space, cutoff)
+    for (const id of [...this.active.keys(), ...input.protected]) retained.add(id)
+    const plan = { space: input.space, cutoff, protected: retained }
+    const pending = this.expireTransfers(plan)
+    for (const row of this.database.prepare('SELECT bundle FROM sync_snapshot_resource_budget').all()) retained.add(String(row.bundle))
+    for (const candidate of dominatedSnapshots(this.database, plan)) {
+      this.retire(candidate.bundle, candidate.revision)
+      pending.add(candidate.bundle)
     }
-    return removed
+    for (const bundle of pending) this.remove(bundle)
+    collectSnapshotSources(this.database, this.budget)
+    return pending.size
   }
 
-  /** 容量预约与持久原根都是活动依赖，不受消费租约到期时间影响。 */
-  private hasJobDependency(bundle: string): boolean {
-    return !!this.database.prepare(`SELECT 1 FROM sync_snapshot_resource_budget WHERE bundle=?
-      UNION ALL SELECT 1 FROM sync_snapshot_job_input WHERE bundle_id=? LIMIT 1`).get(bundle, bundle)
+  /** 兼容旧版已发布的单源复制。只有原复制游标、唯一输入和完整发布回执同时存在才解除复制依赖。 */
+  private settlePublishedCopies(space: string): void {
+    const rows = this.database.prepare(`SELECT j.job_id FROM sync_snapshot_job_input j
+      JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=j.job_id
+      JOIN sync_snapshot_revision r ON r.bundle_id=j.job_id
+      JOIN sync_snapshot_index_receipt i ON i.bundle=r.bundle_id AND i.revision=r.revision
+      WHERE p.sync_space_id=? AND p.state='VERIFIED' AND i.root=json_extract(p.manifest_json,'$.rootHash')
+        AND NOT EXISTS(SELECT 1 FROM sync_snapshot_job_input other WHERE other.job_id=j.job_id AND other.bundle_id<>j.bundle_id)
+        AND EXISTS(SELECT 1 FROM sync_snapshot_batch_progress b WHERE b.job_id=j.job_id
+          AND instr(b.phase,'scope.pages:'||j.bundle_id||':')=1)
+        AND NOT EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.target_snapshot_bundle_id=j.job_id
+          AND c.reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY'))
+        AND NOT EXISTS(SELECT 1 FROM sync_snapshot_job_input d WHERE d.bundle_id=j.job_id)
+        AND NOT EXISTS(SELECT 1 FROM sync_snapshot_reservation s WHERE s.bundle_id=j.job_id)`).all(space)
+    for (const row of rows) this.completed(String(row.job_id))
   }
 
-  /** 比较同策略真实 coverage，并确认后继保留每个 Genesis 身份，不能只看时间戳。 */
-  private covers(next: SyncPagedSnapshotManifest, previous: SyncPagedSnapshotManifest): boolean {
-    if (next.syncSpaceId !== previous.syncSpaceId || next.policyHash !== previous.policyHash || !coverageDominates(next.coverage, previous.coverage)) return false
-    const values = (bundle: string): Set<string> => new Set(this.database.prepare(`SELECT replication_lane_id,record_json FROM sync_paged_snapshot_record
-      WHERE snapshot_bundle_id=? AND kind='GENESIS'`).all(bundle).map(row => `${row.replication_lane_id}:${JSON.parse(String(row.record_json)).value.genesisBaselineId}`))
-    const retained = values(next.snapshotBundleId)
-    return [...values(previous.snapshotBundleId)].every(value => retained.has(value))
+  /** 过期失联的暂存可以重传；已有签名页仍须经过支配判断。捕获、合并、安装断点不能按 TTL 删除。 */
+  private expireTransfers(input: Collection): Set<string> {
+    const pending = new Set<string>()
+    const rows = this.database.prepare(`SELECT p.snapshot_bundle_id AS bundle,p.state,r.revision,
+        s.bundle_id AS transfer,b.bundle AS reserved
+      FROM sync_paged_snapshot p
+      LEFT JOIN sync_snapshot_revision r ON r.bundle_id=p.snapshot_bundle_id
+      LEFT JOIN sync_snapshot_reservation s ON s.bundle_id=p.snapshot_bundle_id
+      LEFT JOIN sync_snapshot_resource_budget b ON b.bundle=p.snapshot_bundle_id
+      WHERE p.sync_space_id=? AND (p.state='RETIRING' OR
+        (p.state IN ('RECEIVING','INDEXING','VERIFIED') AND max(p.updated_at,coalesce(s.updated_at,0))<=?))`)
+      .all(input.space, input.cutoff)
+    for (const row of rows) {
+      const bundle = String(row.bundle)
+      if (input.protected.has(bundle)) continue
+      if (row.state === 'RETIRING') {
+        pending.add(bundle)
+        continue
+      }
+      if (row.transfer) this.budget.atomic(() => this.releaseCapacity(bundle))
+      else if (row.reserved) continue
+      if (row.state === 'VERIFIED') continue
+      this.retire(bundle, Number(row.revision))
+      pending.add(bundle)
+    }
+    return pending
   }
 
-  /** 内容与辅助索引一起移除，外部受保护 catalog 由调用者传入，避免猜测 journal 生命周期。 */
+  /** 先撤下可读状态和历史 READY，再分批删除大对象；中断时 RETIRING 仅允许继续清理。 */
+  private retire(bundle: string, revision: number): void {
+    this.budget.atomic(() => {
+      const result = this.database.prepare(`UPDATE sync_paged_snapshot SET state='RETIRING' WHERE snapshot_bundle_id=?
+        AND EXISTS(SELECT 1 FROM sync_snapshot_revision WHERE bundle_id=? AND revision=?)`).run(bundle, bundle, revision)
+      if (!result.changes) throw new Error('REVALIDATION_REQUIRED: Snapshot changed before retirement')
+      this.database.prepare(`DELETE FROM sync_recovery_capsule WHERE target_snapshot_bundle_id=? AND reason='SNAPSHOT_INSTALL_READY'
+        AND capsule_id='paged-install:'||sync_space_id||':'||target_snapshot_bundle_id`).run(bundle)
+      this.database.prepare(`DELETE FROM sync_snapshot_stream_stage WHERE snapshot_bundle_id=?
+        AND json_extract(manifest_json,'$.formatVersion')=?`).run(bundle, PAGED_SNAPSHOT_FORMAT)
+    })
+  }
+
+  /** 目录仍可作为派生清单的原始身份；只删除已退役分页对象自己的内容、断点和校验回执。 */
   private remove(bundle: string): void {
+    this.validation.forget(bundle)
     clearSnapshotContent(this.database, bundle)
     clearSnapshotTail(this.database, bundle)
-    this.database.prepare('DELETE FROM sync_paged_snapshot WHERE snapshot_bundle_id=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_revision WHERE bundle_id=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_reservation WHERE bundle_id=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_batch_progress WHERE job_id=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_resource_usage WHERE bundle=?').run(bundle)
-    this.database.prepare('DELETE FROM sync_snapshot_resource_usage_version WHERE bundle=?').run(bundle)
-    collectSnapshotSources(this.database)
+    this.budget.atomic(() => {
+      this.database.prepare("DELETE FROM sync_paged_snapshot WHERE snapshot_bundle_id=? AND state='RETIRING'").run(bundle)
+      this.database.prepare('DELETE FROM sync_snapshot_revision WHERE bundle_id=?').run(bundle)
+      this.database.prepare('DELETE FROM sync_snapshot_index_receipt WHERE bundle=?').run(bundle)
+      this.database.prepare('DELETE FROM sync_snapshot_batch_progress WHERE job_id=?').run(bundle)
+      this.database.prepare('DELETE FROM sync_snapshot_resource_usage WHERE bundle=?').run(bundle)
+      this.database.prepare('DELETE FROM sync_snapshot_resource_usage_version WHERE bundle=?').run(bundle)
+      scheduleSourceSweep(this.database)
+    })
   }
 }
 /** 复用现有 LAN 暂存保留时长与资源预算，已发布 heads 不受该容量预约限制。 */

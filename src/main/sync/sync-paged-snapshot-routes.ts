@@ -61,7 +61,10 @@ function latest(dependencies: Dependencies, request: RouteRequest): RouteRespons
   const lanes = new Set(manifest.lanes.filter(lane => enabled(policy, lane.replicationLaneId) &&
     (!requested?.length || requested.includes(lane.replicationLaneId))).map(lane => lane.replicationLaneId))
   if (!lanes.has('AUTH') || !lanes.has('CORE_META') || requested?.some(lane => !lanes.has(lane))) return { status: 200, body: null }
-  return { status: 200, body: dependencies.genesis.exportPagedManifest({ snapshotBundleId: bundle.snapshotBundleId, selectedLanes: lanes }) }
+  const selected = dependencies.genesis.exportPagedManifest({ snapshotBundleId: bundle.snapshotBundleId, selectedLanes: lanes })
+  // 拉取没有显式 commit，签名清单与后续每页请求都只续期当前 transport peer 的租约。
+  dependencies.genesis.pagedSnapshotStore.lifecycle.pin(selected.snapshotBundleId, request.remoteDeviceId)
+  return { status: 200, body: selected }
 }
 
 /** 同一 ID 绑定作者清单和 transport peer，续传不得改写来源或固定视图。 */
@@ -81,12 +84,15 @@ function stageManifest(dependencies: Dependencies, request: RouteRequest): Route
     AND reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY')`).get(request.syncSpaceId, manifest.snapshotBundleId)) {
     throw new Error('SNAPSHOT_CONFLICT: unfinished Snapshot has no original transport stage')
   }
-  dependencies.genesis.pagedSnapshotStore.lifecycle.reserve(manifest, request.remoteDeviceId, Date.now())
-  dependencies.genesis.pagedSnapshotStore.lifecycle.pin(manifest.snapshotBundleId, request.remoteDeviceId)
-  dependencies.genesis.pagedSnapshotStore.beginReceive(manifest, Date.now())
-  dependencies.runtime.upsertSnapshotStreamStage({ syncSpaceId: request.syncSpaceId, snapshotBundleId: manifest.snapshotBundleId,
-    sourceSnapshotBundleId: manifest.sourceSnapshotBundleId, transportPeerDeviceId: request.remoteDeviceId, manifestJson: encoded,
-    state: existing?.state ?? 'RECEIVING', createdAt: existing?.createdAt ?? Date.now(), updatedAt: Date.now() })
+  const now = Date.now()
+  dependencies.runtime.writeTransaction(() => {
+    const store = dependencies.genesis.pagedSnapshotStore
+    store.stageTransfer(manifest, request.remoteDeviceId, now)
+    store.lifecycle.pin(manifest.snapshotBundleId, request.remoteDeviceId, now)
+    dependencies.runtime.upsertSnapshotStreamStage({ syncSpaceId: request.syncSpaceId, snapshotBundleId: manifest.snapshotBundleId,
+      sourceSnapshotBundleId: manifest.sourceSnapshotBundleId, transportPeerDeviceId: request.remoteDeviceId, manifestJson: encoded,
+      state: existing?.state ?? 'RECEIVING', createdAt: existing?.createdAt ?? now, updatedAt: now })
+  })
   return { status: 200, body: { accepted: true } }
 }
 
@@ -105,7 +111,9 @@ function page(dependencies: Dependencies, request: RouteRequest): RouteResponse 
       throw new Error('SNAPSHOT_INCOMPATIBLE: Snapshot source is not exportable')
     }
     requirePolicy(dependencies, { ...manifest, lanes: manifest.lanes.filter(item => item.replicationLaneId === lane) })
-    return { status: 200, body: dependencies.genesis.exportPagedPage({ snapshotBundleId: bundleId, lane, pageIndex }) }
+    const body = dependencies.genesis.exportPagedPage({ snapshotBundleId: bundleId, lane, pageIndex })
+    dependencies.genesis.pagedSnapshotStore.lifecycle.pin(bundleId, request.remoteDeviceId)
+    return { status: 200, body }
   }
   const manifest = staged(dependencies, request)
   requireAuthor(dependencies, manifest)

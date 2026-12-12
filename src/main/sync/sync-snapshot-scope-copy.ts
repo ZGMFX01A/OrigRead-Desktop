@@ -43,14 +43,17 @@ export class SyncSnapshotScopeCopier {
     }
     if (store.find(request.sourceBundleId)?.state !== 'VERIFIED') throw new Error('SNAPSHOT_CORRUPTED: scope source is not verified')
     derived.requireComplete(request.sourceBundleId)
-    store.lifecycle.protectInputs(target, new Set([request.sourceBundleId]))
-    store.lifecycle.budget.reserve(target, 0)
-    store.beginReceive(request.manifest, request.now)
+    store.lifecycle.budget.atomic(() => {
+      store.beginReceive(request.manifest, request.now)
+      store.lifecycle.protectInputs(target, new Set([request.sourceBundleId]))
+      store.lifecycle.budget.reserve(target, 0)
+    })
     for (const lane of request.manifest.lanes) {
       this.pages({ source: request.sourceBundleId, target, lane: lane.replicationLaneId })
       this.records({ source: request.sourceBundleId, target, lane: lane.replicationLaneId })
     }
-    store.publish(request.manifest, request.now)
+    // 完整复制后页面和索引均拥有独立身份；读取由传输租约保护，安装另行预约。
+    store.publish(request.manifest, request.now, 'SCOPE')
   }
 
   /** Recovery 私有索引原列复制到输出身份，页面在锁外按既有顺序编码。 */

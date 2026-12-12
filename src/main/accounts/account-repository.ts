@@ -23,6 +23,13 @@ interface AccountRow {
 export class AccountRepository {
   constructor(private readonly database: DatabaseSync, private readonly secrets: SecretStore, private readonly accountId?: number) {}
 
+  private currentChanged?: () => void
+
+  /** 统一覆盖显式切换、添加后自动选中、添加失败回切和删除当前账户。 */
+  onCurrentChanged(listener: () => void): void {
+    this.currentChanged = listener
+  }
+
   snapshot(): AccountSnapshot {
     return { currentAccountId: this.currentId(), accounts: this.list() }
   }
@@ -129,10 +136,12 @@ export class AccountRepository {
   switchTo(id: number): AccountRecord {
     const account = this.get(id)
     if (!account) throw new Error('目标账户不存在')
+    const changed = this.currentIdUnsafe() !== id
     this.database.prepare(`
       INSERT INTO app_settings (key,value,updated_at) VALUES (?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
     `).run(CURRENT_ACCOUNT_SETTING_KEY, String(id), Date.now())
+    if (changed) this.currentChanged?.()
     return account
   }
 

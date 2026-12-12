@@ -1,1249 +1,313 @@
-import { randomUUID } from 'node:crypto'
-import type { SyncStateRepository, SyncTrustedDeviceRecord } from './sync-state-repository'
-import { computeActiveGrant, type SyncRuntimeRepository } from './sync-runtime-repository'
 import type { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
-import type { DesktopAuthLedgerService } from './sync-auth-ledger'
-import {
-  SYNC_PROTOCOL_VERSION,
-  generateEphemeralKeyPair,
-  signWithKey,
-  verifyWithSpkiKey,
-  computeSharedSecret,
-  deriveSessionKey,
-  formatSyncUrl,
-  pairingStartInitiatorPayload,
-  pairingStartResponderPayload,
-  pairingConfirmPayload,
-  pairingConfirmResponsePayload,
-  pairingCancelPayload,
-  syncSasCode,
-  syncDeviceFingerprint,
-  type PairingStartRequest,
-  type PairingStartResponse,
-  type PairingConfirmRequest,
-  type PairingConfirmResponse,
-  type PairingCancelRequest,
-  type PublicPairingStatusDto,
-  type SyncHandshakeHello,
-  type SyncHandshakeTranscript
-} from './sync-pairing'
-import { canonicalJson, sha256Hex } from './sync-operation-canonicalizer'
-import { authObjectId, authSigningDigest, authSigningMaterial } from './sync-auth-wire'
-import type { SyncAuthLedgerPage, SyncAuthProtocolObject } from '../../shared/sync-protocol'
-import { SyncHttpEndpointSession } from './sync-http-session'
-import { SyncLanPeerTlsClient } from './sync-lan-tls'
+import type { PairingCancelRequest, PairingConfirmRequest, PairingConfirmResponse,
+  PairingStartRequest, PairingStartResponse, PublicPairingStatusDto } from './sync-pairing'
+import { PairingHandshake } from './pairing-handshake'
+import { PairingPeer } from './pairing-peer'
+import { PairingSessions, pending, pairingFailure, publicPairingStatus, type PairingSessionListener,
+  type ActivePairingSession, type PairingOrigin } from './pairing-sessions'
+import { PairingSignatures, confirmationError, verifyCancellation, verifyReceipt } from './pairing-signatures'
+import { PairingTrust, type PairingStorage } from './pairing-trust'
 
-const MAX_CLOCK_SKEW_MS = 120_000
-const SESSION_EXPIRY_MS = 180_000
+export type { ActivePairingSession, PairingSessionListener } from './pairing-sessions'
 
-export interface ActivePairingSession {
-  sessionId: string
-  syncSpaceId: string
-  role: 'INITIATOR' | 'RESPONDER'
-  remoteDeviceId: string
-  remoteDisplayName: string
-  remotePlatform: string
-  remoteStaticPublicKey: string
-  remoteFingerprint: string
-  localFingerprint: string
-  sasCode: string
-  status: 'WAITING_CONFIRMATION' | 'WAITING_PEER' | 'CONFIRMED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED'
-  localConfirmed: boolean
-  remoteConfirmed: boolean
-  expiresAt: number
-  remoteEndpoint?: { host: string; port: number; localBindAddress?: string }
-  sessionKeyBase64?: string
-  localEphemeralPrivateKeyPem?: string
-  failureMessage?: string
-  cancellationOrigin?: 'LOCAL' | 'PEER'
+/** 沿用 R11 已签名确认的轮询间隔。 */
+const POLL_INTERVAL_MS = 1_500
+
+interface PairingDependencies extends PairingStorage {
+  keys: DesktopSyncDeviceSigningKeyStore
+  accountId: () => number
+  listenerPort: () => number
 }
 
-export type PairingSessionListener = (session: ActivePairingSession) => void
+interface PairingTargetOptions {
+  mode?: PairingStartRequest['mode']
+  localBindAddress?: string
+  origin?: PairingOrigin
+}
 
-/**
- * 桌面端 Authenticated Interactive Pairing 协调器。
- *
- * 遵循 R11 规范与整改要求：
- * 1. 临时密钥对交换 + 静态身份密钥绑定；
- * 2. 真实 P-256 ECDH 计算共享密钥，并通过 HKDF-SHA256 派生安全会话密钥（B12, U03）；
- * 3. 完整 handshake transcript 计算 SAS 和双方设备指纹；
- * 4. 显式传递与使用真实监听端口（B07）；
- * 5. 空间加入与协商支持（B05, U02）；
- * 6. 发起方先确认与接收方后确认的双向收敛及防分叉处理（B06）；
- * 7. 终态不可逆与防重放校验（B13）；
- * 8. 会话超时严格检查（B27）；
- * 9. RFC 3986/6874 合规的 IPv6/IPv4 URL 格式化（B24）；
- * 10. 符合 R10 AUTH 规范的 MEMBER_GRANT 生成与签名，杜绝吞异常（B09）。
- */
+/** 配对组装点：网络、签名、会话和持久授权各自只拥有本职责的数据。 */
+export function createDesktopPairing(deps: PairingDependencies): DesktopPairingCoordinator {
+  const sessions = new PairingSessions(deps.runtime, deps.accountId)
+  return new DesktopPairingCoordinator({
+    sessions, peer: new PairingPeer(deps.keys), trust: new PairingTrust(deps, sessions),
+    handshake: new PairingHandshake(deps.keys, deps.listenerPort), signatures: new PairingSignatures(deps.keys)
+  })
+}
+
+interface PairingPorts {
+  sessions: PairingSessions
+  peer: PairingPeer
+  trust: PairingTrust
+  handshake: PairingHandshake
+  signatures: PairingSignatures
+}
+
+/** 负责串联握手、用户确认和授权提交。网络期间允许接收回调与取消，返回后重读当前快照。 */
 export class DesktopPairingCoordinator {
-  private readonly sessions = new Map<string, ActivePairingSession>()
-  private readonly listeners = new Set<PairingSessionListener>()
+  private onReset?: () => void
+  private readonly outgoing = new Map<PairingOrigin, Promise<ActivePairingSession>>()
+  private readonly commits = new Map<PairingOrigin, Promise<ActivePairingSession>>()
 
-  constructor(
-    private readonly runtime: SyncRuntimeRepository,
-    private readonly state: SyncStateRepository,
-    private readonly keyStore: DesktopSyncDeviceSigningKeyStore,
-    private readonly authLedger: DesktopAuthLedgerService,
-    private readonly localAccountId: () => number,
-    private readonly localListenerPort?: () => number,
-    private readonly prepareJoinedSpaceIdentities?: (syncSpaceId: string, localAccountId: number, now: number) => void
-  ) {}
+  constructor(private readonly ports: PairingPorts) {}
 
   onSessionUpdated(listener: PairingSessionListener): () => void {
-    this.listeners.add(listener)
-    return () => this.listeners.delete(listener)
-  }
-
-  private notify(session: ActivePairingSession): void {
-    for (const listener of this.listeners) {
-      try { listener(session) } catch { /* ignore */ }
-    }
+    return this.ports.sessions.subscribe(listener)
   }
 
   listSessions(): ActivePairingSession[] {
-    const now = Date.now()
-    const active: ActivePairingSession[] = []
-    for (const [id, s] of this.sessions) {
-      if (s.expiresAt <= now && (s.status === 'WAITING_CONFIRMATION' || s.status === 'WAITING_PEER')) {
-        s.status = 'EXPIRED'
-      }
-      active.push(s)
-    }
-    return active
+    return this.ports.sessions.list()
   }
 
-  getSession(sessionId: string): ActivePairingSession | null {
-    const session = this.sessions.get(sessionId) ?? null
-    if (session && session.expiresAt <= Date.now() && (session.status === 'WAITING_CONFIRMATION' || session.status === 'WAITING_PEER')) {
-      session.status = 'EXPIRED'
-    }
-    return session
+  getSession(id: string): ActivePairingSession | null {
+    return this.ports.sessions.get(id)
   }
 
-  /**
-   * 仅返回用于外部查询的安全公开状态 DTO，杜绝私钥与会话密钥泄露 (B28)
-   */
-  getSessionPublicDto(sessionId: string): PublicPairingStatusDto | null {
-    const session = this.getSession(sessionId)
-    if (!session) return null
-    return {
-      sessionId: session.sessionId,
-      syncSpaceId: session.syncSpaceId,
-      role: session.role,
-      status: session.status,
-      peerDeviceId: session.remoteDeviceId,
-      peerDisplayName: session.remoteDisplayName,
-      peerPlatform: session.remotePlatform,
-      sas: session.sasCode,
-      initiatorFingerprint: session.role === 'INITIATOR' ? session.localFingerprint : session.remoteFingerprint,
-      responderFingerprint: session.role === 'INITIATOR' ? session.remoteFingerprint : session.localFingerprint,
-      expiresAt: session.expiresAt,
-      isLocalConfirmed: session.localConfirmed,
-      isPeerConfirmed: session.remoteConfirmed,
-      targetHost: session.remoteEndpoint?.host ?? null,
-      targetPort: session.remoteEndpoint?.port ?? null,
-      failureMessage: session.failureMessage,
-      cancellationOrigin: session.cancellationOrigin,
-
-      // 兼容别名
-      remoteDeviceId: session.remoteDeviceId,
-      remoteDisplayName: session.remoteDisplayName,
-      remotePlatform: session.remotePlatform,
-      remoteFingerprint: session.remoteFingerprint,
-      localFingerprint: session.localFingerprint,
-      sasCode: session.sasCode,
-      localConfirmed: session.localConfirmed,
-      remoteConfirmed: session.remoteConfirmed
-    }
+  getSessionPublicDto(id: string): PublicPairingStatusDto | null {
+    const session = this.getSession(id)
+    return session && publicPairingStatus(session)
   }
 
-  /**
-   * 处理对端（作为 Initiator）发起的配对握手请求。
-   */
+  captureOrigin(): PairingOrigin {
+    return this.ports.sessions.capture()
+  }
+
+  /** 手动地址可能已受信任，仍必须验证与发起时相同的账号代次、空间和设备。 */
+  requireOrigin(origin: PairingOrigin): void {
+    this.ports.sessions.requireOrigin(origin)
+  }
+
+  /** 主进程接收全量失效通知，旧账户会话不逐条广播给新页面。 */
+  onSessionsReset(listener: () => void): void {
+    this.onReset = listener
+  }
+
+  /** 同步撤销旧代次，禁止迟到的网络响应触及新账户。 */
+  invalidate(): void {
+    this.ports.sessions.invalidate()
+    this.onReset?.()
+  }
+
+  /** 关闭服务时连同用户操作之外的轮询、入站授权拉取一起排空。 */
+  async stop(): Promise<void> {
+    this.invalidate()
+    await Promise.allSettled([...this.outgoing.values(), ...this.commits.values()])
+  }
+
+  /** 只使用签名中的业务端口，不信任临时源端口。 */
   handleStartRequest(request: PairingStartRequest, remoteHost: string, _remotePort: number): PairingStartResponse {
-    if (request.protocolVersion !== SYNC_PROTOCOL_VERSION) {
-      throw new Error(`Protocol version mismatch: expected ${SYNC_PROTOCOL_VERSION}, got ${request.protocolVersion}`)
-    }
-    const now = Date.now()
-    if (Math.abs(now - request.timestamp) > MAX_CLOCK_SKEW_MS) {
-      throw new Error('Pairing request expired: clock skew too large')
-    }
-
-    // 端口修复（B07）：强制校验请求方显式声明的 listener 端口，杜绝回退 TCP 源临时端口
-    if (!request.initiatorPort || request.initiatorPort <= 0 || request.initiatorPort > 65535) {
-      throw new Error('Pairing request rejected: invalid or missing initiatorPort')
-    }
-
-    const localPort = this.localListenerPort ? this.localListenerPort() : 0
-    if (!localPort || localPort <= 0) {
-      throw new Error('Local LAN listener port is not ready for pairing')
-    }
-
-    const accountId = this.localAccountId()
-    const binding = this.runtime.findBinding(accountId)
-    const localDevice = this.runtime.findDeviceIdentity()
-    if (!binding || !localDevice) {
-      throw new Error('Local Sync Space or device identity is not initialized')
-    }
-
-    // 空间协商模式（B05, U02）：支持跨不同初始 Space 的加入
-    let negotiatedSpaceId = binding.syncSpaceId
-    if (request.syncSpaceId !== binding.syncSpaceId) {
-      if (request.mode === 'JOIN_TARGET' || request.mode === 'MATCH_OR_JOIN' || !request.mode) {
-        // 对端加入本机 Space
-        negotiatedSpaceId = binding.syncSpaceId
-      } else {
-        throw new Error(`Sync Space mismatch: expected ${binding.syncSpaceId}, got ${request.syncSpaceId}`)
-      }
-    }
-
-    // 验证 Initiator 签名（载荷必须包含 initiatorPort，B07）
-    const initPayload = pairingStartInitiatorPayload(
-      request.syncSpaceId,
-      request.initiatorDeviceId,
-      request.initiatorEphemeralPublicKey,
-      request.nonce,
-      request.timestamp,
-      request.initiatorPort,
-      request.mode ?? 'MATCH_OR_JOIN'
-    )
-    const valid = verifyWithSpkiKey(request.initiatorStaticPublicKey, initPayload, request.signature)
-    if (!valid) {
-      throw new Error('Initiator signature verification failed')
-    }
-
-    // 生成 Responder 临时密钥对与 Nonce
-    const { publicKeySpkiBase64: responderEphemeralPub, privateKeyPem: responderEphemeralPriv } = generateEphemeralKeyPair()
-    const responderNonce = randomUUID().replaceAll('-', '')
-    const localStaticPublicKey = this.keyStore.publicKeySpkiBase64(localDevice.deviceId)
-
-    // 构建完整 Handshake Transcript
-    const initiatorHello: SyncHandshakeHello = {
-      protocolVersion: request.protocolVersion,
-      syncSpaceId: request.syncSpaceId,
-      deviceId: request.initiatorDeviceId,
-      ephemeralPublicKey: request.initiatorEphemeralPublicKey,
-      nonce: request.nonce
-    }
-    const responderHello: SyncHandshakeHello = {
-      protocolVersion: SYNC_PROTOCOL_VERSION,
-      syncSpaceId: negotiatedSpaceId,
-      deviceId: localDevice.deviceId,
-      ephemeralPublicKey: responderEphemeralPub,
-      nonce: responderNonce
-    }
-    const transcript: SyncHandshakeTranscript = {
-      initiator: initiatorHello,
-      responder: responderHello,
-      staticIdentityKeys: [request.initiatorStaticPublicKey, localStaticPublicKey]
-    }
-
-    const sas = syncSasCode(transcript)
-    const initFingerprint = syncDeviceFingerprint(request.initiatorStaticPublicKey)
-    const respFingerprint = syncDeviceFingerprint(localStaticPublicKey)
-    const sessionId = randomUUID()
-    const expiresAt = now + SESSION_EXPIRY_MS
-
-    // 真实 P-256 ECDH 共享秘密协商与 HKDF 会话密钥派生（统一使用统一 info 常量，B29）
-    let sessionKeyBase64: string | undefined
-    try {
-      const sharedSecret = computeSharedSecret(responderEphemeralPriv, request.initiatorEphemeralPublicKey)
-      const sessionKey = deriveSessionKey(
-        sharedSecret,
-        Buffer.from(sas, 'utf8')
-      )
-      sessionKeyBase64 = sessionKey.toString('base64')
-    } catch (err) {
-      console.warn('ECDH session key derivation failed:', err)
-    }
-
-    const session: ActivePairingSession = {
-      sessionId,
-      syncSpaceId: negotiatedSpaceId,
-      role: 'RESPONDER',
-      remoteDeviceId: request.initiatorDeviceId,
-      remoteDisplayName: request.initiatorDisplayName,
-      remotePlatform: request.initiatorPlatform,
-      remoteStaticPublicKey: request.initiatorStaticPublicKey,
-      remoteFingerprint: initFingerprint,
-      localFingerprint: respFingerprint,
-      sasCode: sas,
-      status: 'WAITING_CONFIRMATION',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt,
-      remoteEndpoint: { host: remoteHost, port: request.initiatorPort },
-      sessionKeyBase64,
-      localEphemeralPrivateKeyPem: responderEphemeralPriv
-    }
-    this.sessions.set(sessionId, session)
-    this.notify(session)
-
-    // Responder 签名响应 payload（包含真实 responderPort，B07）
-    const respPayload = pairingStartResponderPayload(
-      sessionId,
-      negotiatedSpaceId,
-      localDevice.deviceId,
-      responderEphemeralPub,
-      responderNonce,
-      sas,
-      localPort
-    )
-    const signature = this.keyStore.signBase64(localDevice.deviceId, respPayload.toString('utf8'))
-
-    return {
-      sessionId,
-      protocolVersion: SYNC_PROTOCOL_VERSION,
-      syncSpaceId: negotiatedSpaceId,
-      responderDeviceId: localDevice.deviceId,
-      responderDisplayName: `OrigRead-Desktop-${localDevice.deviceId.slice(0, 6)}`,
-      responderPlatform: 'DESKTOP',
-      responderEphemeralPublicKey: responderEphemeralPub,
-      responderStaticPublicKey: localStaticPublicKey,
-      responderPort: localPort,
-      nonce: responderNonce,
-      timestamp: now,
-      sasCode: sas,
-      initiatorFingerprint: initFingerprint,
-      responderFingerprint: respFingerprint,
-      expiresAt,
-      signature
-    }
+    const { session, response } = this.ports.handshake.accept(this.captureOrigin(), request, remoteHost)
+    this.ports.sessions.add(session)
+    return response
   }
 
-  /**
-   * 处理对端发来的确认请求。
-   */
-  async handleConfirmRequest(request: PairingConfirmRequest): Promise<PairingConfirmResponse> {
-    const session = this.sessions.get(request.sessionId)
-    if (!session) {
-      return { sessionId: request.sessionId, status: 'EXPIRED', message: 'Pairing session not found' }
-    }
-
-    const localDevice = this.runtime.findDeviceIdentity()
-    const now = Date.now()
-
-    // 终态不可逆与防重放校验（B13）
-    if (session.status === 'CONFIRMED') {
-      const respPayload = pairingConfirmResponsePayload(session.sessionId, 'CONFIRMED', now)
-      const signature = localDevice ? this.keyStore.signBase64(localDevice.deviceId, respPayload.toString('utf8')) : undefined
-      return { sessionId: session.sessionId, status: 'CONFIRMED', signature, timestamp: now }
-    }
-    if (session.status === 'REJECTED' || session.status === 'EXPIRED' || session.status === 'CANCELLED') {
-      return { sessionId: session.sessionId, status: session.status, message: `Pairing session is ${session.status}` }
-    }
-    if (session.expiresAt <= now) {
-      session.status = 'EXPIRED'
-      this.notify(session)
-      return { sessionId: session.sessionId, status: 'EXPIRED', message: 'Pairing session expired' }
-    }
-
-    if (request.syncSpaceId !== session.syncSpaceId || request.deviceId !== session.remoteDeviceId ||
-      !Number.isFinite(request.timestamp) || Math.abs(now - request.timestamp) > MAX_CLOCK_SKEW_MS) {
-      return { sessionId: session.sessionId, status: 'REJECTED', message: 'Pairing confirmation identity or timestamp is invalid' }
-    }
-
-    if (session.sasCode !== request.sasCode) {
-      session.status = 'REJECTED'
-      this.notify(session)
-      return { sessionId: session.sessionId, status: 'REJECTED', message: 'SAS code mismatch' }
-    }
-
-    // 验签确认 payload
-    const payload = pairingConfirmPayload(
-      request.sessionId,
-      request.syncSpaceId,
-      request.deviceId,
-      request.sasCode,
-      request.confirmed,
-      request.timestamp
-    )
-    const valid = verifyWithSpkiKey(session.remoteStaticPublicKey, payload, request.signature)
-    if (!valid) {
-      return { sessionId: session.sessionId, status: 'REJECTED', message: 'Confirm signature verification failed' }
-    }
-
-    if (!request.confirmed) {
-      session.status = 'REJECTED'
-      this.notify(session)
-      return { sessionId: session.sessionId, status: 'REJECTED', message: 'Peer rejected pairing' }
-    }
-
-    if (session.localConfirmed) {
-      try {
-        await this.commitConfirmedSession(session.sessionId)
-
-        const responseTimestamp = Date.now()
-        const respPayload = pairingConfirmResponsePayload(session.sessionId, 'CONFIRMED', responseTimestamp)
-        const signature = localDevice ? this.keyStore.signBase64(localDevice.deviceId, respPayload.toString('utf8')) : undefined
-        return { sessionId: session.sessionId, status: 'CONFIRMED', signature, timestamp: responseTimestamp }
-      } catch (error) {
-        const latest = this.sessions.get(session.sessionId)
-        if (latest && latest.status !== 'CONFIRMED' && latest.status !== 'REJECTED' && latest.status !== 'EXPIRED' && latest.status !== 'CANCELLED' && latest.expiresAt > Date.now()) {
-          latest.remoteConfirmed = true
-          latest.status = 'WAITING_PEER'
-          latest.failureMessage = error instanceof Error ? error.message : String(error)
-          this.notify(latest)
-        }
-        throw error
-      }
-    }
-
-    session.remoteConfirmed = true
-    session.status = 'WAITING_CONFIRMATION'
-    session.failureMessage = undefined
-    this.notify(session)
-
-    const responseTimestamp = Date.now()
-    const respPayload = pairingConfirmResponsePayload(session.sessionId, 'WAITING_PEER', responseTimestamp)
-    const signature = localDevice ? this.keyStore.signBase64(localDevice.deviceId, respPayload.toString('utf8')) : undefined
-    return { sessionId: session.sessionId, status: 'WAITING_PEER', signature, timestamp: responseTimestamp }
-  }
-
-  /**
-   * 处理对端取消请求。
-   */
-  handleCancelRequest(request: PairingCancelRequest): void {
-    const session = this.sessions.get(request.sessionId)
-    if (!session) {
-      throw new Error('Pairing session not found')
-    }
-    // 强制安全校验（B13）：必须提供完整的认证参数并验签，杜绝未签名恶意取消
-    if (!request.signature || !request.deviceId || !Number.isSafeInteger(request.timestamp) || !request.reason?.trim()) {
-      throw new Error('AUTH_FAILED: Cancel request missing required authentication fields')
-    }
-    const now = Date.now()
-    if (Math.abs(now - request.timestamp) > MAX_CLOCK_SKEW_MS) {
-      throw new Error('AUTH_FAILED: Cancel request expired: clock skew too large')
-    }
-    if (request.deviceId !== session.remoteDeviceId) {
-      throw new Error('AUTH_FAILED: Cancel request device mismatch')
-    }
-    const payload = pairingCancelPayload(request.sessionId, request.deviceId, request.reason, request.timestamp)
-    const valid = verifyWithSpkiKey(session.remoteStaticPublicKey, payload, request.signature)
-    if (!valid) {
-      throw new Error('AUTH_FAILED: Invalid signature on cancel request')
-    }
-    // POST itself is not idempotent. The pairing state machine makes only an authenticated
-    // repeat cancellation of this same session idempotent, so a lost 204 can be recovered.
-    if (session.status === 'CANCELLED') return
-    if (session.status === 'CONFIRMED' || session.status === 'REJECTED' || session.status === 'EXPIRED') {
-      throw new Error(`PAIRING_TERMINAL: session is already ${session.status}`)
-    }
-    if (session.expiresAt <= now) {
-      session.status = 'EXPIRED'
-      this.notify(session)
-      throw new Error('PAIRING_EXPIRED: session expired before cancellation')
-    }
-    session.status = 'CANCELLED'
-    session.localConfirmed = false
-    session.remoteConfirmed = false
-    session.cancellationOrigin = 'PEER'
-    session.failureMessage = `对端已取消配对（${request.reason}）`
-    this.notify(session)
-  }
-
-  /**
-   * 本机发起对局域网目标节点的配对握手。
-   */
-  async initiatePairing(
-    targetHost: string,
-    targetPort: number,
-    mode: 'MATCH_OR_JOIN' | 'JOIN_TARGET' | 'MATCH_EXISTING' = 'MATCH_OR_JOIN',
-    localBindAddress?: string
-  ): Promise<ActivePairingSession> {
-    const accountId = this.localAccountId()
-    const binding = this.runtime.findBinding(accountId)
-    const localDevice = this.runtime.findDeviceIdentity()
-    if (!binding || !localDevice) {
-      throw new Error('Local Sync Space or device identity is not initialized')
-    }
-    if (!Number.isSafeInteger(targetPort) || targetPort < 1 || targetPort > 65_534) {
-      throw new Error('LAN bootstrap port must be between 1 and 65534')
-    }
-
-    // 端口注入与前置就绪校验（B07）
-    const localPort = this.localListenerPort ? this.localListenerPort() : 0
-    if (!localPort || localPort <= 0) {
-      throw new Error('Local LAN listener port is not ready for pairing')
-    }
-
-    const { publicKeySpkiBase64: initiatorEphemeralPub, privateKeyPem: initiatorEphemeralPriv } = generateEphemeralKeyPair()
-    const initiatorNonce = randomUUID().replaceAll('-', '')
-    const localStaticPublicKey = this.keyStore.publicKeySpkiBase64(localDevice.deviceId)
-    const now = Date.now()
-
-    const initPayload = pairingStartInitiatorPayload(
-      binding.syncSpaceId,
-      localDevice.deviceId,
-      initiatorEphemeralPub,
-      initiatorNonce,
-      now,
-      localPort,
-      mode
-    )
-    const signature = this.keyStore.signBase64(localDevice.deviceId, initPayload.toString('utf8'))
-
-    const startReq: PairingStartRequest = {
-      protocolVersion: SYNC_PROTOCOL_VERSION,
-      syncSpaceId: binding.syncSpaceId,
-      initiatorDeviceId: localDevice.deviceId,
-      initiatorDisplayName: `OrigRead-Desktop-${localDevice.deviceId.slice(0, 6)}`,
-      initiatorPlatform: 'DESKTOP',
-      initiatorEphemeralPublicKey: initiatorEphemeralPub,
-      initiatorStaticPublicKey: localStaticPublicKey,
-      initiatorPort: localPort,
-      mode,
-      nonce: initiatorNonce,
-      timestamp: now,
-      signature
-    }
-
-    // 使用 RFC 3986/6874 合规的 URL 格式化（B24）
-    const startResult = await this.postPeerJson(
-      targetHost,
-      targetPort + 1,
-      '/v1/pairing/start',
-      startReq,
-      undefined,
-      undefined,
-      localBindAddress
-    )
-    if (!startResult.ok) {
-      throw new Error(`Pairing start failed (HTTP ${startResult.status}): ${startResult.body}`)
-    }
-    const startResp = JSON.parse(startResult.body) as PairingStartResponse
-    if (
-      startResp.responderDeviceId !== startResult.identity.deviceId ||
-      startResp.responderStaticPublicKey !== startResult.identity.publicKeySpkiBase64
-    ) {
-      throw new Error('TLS bootstrap identity does not match the signed pairing responder identity')
-    }
-
-    // 验证 Responder 端口与签名（B07）
-    if (!startResp.responderPort || startResp.responderPort <= 0 || startResp.responderPort > 65535) {
-      throw new Error('Responder returned invalid or missing responderPort')
-    }
-    const respPayload = pairingStartResponderPayload(
-      startResp.sessionId,
-      startResp.syncSpaceId,
-      startResp.responderDeviceId,
-      startResp.responderEphemeralPublicKey,
-      startResp.nonce,
-      startResp.sasCode,
-      startResp.responderPort
-    )
-    const valid = verifyWithSpkiKey(startResp.responderStaticPublicKey, respPayload, startResp.signature)
-    if (!valid) {
-      throw new Error('Responder signature verification failed during pairing')
-    }
-
-    // 本地复现 Transcript 计算 SAS 码并严格核对
-    const transcript: SyncHandshakeTranscript = {
-      initiator: {
-        protocolVersion: SYNC_PROTOCOL_VERSION,
-        syncSpaceId: binding.syncSpaceId,
-        deviceId: localDevice.deviceId,
-        ephemeralPublicKey: initiatorEphemeralPub,
-        nonce: initiatorNonce
-      },
-      responder: {
-        protocolVersion: startResp.protocolVersion,
-        syncSpaceId: startResp.syncSpaceId,
-        deviceId: startResp.responderDeviceId,
-        ephemeralPublicKey: startResp.responderEphemeralPublicKey,
-        nonce: startResp.nonce
-      },
-      staticIdentityKeys: [localStaticPublicKey, startResp.responderStaticPublicKey]
-    }
-
-    const localSas = syncSasCode(transcript)
-    if (localSas !== startResp.sasCode) {
-      throw new Error(`SAS code mismatch! Potential MITM attack detected: expected ${localSas}, got ${startResp.sasCode}`)
-    }
-
-    // 真实 P-256 ECDH 共享密钥计算与 HKDF 会话密钥派生（统一使用统一 info 常量，B29）
-    let sessionKeyBase64: string | undefined
-    try {
-      const sharedSecret = computeSharedSecret(initiatorEphemeralPriv, startResp.responderEphemeralPublicKey)
-      const sessionKey = deriveSessionKey(
-        sharedSecret,
-        Buffer.from(localSas, 'utf8')
-      )
-      sessionKeyBase64 = sessionKey.toString('base64')
-    } catch (err) {
-      console.warn('Initiator ECDH derivation failed:', err)
-    }
-
-    // 协商目标 Space（B05）：若 Responder 声明了有效不同的 spaceId，以对端响应为准
-    const targetSpaceId = startResp.syncSpaceId || binding.syncSpaceId
-
-    const session: ActivePairingSession = {
-      sessionId: startResp.sessionId,
-      syncSpaceId: targetSpaceId,
-      role: 'INITIATOR',
-      remoteDeviceId: startResp.responderDeviceId,
-      remoteDisplayName: startResp.responderDisplayName,
-      remotePlatform: startResp.responderPlatform,
-      remoteStaticPublicKey: startResp.responderStaticPublicKey,
-      remoteFingerprint: startResp.responderFingerprint,
-      localFingerprint: startResp.initiatorFingerprint,
-      sasCode: localSas,
-      status: 'WAITING_CONFIRMATION',
-      localConfirmed: false,
-      remoteConfirmed: false,
-      expiresAt: startResp.expiresAt,
-      remoteEndpoint: { host: targetHost, port: startResp.responderPort, localBindAddress },
-      sessionKeyBase64,
-      localEphemeralPrivateKeyPem: initiatorEphemeralPriv
-    }
-    this.sessions.set(session.sessionId, session)
-    this.notify(session)
+  /** 手动探测和发现列表共用握手，跨网络等待保留最初账户。 */
+  async initiatePairing(host: string, port: number, options: PairingTargetOptions = {}): Promise<ActivePairingSession> {
+    const { sessions, handshake, peer } = this.ports
+    const origin = options.origin ?? this.captureOrigin()
+    sessions.requireOrigin(origin)
+    const target = { host, port, localBindAddress: options.localBindAddress }
+    const start = handshake.begin(origin, target, options.mode ?? 'MATCH_OR_JOIN')
+    const response = await peer.start(target, start.request, origin)
+    const session = handshake.finish(start, response)
+    sessions.add(session)
     return session
   }
 
-  /**
-   * 本机用户点击确认一致。
-   */
-  async confirmSession(sessionId: string): Promise<ActivePairingSession> {
-    const session = this.sessions.get(sessionId)
+  /** 身份、时间、签名通过前只拒绝本次请求；签名正确的拒绝或 SAS 不符才终止会话。 */
+  async handleConfirmRequest(request: PairingConfirmRequest): Promise<PairingConfirmResponse> {
+    const { sessionId } = request
+    const session = this.getSession(sessionId)
+    if (!session) return { sessionId, status: 'EXPIRED', message: 'Pairing session not found' }
+    const { sessions, signatures } = this.ports
+    const invalid = confirmationError(session, request)
+    if (invalid) return { sessionId, status: 'REJECTED', message: invalid }
+    const mismatch = request.sasCode !== session.sasCode
+    if (mismatch || !request.confirmed) {
+      const message = mismatch ? 'SAS code mismatch' : 'Peer rejected pairing'
+      if (pending(session)) this.reject(session, 'REJECTED', message)
+      return { sessionId, status: 'REJECTED', message }
+    }
+    if (!pending(session)) return this.terminalReceipt(session)
+    sessions.requireOrigin(session.origin)
+    // 对端轮询只需要确认本机提交事实；它不能替代本机等待的远端导入回执。
+    if (session.ownerGrantCommitted) return signatures.receipt({ ...session, status: 'CONFIRMED', failureMessage: undefined })
+    const accepted = sessions.save({ ...session, remoteConfirmed: true, failureMessage: undefined })
+    if (!accepted.localConfirmed) return signatures.receipt(accepted)
+    return this.acceptPeerConfirmation(accepted)
+  }
+
+  /** OWNER 返回自己的提交回执，但入站用户同意并不能证明加入方已经导入 AUTH。 */
+  private async acceptPeerConfirmation(session: ActivePairingSession): Promise<PairingConfirmResponse> {
+    if (!this.ports.trust.isOwner(session)) return this.terminalReceipt(await this.commit(session))
+    const authorized = this.grantOwnerAccess(session)
+    // 首次出站和入站签名可能同时到达，正在出站时由其 finally 负责调度。
+    if (!this.outgoing.has(session.origin)) this.schedulePoll(authorized)
+    return this.ports.signatures.receipt({ ...authorized, status: 'CONFIRMED' })
+  }
+
+  /** 成功重放不再读写授权，丢包后只更新签发时间与签名。 */
+  private terminalReceipt(session: ActivePairingSession): PairingConfirmResponse {
+    if (session.status === 'CONFIRMED') return this.ports.signatures.receipt(session)
+    if (session.status === 'WAITING_CONFIRMATION') throw new Error('Local confirmation missing')
+    return { sessionId: session.sessionId, status: session.status, message: session.failureMessage }
+  }
+
+  /** 用户重试与后台轮询共享一个在途请求。 */
+  async confirmSession(id: string): Promise<ActivePairingSession> {
+    const session = this.getSession(id)
     if (!session) throw new Error('Pairing session not found')
-
-    // 会话超时严格检查（B27）
-    if (session.expiresAt <= Date.now()) {
-      session.status = 'EXPIRED'
-      this.notify(session)
-      throw new Error('Pairing session expired')
-    }
-
-    if (session.status !== 'WAITING_CONFIRMATION' && session.status !== 'WAITING_PEER') {
-      return session
-    }
-
-    const localDevice = this.runtime.findDeviceIdentity()
-    if (!localDevice) throw new Error('Device identity is not initialized')
-    session.localConfirmed = true
-
-    const now = Date.now()
-    const confirmPayload = pairingConfirmPayload(
-      session.sessionId,
-      session.syncSpaceId,
-      localDevice.deviceId,
-      session.sasCode,
-      true,
-      now
-    )
-    const signature = this.keyStore.signBase64(localDevice.deviceId, confirmPayload.toString('utf8'))
-
-    const confirmReq: PairingConfirmRequest = {
-      sessionId: session.sessionId,
-      syncSpaceId: session.syncSpaceId,
-      deviceId: localDevice.deviceId,
-      sasCode: session.sasCode,
-      confirmed: true,
-      timestamp: now,
-      signature
-    }
-
-    let latest = this.sessions.get(session.sessionId)
-    if (!latest || latest.status === 'CANCELLED' || latest.status === 'REJECTED' || latest.status === 'EXPIRED' ||
-      !latest.localConfirmed || latest.expiresAt <= Date.now()) return latest ?? session
-
-    if (latest.status === 'CONFIRMED') return latest
-
-    // Both roles send the signed confirmation to the peer. The response, not an unsigned status DTO,
-    // carries the peer's current confirmation result.
-    if (latest.remoteEndpoint) {
-      let result: { ok: boolean; status: number; body: string }
-      try {
-        result = await this.postPeerJson(
-          latest.remoteEndpoint.host,
-          latest.remoteEndpoint.port,
-          '/v1/pairing/confirm',
-          confirmReq,
-          latest.remoteStaticPublicKey,
-          latest.remoteDeviceId,
-          latest.remoteEndpoint.localBindAddress
-        )
-      } catch (error) {
-        const current = this.sessions.get(session.sessionId)
-        // 对端回调可能已经完成提交，迟到的出站失败不能污染已确认的终态。
-        if (current?.status === 'CONFIRMED') return current
-        if (current && current.status !== 'CANCELLED' && current.status !== 'REJECTED' && current.status !== 'EXPIRED') {
-          current.failureMessage = error instanceof Error ? error.message : String(error)
-          this.notify(current)
-        }
-        throw error
-      }
-      const responseBody = result.body
-      if (!result.ok) {
-        let message = `Pairing confirmation failed: HTTP ${result.status}`
-        try { message = (JSON.parse(responseBody) as { message?: string }).message ?? message } catch { /* retain HTTP error */ }
-        const current = this.sessions.get(session.sessionId)
-        if (current?.status === 'CONFIRMED') return current
-        if (current && current.status !== 'CANCELLED' && current.status !== 'REJECTED' && current.status !== 'EXPIRED') {
-          current.status = 'WAITING_PEER'
-          current.failureMessage = message
-          this.notify(current)
-        }
-        throw new Error(message)
-      }
-      const resp = JSON.parse(responseBody) as PairingConfirmResponse
-      this.verifyConfirmResponse(latest, resp)
-      latest = this.sessions.get(session.sessionId)
-      if (!latest || latest.status === 'CANCELLED' || latest.status === 'REJECTED' || latest.status === 'EXPIRED' ||
-        latest.status === 'CONFIRMED' || !latest.localConfirmed || latest.expiresAt <= Date.now()) return latest ?? session
-      if (resp.status === 'CONFIRMED') {
-        try {
-          latest = await this.commitConfirmedSession(session.sessionId)
-        } catch (error) {
-          const current = this.sessions.get(session.sessionId)
-          if (current?.status === 'CONFIRMED') return current
-          if (current && current.status !== 'CANCELLED' && current.status !== 'REJECTED' && current.status !== 'EXPIRED') {
-            current.remoteConfirmed = true
-            current.status = 'WAITING_PEER'
-            current.failureMessage = error instanceof Error ? error.message : String(error)
-            this.notify(current)
-          }
-          throw error
-        }
-      } else if (resp.status === 'WAITING_PEER') {
-        latest.status = 'WAITING_PEER'
-        latest.failureMessage = undefined
-        this.pollPeerStatusUntilResolved(latest)
-      } else if (resp.status === 'REJECTED') {
-        latest.status = 'REJECTED'
-      } else if (resp.status === 'EXPIRED') {
-        latest.status = 'EXPIRED'
-      }
-    } else {
-      session.failureMessage = 'Paired peer endpoint is unavailable; retry pairing while both devices are reachable'
-      this.notify(session)
-    }
-
-    const finalSession = this.sessions.get(session.sessionId) ?? session
-    this.notify(finalSession)
-    return finalSession
-  }
-
-  private verifyConfirmResponse(session: ActivePairingSession, response: PairingConfirmResponse): void {
-    if (response.sessionId !== session.sessionId) throw new Error('Pairing response session ID does not match')
-    if (response.status !== 'CONFIRMED' && response.status !== 'WAITING_PEER') return
-    const now = Date.now()
-    if (!Number.isFinite(response.timestamp) || Math.abs(now - (response.timestamp ?? 0)) > MAX_CLOCK_SKEW_MS) {
-      throw new Error('Pairing response timestamp is expired')
-    }
-    const payload = pairingConfirmResponsePayload(session.sessionId, response.status, response.timestamp!)
-    if (!response.signature || !verifyWithSpkiKey(session.remoteStaticPublicKey, payload, response.signature)) {
-      throw new Error('Pairing response signature verification failed')
-    }
-  }
-
-  /**
-   * 后台轮询对端配对状态，防止 Initiator 先确认时卡在 WAITING_PEER（B06）。
-   * 修复 B36：在途请求响应返回后原子复核本地状态，若已取消或过期，严禁复活会话。
-   */
-  private pollPeerStatusUntilResolved(session: ActivePairingSession): void {
-    if (!session.remoteEndpoint) return
-    const endpoint = session.remoteEndpoint
-    const sessionId = session.sessionId
-    let requestInFlight = false
-
-    const interval = setInterval(async () => {
-      const current = this.sessions.get(sessionId)
-      if (!current || current.status !== 'WAITING_PEER' || current.expiresAt <= Date.now()) {
-        clearInterval(interval)
-        if (current && current.expiresAt <= Date.now() && current.status === 'WAITING_PEER') {
-          current.status = 'EXPIRED'
-          this.notify(current)
-        }
-        return
-      }
-      if (requestInFlight) return
-      requestInFlight = true
-
-      try {
-        const localDevice = this.runtime.findDeviceIdentity()
-        if (!localDevice) throw new Error('Device identity is not initialized')
-        const timestamp = Date.now()
-        const payload = pairingConfirmPayload(sessionId, current.syncSpaceId, localDevice.deviceId, current.sasCode, true, timestamp)
-        const request: PairingConfirmRequest = {
-          sessionId,
-          syncSpaceId: current.syncSpaceId,
-          deviceId: localDevice.deviceId,
-          sasCode: current.sasCode,
-          confirmed: true,
-          timestamp,
-          signature: this.keyStore.signBase64(localDevice.deviceId, payload.toString('utf8'))
-        }
-        const result = await this.postPeerJson(
-          endpoint.host,
-          endpoint.port,
-          '/v1/pairing/confirm',
-          request,
-          current.remoteStaticPublicKey,
-          current.remoteDeviceId,
-          endpoint.localBindAddress
-        )
-        const responseBody = result.body
-        if (!result.ok) {
-          let message = `Pairing confirmation retry failed: HTTP ${result.status}`
-          try { message = (JSON.parse(responseBody) as { message?: string }).message ?? message } catch { /* retain HTTP error */ }
-          throw new Error(message)
-        }
-        const response = JSON.parse(responseBody) as PairingConfirmResponse
-        this.verifyConfirmResponse(current, response)
-
-        // The response can arrive after a cancel/expiry. Re-read every state precondition before commit.
-        const latest = this.sessions.get(sessionId)
-        if (!latest || latest.status !== 'WAITING_PEER' || !latest.localConfirmed || latest.expiresAt <= Date.now()) {
-          if (latest && latest.expiresAt <= Date.now() && latest.status === 'WAITING_PEER') {
-            latest.status = 'EXPIRED'
-            this.notify(latest)
-          }
-          clearInterval(interval)
-          return
-        }
-        if (response.status === 'CONFIRMED') {
-          try {
-            await this.commitConfirmedSession(sessionId)
-          } catch (error) {
-            const currentSession = this.sessions.get(sessionId)
-            if (currentSession && currentSession.status === 'WAITING_PEER') {
-              currentSession.remoteConfirmed = true
-              currentSession.failureMessage = error instanceof Error ? error.message : String(error)
-              this.notify(currentSession)
-            }
-            return
-          }
-          clearInterval(interval)
-        } else if (response.status === 'REJECTED' || response.status === 'EXPIRED') {
-          latest.status = response.status
-          latest.failureMessage = response.message
-          this.notify(latest)
-          clearInterval(interval)
-        } else {
-          latest.failureMessage = undefined
-          this.notify(latest)
-        }
-      } catch (error) {
-        const latest = this.sessions.get(sessionId)
-        if (latest && latest.status === 'WAITING_PEER') {
-          latest.failureMessage = error instanceof Error ? error.message : String(error)
-          this.notify(latest)
-        }
-      } finally {
-        requestInFlight = false
-      }
-    }, 1500)
-  }
-
-  /**
-   * 本机用户点击取消/拒绝配对。
-   */
-  async cancelSession(sessionId: string, reason = 'USER_CANCELLED'): Promise<void> {
-    const session = this.sessions.get(sessionId)
-    if (!session) return
-    if (session.status === 'CONFIRMED') {
-      throw new Error('PAIRING_TERMINAL: pairing already completed; revoke device authorization to remove access')
-    }
-    if (session.status === 'REJECTED' || session.status === 'EXPIRED' || session.status === 'CANCELLED') return
-    session.status = 'CANCELLED'
-    session.localConfirmed = false
-    session.remoteConfirmed = false
-    session.cancellationOrigin = 'LOCAL'
-    session.failureMessage = undefined
-    this.notify(session)
-
-    if (!session.remoteEndpoint) {
-      session.failureMessage = '本机已取消配对，但缺少对端地址，未能发送取消通知'
-      this.notify(session)
-      throw new Error(session.failureMessage)
-    }
-    {
-      const localDevice = this.runtime.findDeviceIdentity()
-      if (!localDevice) throw new Error('AUTH_FAILED: local Sync Device identity is missing')
-      const now = Date.now()
-      const payload = pairingCancelPayload(sessionId, localDevice.deviceId, reason, now)
-      const cancelReq: PairingCancelRequest = {
-        sessionId,
-        reason,
-        deviceId: localDevice.deviceId,
-        timestamp: now,
-        signature: this.keyStore.signBase64(localDevice.deviceId, payload.toString('utf8'))
-      }
-      let response: { ok: boolean; status: number; body: string }
-      try {
-        response = await this.postPeerJson(
-          session.remoteEndpoint.host,
-          session.remoteEndpoint.port,
-          '/v1/pairing/cancel',
-          cancelReq,
-          session.remoteStaticPublicKey,
-          session.remoteDeviceId,
-          session.remoteEndpoint.localBindAddress
-        )
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        session.failureMessage = `This device stopped pairing, but the peer could not confirm cancellation: ${detail}`
-        this.notify(session)
-        throw new Error(session.failureMessage)
-      }
-      if (!response.ok) {
-        let message = `Peer cancellation failed: HTTP ${response.status}`
-        try { message = (JSON.parse(response.body) as { message?: string }).message ?? message } catch { /* retain HTTP error */ }
-        session.failureMessage = `This device stopped pairing, but the peer could not confirm cancellation: ${message}`
-        this.notify(session)
-        throw new Error(session.failureMessage)
-      }
-    }
-  }
-
-  /**
-   * 配对成功后的持久化收口：
-   * 1. 空间切换支持（B05, U02）：若加入对端空间，原子更新 local space binding 并确保创建本地目标空间 actor；
-   * 2. 若当前设备是 OWNER，先签发并落库合规 MEMBER_GRANT（B09），授权失败严禁残留 Trust；
-   * 3. 写入 sync_trusted_device 表并注册 peer；
-   * 4. 自动添加/启用 LAN 端点（使用合规 URL，B24）。
-   */
-  private commitDurableTrust(session: ActivePairingSession, remoteAuthObjects: SyncAuthProtocolObject[] = []): void {
-    const executeCommit = (): void => {
-      const now = Date.now()
-      const accountId = this.localAccountId()
-      const binding = this.runtime.findBinding(accountId)
-      const localDevice = this.runtime.findDeviceIdentity()
-      if (!binding) throw new Error('No active Sync Space binding is available for pairing')
-      if (!localDevice) throw new Error('Sync Device Identity is not initialized')
-
-      // The pairing-confirmed peer key is a one-transaction bootstrap pin, not a grant. Register it
-      // only inside the outer savepoint so any AUTH failure rolls it back with every pairing write.
-      if (remoteAuthObjects.length > 0) {
-        this.validateRemoteAuthPage(session, remoteAuthObjects)
-        const existingHistory = this.runtime.listAuthObjects(session.syncSpaceId)
-        if (!existingHistory.some((object) => object.objectType === 'SPACE_ROOT')) {
-          const root = remoteAuthObjects.find((object) => object.objectType === 'SPACE_ROOT')!
-          const rootPayload = JSON.parse(root.payloadJson) as Record<string, unknown>
-          const rootKey = rootPayload.ownerPublicKeySpkiBase64 ?? rootPayload.publicKeySpkiBase64
-          if (root.authorDeviceId !== session.remoteDeviceId || root.ownerDeviceId !== session.remoteDeviceId ||
-            rootKey !== session.remoteStaticPublicKey) {
-            throw new Error('AUTH_BOOTSTRAP_FAILED: a new Space must be joined through its current owner device')
-          }
-        }
-        this.state.registerPeer({
-          syncSpaceId: session.syncSpaceId,
-          deviceId: session.remoteDeviceId,
-          publicKeySpkiBase64: session.remoteStaticPublicKey,
-          status: 'ACTIVE',
-          authEpoch: remoteAuthObjects[0]?.authEpoch ?? 0,
-          updatedAt: now
-        })
-        this.authLedger.append(session.syncSpaceId, remoteAuthObjects, now)
-      }
-
-      // 空间加入协商（B05, U02, C06）：若目标空间与本地当前绑定的空间不同，则切换至目标空间并初始化 Actor
-      if (session.syncSpaceId !== binding.syncSpaceId) {
-        // Leaving a Space invalidates any previous local-state bootstrap marker. If this account
-        // later rejoins a Space, changes made while detached/bound elsewhere must be re-emitted.
-        this.runtime.clearSpaceJoinBootstrap(accountId)
-        this.prepareJoinedSpaceIdentities?.(session.syncSpaceId, accountId, now)
-        this.runtime.upsertBinding({
-          localAccountId: accountId,
-          syncSpaceId: session.syncSpaceId,
-          lifecycleState: 'ACTIVE',
-          genesisSessionId: binding.genesisSessionId,
-          createdAt: binding.createdAt,
-          updatedAt: now
-        })
-
-      }
-
-      // Ensure the target Space has an active local actor even when the binding already matched.
-      const targetActor = this.runtime.findActiveActor(session.syncSpaceId)
-      if (!targetActor) {
-        this.runtime.insertActor({
-          actorIncarnationId: randomUUID(),
-          syncSpaceId: session.syncSpaceId,
-          deviceId: localDevice.deviceId,
-          status: 'ACTIVE',
-          createdAt: now,
-          retiredAt: null
-        })
-      }
-
-      // 检查当前设备在 Space 中是否为 OWNER，并签发符合规范的 MEMBER_GRANT（B09, C07）
-      // 强制事务原子性：授权必须在写入 Trust 之前成功，若抛错则整个 commit 失败，不残留假信任
-      this.ensureOwnerMembershipGrant(session.syncSpaceId, session.remoteDeviceId, session.remoteStaticPublicKey)
-
-      const trustedRecord: SyncTrustedDeviceRecord = {
-        id: `${session.syncSpaceId}:${session.remoteDeviceId}`,
-        syncSpaceId: session.syncSpaceId,
-        deviceId: session.remoteDeviceId,
-        staticPublicKey: session.remoteStaticPublicKey,
-        fingerprint: session.remoteFingerprint,
-        displayName: session.remoteDisplayName,
-        platform: session.remotePlatform,
-        trustState: 'TRUSTED',
-        pairedAt: now,
-        lastSeenAt: now,
-        authEpoch: 0
-      }
-      this.state.upsertTrustedDevice(trustedRecord)
-      this.state.registerPeer({
-        syncSpaceId: session.syncSpaceId,
-        deviceId: session.remoteDeviceId,
-        publicKeySpkiBase64: session.remoteStaticPublicKey,
-        status: 'ACTIVE',
-        authEpoch: 0,
-        updatedAt: now
-      })
-
-      // 自动添加或更新该设备的 LAN 端点配置（RFC 3986/6874 IPv6 安全 URL，B24）
-      if (session.remoteEndpoint) {
-        const endpointId = `lan:${session.remoteDeviceId}`
-        const endpointUrl = formatSyncUrl(session.remoteEndpoint.host, session.remoteEndpoint.port)
-        const existingEndpoint = this.state.findEndpoint(endpointId)
-        this.state.upsertEndpoint({
-          endpointId,
-          syncSpaceId: session.syncSpaceId,
-          kind: 'LAN',
-          url: endpointUrl,
-          displayName: session.remoteDisplayName,
-          enabled: true,
-          localBindAddress: session.remoteEndpoint.localBindAddress ?? null,
-          createdAt: existingEndpoint?.createdAt ?? now,
-          updatedAt: now,
-          lastError: null
-        })
-      }
-    }
-
+    if (session.status === 'EXPIRED') throw new Error('Pairing session expired')
+    if (!pending(session)) return session
+    const { sessions } = this.ports
+    sessions.requireOrigin(session.origin)
+    const existing = this.outgoing.get(session.origin)
+    if (existing) return existing
+    sessions.clearTimer(id)
+    const accepted = session.localConfirmed ? session : sessions.save({ ...session, localConfirmed: true })
+    const task = this.sendConfirmation(accepted)
+    this.outgoing.set(session.origin, task)
     try {
-      // Uses the same DatabaseSync connection as AUTH and state repositories. Releasing this
-      // outermost SAVEPOINT is the durable commit; nested AUTH savepoints still roll back with it.
-      this.runtime.transaction(executeCommit)
-    } catch (err) {
-      console.error('[DesktopPairingCoordinator] commitDurableTrust failed, rolled back:', err)
-      throw err
+      return await task
+    } finally {
+      this.outgoing.delete(session.origin)
     }
   }
 
-  private async commitConfirmedSession(sessionId: string): Promise<ActivePairingSession> {
-    const initial = this.sessions.get(sessionId)
-    if (!initial) throw new Error('Pairing session not found')
-    if (initial.status === 'CONFIRMED') return initial
-    if (initial.status === 'CANCELLED' || initial.status === 'REJECTED' || initial.status === 'EXPIRED') {
-      throw new Error(`Pairing session is ${initial.status}`)
+  /** 轮询也走固定公钥、重新签名和回执校验，不信任未签名的状态查询。 */
+  private async sendConfirmation(session: ActivePairingSession): Promise<ActivePairingSession> {
+    const { sessions, peer, signatures } = this.ports
+    try {
+      if (session.remoteConfirmed && !session.ownerGrantCommitted && this.ports.trust.isOwner(session)) {
+        this.grantOwnerAccess(session)
+      }
+      const response = await peer.confirm(session, signatures.confirm(session))
+      return await this.applyPeerReceipt(sessions.latest(session), response)
+    } catch (error) {
+      // 对端回调可能已先提交，迟到失败不能改写终态。手动失败仍抛给 IPC。
+      return this.confirmationFailure(sessions.latest(session), error)
+    } finally {
+      if (!session.origin.signal.aborted) this.schedulePoll(session)
     }
-    if (initial.expiresAt <= Date.now()) {
-      initial.status = 'EXPIRED'
-      this.notify(initial)
-      throw new Error('Pairing session expired before durable authorization completed')
-    }
-    if (!initial.localConfirmed) throw new Error('Local user confirmation is required before durable authorization')
-
-    const remoteAuthObjects = this.isLocalOwner(initial.syncSpaceId)
-      ? []
-      : await this.fetchRemoteAuthLedger(initial)
-
-    const latest = this.sessions.get(sessionId)
-    if (!latest || latest !== initial || latest.status === 'CANCELLED' || latest.status === 'REJECTED' || latest.status === 'EXPIRED') {
-      throw new Error('Pairing session was cancelled or ended before durable authorization completed')
-    }
-    if (latest.expiresAt <= Date.now()) {
-      latest.status = 'EXPIRED'
-      this.notify(latest)
-      throw new Error('Pairing session expired before durable authorization completed')
-    }
-    if (!latest.localConfirmed) throw new Error('Local user confirmation was withdrawn before durable authorization completed')
-
-    const confirmed: ActivePairingSession = {
-      ...latest,
-      remoteConfirmed: true,
-      status: 'CONFIRMED',
-      failureMessage: undefined
-    }
-    this.commitDurableTrust(confirmed, remoteAuthObjects)
-    Object.assign(latest, confirmed)
-    this.notify(latest)
-    return latest
   }
 
-  private isLocalOwner(syncSpaceId: string): boolean {
-    const device = this.runtime.findDeviceIdentity()
-    if (!device) return false
-    const history = this.runtime.listAuthObjects(syncSpaceId)
-    const head = history.at(-1)
-    return Boolean(head && head.ownerDeviceId === device.deviceId && computeActiveGrant(history, device.deviceId)?.isOwner)
+  /** 只有对端自己签出的完成回执才能结束本机授权等待；拒绝、取消与过期保持终态。 */
+  private async applyPeerReceipt(current: ActivePairingSession, response: PairingConfirmResponse): Promise<ActivePairingSession> {
+    const { sessions } = this.ports
+    verifyReceipt(current, response)
+    if (!pending(current)) return current
+    if (response.status === 'CONFIRMED') {
+      if (!current.ownerGrantCommitted) return this.commit(current)
+      return sessions.save({ ...current, status: 'CONFIRMED', failureMessage: response.message })
+    }
+    if (response.status !== 'WAITING_PEER') return this.reject(current, response.status, response.message)
+    const failureMessage = response.message ? pairingFailure(current, response.message) : undefined
+    return sessions.save({ ...current, status: 'WAITING_PEER', failureMessage })
   }
 
-  private async fetchRemoteAuthLedger(session: ActivePairingSession): Promise<SyncAuthProtocolObject[]> {
-    if (!session.remoteEndpoint) throw new Error('AUTH_FETCH_FAILED: paired peer endpoint is unavailable')
-    const localDevice = this.runtime.findDeviceIdentity()
-    if (!localDevice) throw new Error('AUTH_FAILED: local Sync Device identity is missing')
-    const endpoint = new SyncHttpEndpointSession({
-      baseUrl: formatSyncUrl(session.remoteEndpoint.host, session.remoteEndpoint.port),
-      syncSpaceId: session.syncSpaceId,
-      deviceId: localDevice.deviceId,
-      signer: (material) => this.keyStore.signBase64(localDevice.deviceId, material),
-      peerPublicKeySpkiBase64: session.remoteStaticPublicKey,
-      localBindAddress: session.remoteEndpoint.localBindAddress,
-      timeoutMs: 15_000
+  /** 不论双方确认顺序，OWNER 落地授权后都等对端的签名完成回执。 */
+  private grantOwnerAccess(session: ActivePairingSession): ActivePairingSession {
+    const { sessions, trust } = this.ports
+    trust.commit(session)
+    return sessions.save({ ...session, status: 'WAITING_PEER', ownerGrantCommitted: true, failureMessage: undefined })
+  }
+
+  /** 持久提交不可撤销；通知失败需明确告知用户，不能伪装成对端已完成。 */
+  private confirmationFailure(current: ActivePairingSession, error: unknown): ActivePairingSession {
+    if (current.status === 'CONFIRMED') {
+      const reason = error instanceof Error ? error.message : String(error)
+      return this.ports.sessions.save({ ...current, failureMessage: `配对信任已保存，但通知对端失败：${reason}` })
+    }
+    if (!pending(current)) return current
+    this.recordFailure(current, error)
+    throw error
+  }
+
+  /** 无等待状态就不调度；轮询异常经会话通知给界面，不能产生无人接收的拒绝。 */
+  private schedulePoll(session: ActivePairingSession): void {
+    const { sessions } = this.ports
+    const current = sessions.latest(session)
+    if (current.status !== 'WAITING_PEER') return
+    sessions.schedule(current, POLL_INTERVAL_MS, () => {
+      void this.confirmSession(current.sessionId).catch(error => {
+        // 账户/监听代次已失效时不访问数据库；其他故障记录原始原因。
+        if (!current.origin.signal.aborted) console.error('Pairing confirmation poll failed:', error)
+      })
+    })
+  }
+
+  /** 两个方向可能同时确认；同一会话只允许一次授权获取与提交。 */
+  private async commit(session: ActivePairingSession): Promise<ActivePairingSession> {
+    const existing = this.commits.get(session.origin)
+    if (existing) return existing
+    const task = this.authorize(session)
+    this.commits.set(session.origin, task)
+    try {
+      return await task
+    } catch (error) {
+      // 数据库回滚后允许原账户看到授权错误，绝不伪造成功回执。
+      const current = this.ports.sessions.latest(session)
+      if (pending(current)) this.recordFailure({ ...current, remoteConfirmed: true, status: 'WAITING_PEER' }, error)
+      throw error
+    } finally {
+      this.commits.delete(session.origin)
+    }
+  }
+
+  /** 远程 AUTH 等待结束后重新判断是否取消、过期或已经提交。 */
+  private async authorize(session: ActivePairingSession): Promise<ActivePairingSession> {
+    const { sessions, trust, peer } = this.ports
+    const page = trust.isOwner(session) ? undefined : await peer.authorization(session)
+    const current = sessions.latest(session)
+    if (!pending(current)) return current
+    const confirmed = { ...current, status: 'CONFIRMED' as const, remoteConfirmed: true, failureMessage: undefined }
+    trust.commit(confirmed, page)
+    return sessions.save(confirmed)
+  }
+
+  /** 只更新有效会话，保留对端或数据库的原始错误信息。 */
+  private recordFailure(session: ActivePairingSession, error: unknown): void {
+    const failureMessage = error instanceof Error ? error.message : String(error)
+    this.ports.sessions.save({ ...session, failureMessage: pairingFailure(session, failureMessage) })
+  }
+
+  /** 取消与拒绝清除双方确认标记，不能被后来的在途请求复活。 */
+  private reject(session: ActivePairingSession, status: 'CANCELLED' | 'REJECTED' | 'EXPIRED', failureMessage?: string) {
+    return this.ports.sessions.save({
+      ...session, status, localConfirmed: false, remoteConfirmed: false,
+      failureMessage: pairingFailure(session, failureMessage ?? status),
+      cancellationOrigin: status === 'CANCELLED' ? 'PEER' : undefined
+    })
+  }
+
+  /** 取消消息验证通过后，重复取消才视为成功。 */
+  handleCancelRequest(request: PairingCancelRequest): void {
+    const session = this.getSession(request.sessionId)
+    if (!session) throw new Error('Pairing session not found')
+    verifyCancellation(session, request)
+    if (session.status === 'CANCELLED') return
+    if (!pending(session)) throw new Error(`PAIRING_TERMINAL: session is already ${session.status}`)
+    this.reject(session, 'CANCELLED', `对端已取消配对（${request.reason}）`)
+  }
+
+  /** 本地取消先于通知生效；通知失败不能回到等待状态。 */
+  async cancelSession(id: string, reason = 'USER_CANCELLED'): Promise<void> {
+    const session = this.getSession(id)
+    if (!session) throw new Error('Pairing session not found')
+    if (session.status === 'CONFIRMED') throw new Error('PAIRING_TERMINAL: pairing already completed; revoke device authorization to remove access')
+    if (!pending(session)) return
+    const { sessions, peer, signatures } = this.ports
+    const cancelled = sessions.save({
+      ...session, status: 'CANCELLED', localConfirmed: false, remoteConfirmed: false,
+      cancellationOrigin: 'LOCAL', failureMessage: session.ownerGrantCommitted ? pairingFailure(session, '本机已停止等待') : undefined
     })
     try {
-      const page = await endpoint.getAuthLedger()
-      this.validateRemoteAuthPage(session, page.objects, page)
-      return page.objects
-    } finally {
-      await endpoint.close()
-    }
-  }
-
-  private async postPeerJson<TRequest extends object>(
-    host: string,
-    port: number,
-    path: string,
-    payload: TRequest,
-    expectedPublicKeySpkiBase64?: string,
-    expectedDeviceId?: string,
-    localBindAddress?: string
-  ): Promise<{ identity: SyncLanPeerTlsClient['identity']; ok: boolean; status: number; body: string }> {
-    const baseUrl = formatSyncUrl(host, port)
-    const peer = await SyncLanPeerTlsClient.connect(
-      baseUrl,
-      expectedPublicKeySpkiBase64,
-      expectedDeviceId,
-      5_000,
-      localBindAddress
-    )
-    try {
-      const response = await peer.fetch(`${baseUrl}${path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(payload),
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000)
-      })
-      return {
-        identity: peer.identity,
-        ok: response.ok,
-        status: response.status,
-        body: await response.text()
-      }
-    } finally {
-      peer.close()
-    }
-  }
-
-  private validateRemoteAuthPage(
-    session: ActivePairingSession,
-    objects: SyncAuthProtocolObject[],
-    page?: SyncAuthLedgerPage
-  ): void {
-    if (!Array.isArray(objects) || objects.length === 0) {
-      throw new Error('AUTH_FETCH_FAILED: peer returned no Space authorization history')
-    }
-    if (objects.some((object) => !object || object.syncSpaceId !== session.syncSpaceId)) {
-      throw new Error('AUTH_SPACE_MISMATCH: peer returned authorization for another Space')
-    }
-    const history = [...objects].sort((a, b) => a.authEpoch - b.authEpoch || (a.authSequence ?? 0) - (b.authSequence ?? 0))
-    const root = history[0]!
-    const head = history.at(-1)!
-    if (root.objectType !== 'SPACE_ROOT') throw new Error('AUTH_FETCH_FAILED: peer history does not begin with SPACE_ROOT')
-    if (page && (page.authEpoch !== head.authEpoch || page.ownerDeviceId !== head.ownerDeviceId)) {
-      throw new Error('AUTH_FETCH_FAILED: peer metadata does not match its signed authorization history')
-    }
-    const existingHistory = this.runtime.listAuthObjects(session.syncSpaceId)
-    if (!existingHistory.some((object) => object.objectType === 'SPACE_ROOT')) {
-      const rootPayload = JSON.parse(root.payloadJson) as Record<string, unknown>
-      const rootKey = rootPayload.ownerPublicKeySpkiBase64 ?? rootPayload.publicKeySpkiBase64
-      if (root.authorDeviceId !== session.remoteDeviceId || root.ownerDeviceId !== session.remoteDeviceId ||
-        rootKey !== session.remoteStaticPublicKey) {
-        throw new Error('AUTH_BOOTSTRAP_FAILED: a new Space must be joined through its current owner device')
-      }
-    }
-  }
-
-  /**
-   * 修复 B09, C07：遵循 R10 AUTH 规范生成 MEMBER_GRANT，比对公钥变更（重装/重新配对），严禁吞异常。
-   */
-  private ensureOwnerMembershipGrant(syncSpaceId: string, targetDeviceId: string, targetPublicKey: string): void {
-    try {
-      const history = this.runtime.listAuthObjects(syncSpaceId)
-      const head = history.at(-1)
-      if (!head || !history.some((object) => object.objectType === 'SPACE_ROOT')) {
-        throw new Error('OWNER_APPROVAL_REQUIRED: Sync Space has no verified AUTH root')
-      }
-      const localDevice = this.runtime.findDeviceIdentity()
-      if (!localDevice) throw new Error('AUTH_FAILED: local Sync Device identity is missing')
-      const localGrant = computeActiveGrant(history, localDevice.deviceId)
-      if (!localGrant) throw new Error('AUTH_FAILED: this device is not currently authorized in the Sync Space')
-
-      // Pairing consumes the current effective authorization for this exact device key. A stale grant,
-      // revoked device, or grant for a prior installation key cannot authorize a replacement key.
-      const targetGrant = computeActiveGrant(history, targetDeviceId)
-      const targetGrantObject = targetGrant && history.find((object) => object.authObjectId === targetGrant.authGrantId)
-      let targetGrantKey: string | null = null
-      if (targetGrantObject) {
-        try {
-          const payload = JSON.parse(targetGrantObject.payloadJson) as Record<string, unknown>
-          const key = payload.publicKeySpkiBase64 ?? payload.ownerPublicKeySpkiBase64
-          if (typeof key === 'string') targetGrantKey = key
-        } catch {
-          targetGrantKey = null
-        }
-      }
-      const targetAuthorizationMatchesDevice = targetGrantObject?.objectType === 'SPACE_ROOT'
-        ? targetGrantObject.ownerDeviceId === targetDeviceId
-        : targetGrantObject?.targetDeviceId === targetDeviceId
-      if (targetGrant && targetAuthorizationMatchesDevice && targetGrantKey === targetPublicKey) return
-
-      // A non-owner can pair only a target key that the current owner has already granted.
-      if (!localGrant.isOwner || head.ownerDeviceId !== localDevice.deviceId) {
-        throw new Error('OWNER_APPROVAL_REQUIRED: the Space owner must authorize this device key before pairing')
-      }
-      if (!targetDeviceId.trim() || !targetPublicKey.trim()) {
-        throw new Error('AUTH_FAILED: pairing target identity is incomplete')
-      }
-
-      const payloadJson = canonicalJson(JSON.stringify({
-        targetDeviceId,
-        publicKeySpkiBase64: targetPublicKey
-      }))
-      const payloadHash = sha256Hex(payloadJson)
-      const nextSequence = (head.authSequence ?? 0) + 1
-      const objectId = authObjectId(syncSpaceId, head.authEpoch, 'MEMBER_GRANT', localDevice.deviceId, payloadHash, nextSequence)
-
-      const unsignedGrant: SyncAuthProtocolObject = {
-        protocolVersion: 1,
-        authObjectId: objectId,
-        syncSpaceId,
-        authEpoch: head.authEpoch,
-        authSequence: nextSequence,
-        objectType: 'MEMBER_GRANT',
-        authorDeviceId: localDevice.deviceId,
-        ownerDeviceId: head.ownerDeviceId,
-        targetDeviceId,
-        previousEpochFinalAcceptedPrefixByActorLane: {},
-        payloadJson,
-        payloadHash,
-        signingDigest: '',
-        authorSignature: ''
-      }
-
-      // 签名素材严格使用 authSigningMaterial，签署生成 signingDigest 与 authorSignature
-      const signingDigest = authSigningDigest(unsignedGrant)
-      const authorSignature = this.keyStore.signBase64(localDevice.deviceId, authSigningMaterial(unsignedGrant))
-
-      const signedGrant: SyncAuthProtocolObject = {
-        ...unsignedGrant,
-        signingDigest,
-        authorSignature
-      }
-
-      this.authLedger.append(syncSpaceId, [signedGrant])
-    } catch (err) {
-      console.error(`[DesktopPairingCoordinator] Failed to issue MEMBER_GRANT for ${targetDeviceId}:`, err)
-      throw err
+      await peer.cancel(session, signatures.cancel(session, reason))
+    } catch (error) {
+      // 保留本地终态，明确报告远端可能尚未收到取消。
+      const detail = error instanceof Error ? error.message : String(error)
+      const failureMessage = pairingFailure(session, `本机已停止配对，未能通知对端：${detail}`)
+      sessions.save({ ...cancelled, failureMessage })
+      throw new Error(failureMessage, { cause: error })
     }
   }
 }
