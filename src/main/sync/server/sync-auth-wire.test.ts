@@ -1,5 +1,5 @@
 import { makeAuth } from './server-auth-fixture'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MemorySecretStore } from '../../security/secret-store'
 import { DesktopSyncDeviceSigningKeyStore } from '../sync-device-signing-key-store'
 import { authObjectId, authSigningDigest, authSigningMaterial, ownerRecoverySigningMaterial, validateSyncAuthProtocolObject, verifySyncAuthSignature } from '../sync-auth-wire'
@@ -11,7 +11,10 @@ import { operationRecordFromWire, operationEnvelopeFromRecord } from '../sync-op
 import { SyncStateRepository } from '../sync-state-repository'
 import { DesktopAuthLedgerService } from '../sync-auth-ledger'
 import { canonicalJson, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from '../sync-operation-canonicalizer'
-import { SyncServerStore } from './sync-server-store'
+import { SyncServerStore, SYNC_SERVER_CAPABILITIES } from './sync-server-store'
+import { ServerAuthLedger } from './server-auth-ledger'
+import { SyncServerHttp } from './sync-server-http'
+import { SyncHttpEndpointSession } from '../sync-http-session'
 import type { SyncAuthProtocolObject, SyncOperationEnvelope } from '../../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../../shared/sync-runtime'
 
@@ -279,6 +282,110 @@ describe('signed single-owner AUTH history', () => {
   })
 })
 
+describe('durable operation batches', () => {
+  // 同一批内既要识别已写入的 Dot，也要识别尚未提交的 actor 归属与拒绝证据。
+  it('classifies a full mixed batch in order without relaying rejected history', () => {
+    const server = new SyncServerStore({ databasePath: ':memory:' })
+    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+    const syncSpaceId = 'space-auth'
+    const author = { deviceId: 'owner', actor: 'writer', authEpoch: 0 }
+    const ledgerReads = vi.spyOn(ServerAuthLedger.prototype, 'authLedger')
+    try {
+      server.initializeSpace(makeAuth(keys, { syncSpaceId, authEpoch: 0, objectType: 'SPACE_ROOT',
+        authorDeviceId: author.deviceId, ownerDeviceId: author.deviceId, payload: {} }))
+      server.registerMember({ syncSpaceId, deviceId: 'other', status: 'ACTIVE', authEpoch: 0,
+        publicKeySpkiBase64: keys.publicKeySpkiBase64('other') })
+      const first = makeOperation(keys, { ...author, sequence: 1 })
+      const future = makeOperation(keys, { ...author, sequence: 2, authEpoch: 1 })
+      const mixed = [
+        first, first, { ...first, payloadHash: 'invalid' }, { ...first, authorSignature: future.authorSignature },
+        makeOperation(keys, { ...author, sequence: 1, authEpoch: 1 }),
+        makeOperation(keys, { ...author, sequence: 2, deviceId: 'other' }),
+        future, future
+      ]
+      const tail = Array.from({ length: SYNC_SERVER_CAPABILITIES.maxOperationBatch - mixed.length },
+        (_, index) => makeOperation(keys, { ...author, sequence: index + 3 }))
+      // 排除初始化时的读取；保留真实 SQLite 访问，核对同一批只读一次授权历史。
+      ledgerReads.mockClear()
+      const result = server.putOperations(syncSpaceId, [...mixed, ...tail])
+      expect(ledgerReads).toHaveBeenCalledTimes(1)
+      expect(result.acceptedOperationIds).toEqual([first, ...tail].map(op => op.operationId))
+      expect(result.duplicateOperationIds).toEqual([first.operationId])
+      expect(result.rejected.map(item => item.code)).toEqual([
+        'INVALID_OPERATION', 'INVALID_OPERATION', 'DOT_COLLISION', 'DOT_COLLISION', 'AUTH_FAILED', 'AUTH_FAILED'
+      ])
+      const digest = `rejected:${future.operationId}:future-auth-epoch`
+      expect(result.rejected.slice(-2).map(item => item.rejectionDigest)).toEqual([digest, digest])
+      expect(result.coverage.received.ARTICLE_STATE).toEqual({ writer: tail.at(-1)!.sequence })
+      expect(result.coverage.retained.ARTICLE_STATE).toEqual({ writer: 1 })
+      expect(result.serverCursor).toEqual(server.currentCursor(syncSpaceId))
+    } finally {
+      ledgerReads.mockRestore()
+      server.close()
+    }
+  })
+
+  // 请求由正常 OWNER 签名，中继的第二位作者使用服务端登记公钥，不能信任随包公钥。
+  it('rolls back a relayed batch if a stored author key cannot be decoded', async () => {
+    const server = new SyncServerHttp({ databasePath: ':memory:', port: 0 })
+    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+    const syncSpaceId = 'space-auth'
+    const deviceId = 'owner'
+    const peer = 'peer'
+    const { port } = await server.listen()
+    try {
+      const owner = { syncSpaceId, authEpoch: 0, authorDeviceId: deviceId, ownerDeviceId: deviceId }
+      server.store.initializeSpace(makeAuth(keys, { ...owner, objectType: 'SPACE_ROOT', payload: {} }))
+      const publicKey = keys.publicKeySpkiBase64(peer)
+      const grant = makeAuth(keys, { ...owner, objectType: 'MEMBER_GRANT',
+        targetDeviceId: peer, payload: { publicKeySpkiBase64: publicKey } })
+      server.store.appendAuthObjects(syncSpaceId, [grant])
+      const client = new SyncHttpEndpointSession({ baseUrl: `http://127.0.0.1:${port}`, syncSpaceId,
+        deviceId, signer: material => keys.signBase64(deviceId, material) })
+      const operations = [
+        makeOperation(keys, { deviceId, actor: 'writer', sequence: 1, authEpoch: 0 }),
+        makeOperation(keys, { deviceId: peer, actor: 'peer-writer', sequence: 1, authEpoch: 0,
+          authGrantId: grant.authObjectId })
+      ]
+      const before = server.store.state(syncSpaceId)
+      const updateKey = server.store.database.prepare(`UPDATE sync_server_members SET public_key_spki_base64=?
+        WHERE sync_space_id=? AND device_id=?`)
+      updateKey.run('broken', syncSpaceId, peer)
+      await expect(client.pushOperations(operations)).rejects.toThrow(/Sync endpoint 500/)
+      expect(server.store.state(syncSpaceId)).toEqual(before)
+      updateKey.run(publicKey, syncSpaceId, peer)
+      expect((await client.pushOperations(operations)).acceptedOperationIds).toEqual(operations.map(op => op.operationId))
+    } finally { await server.close() }
+  })
+
+  // 真实 SQLite 中断第二条插入，客户端必须收到服务器错误，不能拿到部分成功的回执。
+  it('rolls back on a storage error and permits an idempotent retry over signed HTTP', async () => {
+    const server = new SyncServerHttp({ databasePath: ':memory:', port: 0 })
+    const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+    const syncSpaceId = 'space-auth'
+    const deviceId = 'owner'
+    const { port } = await server.listen()
+    try {
+      server.store.initializeSpace(makeAuth(keys, { syncSpaceId, authEpoch: 0, objectType: 'SPACE_ROOT',
+        authorDeviceId: deviceId, ownerDeviceId: deviceId, payload: {} }))
+      const client = new SyncHttpEndpointSession({ baseUrl: `http://127.0.0.1:${port}`, syncSpaceId,
+        deviceId, signer: material => keys.signBase64(deviceId, material) })
+      const operations = [1, 2, 3].map(sequence => makeOperation(keys, { deviceId, actor: 'writer', sequence, authEpoch: 0 }))
+      const ids = operations.map(op => op.operationId)
+      const before = server.store.state(syncSpaceId)
+      server.store.database.exec(`CREATE TEMP TRIGGER fail_write BEFORE INSERT ON sync_server_operations
+        WHEN NEW.sequence = 2 BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`)
+      await expect(client.pushOperations(operations)).rejects.toThrow(/Sync endpoint 500/)
+      expect(server.store.state(syncSpaceId)).toEqual(before)
+      expect(server.store.database.isTransaction).toBe(false)
+      server.store.database.exec('DROP TRIGGER fail_write')
+      expect((await client.pushOperations(operations)).acceptedOperationIds).toEqual(ids)
+      expect((await client.pushOperations(operations)).duplicateOperationIds).toEqual(ids)
+    } finally { await server.close() }
+  })
+})
+
+/** 构造真实签名的增量，允许测试切换授权和 Dot。 */
 function makeOperation(
   keys: DesktopSyncDeviceSigningKeyStore,
   input: { deviceId: string; actor: string; sequence: number; authEpoch: number; authGrantId?: string | null; syncSpaceId?: string },

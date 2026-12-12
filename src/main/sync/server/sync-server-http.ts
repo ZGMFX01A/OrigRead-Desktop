@@ -148,13 +148,28 @@ export class SyncServerHttp {
         return this.sendJson(response, 200, this.store.requestOperations(syncSpaceId, ranges, cursor))
       }
       if (request.method === 'POST') {
-        const body = parseJson(bodyBuffer)
-        const operations = Array.isArray(body.operations) ? body.operations as SyncOperationEnvelope[] : []
-        if (!Array.isArray(body.operations) || operations.length > 500) throw new SyncServerError(400, 'INVALID_REQUEST', 'Expected at most 500 operations')
-        return this.sendJson(response, 200, this.store.putOperations(syncSpaceId, operations))
+        return this.appendOperations(input)
       }
     }
     throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
+  }
+
+  /** 外层请求格式在事务外校验，正常业务拒绝由批回执表达。 */
+  private appendOperations({ response, syncSpaceId, bodyBuffer }: SignedRequest): void {
+    const { operations } = parseJson(bodyBuffer)
+    const limit = SYNC_SERVER_CAPABILITIES.maxOperationBatch
+    if (!Array.isArray(operations) || operations.length > limit) {
+      throw new SyncServerError(400, 'INVALID_REQUEST', `Expected at most ${limit} operations`)
+    }
+    let result
+    try {
+      result = this.store.putOperations(syncSpaceId, operations as SyncOperationEnvelope[])
+    } catch (error) {
+      // 未生成完整回执即为服务端故障；保留底层诊断，但不向远端泄露数据库细节。
+      console.error('Sync operation batch failed', error)
+      throw new SyncServerError(500, 'INTERNAL_ERROR', 'Failed to persist operation batch')
+    }
+    this.sendJson(response, 200, result)
   }
 
   /** 不可变快照与客户端覆盖报告只消费已验证的请求。 */

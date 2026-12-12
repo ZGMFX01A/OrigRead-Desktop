@@ -287,46 +287,16 @@ export class ServerAuthLedger {
     return object.targetDeviceId
   }
 
-  operationRejectionDigest(syncSpaceId: string, operation: SyncOperationEnvelope, member: SyncServerMember): string | null {
-    const ledger = this.authLedger(syncSpaceId)
-    if (ledger.objects.length === 0) {
-      return member.status === 'REVOKED' || (operation.authEpoch != null && operation.authEpoch < member.authEpoch)
-        ? `rejected:${operation.operationId}:${member.authEpoch}`
-        : null
+  /** 仅供一次日志写事务使用：本批不改授权，首次遇到新 Dot 才加载该空间的历史。 */
+  operationAuthorization(space: string): OperationAuthorization {
+    let view: OperationAuthority | undefined
+    return (operation, member) => {
+      view ??= new OperationAuthority(this.authLedger(space))
+      return view.rejectionDigest(operation, member)
     }
-    if (operation.authEpoch == null) return `rejected:${operation.operationId}:missing-auth-epoch`
-
-    const grantIndex = ledger.objects.findIndex((object) => object.authObjectId === operation.authGrantId ||
-      (!operation.authGrantId && object.objectType === 'SPACE_ROOT' && object.ownerDeviceId === operation.authorDeviceId))
-    const grant = ledger.objects[grantIndex]
-    if (!grant || !['SPACE_ROOT', 'MEMBER_GRANT', 'OWNER_TRANSFER', 'OWNER_RECOVERY'].includes(grant.objectType) ||
-      (grant.objectType === 'SPACE_ROOT' ? grant.ownerDeviceId : grant.targetDeviceId) !== operation.authorDeviceId ||
-      grant.authEpoch > operation.authEpoch) return `rejected:${operation.operationId}:invalid-auth-grant`
-    const transitions = ledger.objects.filter((object) => object.objectType === 'OWNER_TRANSFER' || object.objectType === 'OWNER_RECOVERY')
-    const stableAuthorized = ledger.objects.slice(grantIndex + 1).some((object) => {
-      if (object.objectType !== 'AUTH_STABILITY_CHECKPOINT') return false
-      const stable = parseCoverage(parseAuthPayload(object.payloadJson).acceptedPrefixByActorLane)
-      return coveragePrefix(stable, operation.replicationLaneId, operation.actorIncarnationId) >= operation.sequence
-    })
-    // A later grant does not restore an earlier grant's revoked tail.
-    for (const object of ledger.objects.slice(grantIndex + 1)) {
-      if (object.objectType === 'MEMBER_REVOKE' && object.targetDeviceId === operation.authorDeviceId &&
-        !stableAuthorized &&
-        operation.sequence > coveragePrefix(object.revokeCutoffByActorLane ?? {}, operation.replicationLaneId, operation.actorIncarnationId)) {
-        return `rejected:${operation.operationId}:revoke-cutoff`
-      }
-    }
-    for (const transition of transitions) {
-      if (operation.authEpoch < transition.authEpoch && operation.sequence > coveragePrefix(
-        transition.previousEpochFinalAcceptedPrefixByActorLane,
-        operation.replicationLaneId,
-        operation.actorIncarnationId,
-      )) return `rejected:${operation.operationId}:epoch-${transition.authEpoch}-cut`
-    }
-    if (operation.authEpoch > ledger.authEpoch) return `rejected:${operation.operationId}:future-auth-epoch`
-    return null
   }
 
+  /** 重放与首次拒绝沿用相同的撤销和代次分类规则。 */
   operationRejectionCode(
     operation: SyncOperationEnvelope,
     member: SyncServerMember,
@@ -378,6 +348,83 @@ export class ServerAuthLedger {
       result[row.replication_lane_id]![row.actor_incarnation_id] = prefix
     }
     return result
+  }
+}
+
+export type OperationAuthorization = (operation: SyncOperationEnvelope, member: SyncServerMember) => string | null
+
+/** 只读授权视图以账本位置区分先撤销后重新授权，并复用已解析的稳定前缀。 */
+class OperationAuthority {
+  private readonly grants = new Map<string, number>()
+  private readonly rootIndex: number
+  private readonly checkpoints: { index: number; coverage: SyncCoverage }[] = []
+  private readonly revocations: { index: number; object: SyncAuthProtocolObject }[] = []
+  private readonly transitions: SyncAuthProtocolObject[] = []
+
+  /** 日志插入不改变授权索引；按原账本顺序保留各代切点的优先级。 */
+  constructor(private readonly ledger: SyncAuthLedgerPage) {
+    this.rootIndex = ledger.objects.findIndex(object => object.objectType === 'SPACE_ROOT')
+    ledger.objects.forEach((object, index) => {
+      switch (object.objectType) {
+        case 'AUTH_STABILITY_CHECKPOINT': {
+          const coverage = parseCoverage(parseAuthPayload(object.payloadJson).acceptedPrefixByActorLane)
+          this.checkpoints.push({ index, coverage })
+          break
+        }
+        case 'MEMBER_REVOKE':
+          this.revocations.push({ index, object })
+          break
+        case 'OWNER_TRANSFER':
+        case 'OWNER_RECOVERY':
+          this.transitions.push(object)
+          this.grants.set(object.authObjectId, index)
+          break
+        case 'MEMBER_GRANT':
+        case 'SPACE_ROOT':
+          this.grants.set(object.authObjectId, index)
+          break
+      }
+    })
+  }
+
+  /** 保留无账本历史库语义；完整账本先验原始授权，再按撤销、代次、未来代次判定。 */
+  rejectionDigest(operation: SyncOperationEnvelope, member: SyncServerMember): string | null {
+    const { authEpoch, operationId } = operation
+    if (this.ledger.objects.length === 0) return this.memberRejection(operation, member)
+    if (authEpoch == null) return `rejected:${operationId}:missing-auth-epoch`
+    const grant = this.grantIndex(operation, authEpoch)
+    if (grant === null) return `rejected:${operationId}:invalid-auth-grant`
+    if (this.revoked(operation, grant)) return `rejected:${operationId}:revoke-cutoff`
+    const cut = this.transitions.find(object => authEpoch < object.authEpoch &&
+      operation.sequence > coveragePrefix(object.previousEpochFinalAcceptedPrefixByActorLane,
+        operation.replicationLaneId, operation.actorIncarnationId))
+    if (cut) return `rejected:${operationId}:epoch-${cut.authEpoch}-cut`
+    return authEpoch > this.ledger.authEpoch ? `rejected:${operationId}:future-auth-epoch` : null
+  }
+
+  /** 旧库未建立签名账本时，沿用登记表的撤销状态与代次。 */
+  private memberRejection(operation: SyncOperationEnvelope, member: SyncServerMember): string | null {
+    const stale = operation.authEpoch != null && operation.authEpoch < member.authEpoch
+    return member.status === 'REVOKED' || stale ? `rejected:${operation.operationId}:${member.authEpoch}` : null
+  }
+
+  /** 仅原始 OWNER 可省略 grant ID，其他设备必须使用授权时绑定的目标与代次。 */
+  private grantIndex(operation: SyncOperationEnvelope, epoch: number): number | null {
+    const index = operation.authGrantId ? this.grants.get(operation.authGrantId) : this.rootIndex
+    if (index === undefined || index < 0) return null
+    const grant = this.ledger.objects[index]!
+    const author = grant.objectType === 'SPACE_ROOT' ? grant.ownerDeviceId : grant.targetDeviceId
+    return author === operation.authorDeviceId && grant.authEpoch <= epoch ? index : null
+  }
+
+  /** 只承认授权之后的稳定证明；重新授权不会恢复旧授权被截断的尾部。 */
+  private revoked(operation: SyncOperationEnvelope, grant: number): boolean {
+    const { replicationLaneId, actorIncarnationId, sequence } = operation
+    if (this.checkpoints.some(({ index, coverage }) =>
+      index > grant && coveragePrefix(coverage, replicationLaneId, actorIncarnationId) >= sequence)) return false
+    return this.revocations.some(({ index, object }) =>
+      index > grant && object.targetDeviceId === operation.authorDeviceId &&
+      sequence > coveragePrefix(object.revokeCutoffByActorLane ?? {}, replicationLaneId, actorIncarnationId))
   }
 }
 

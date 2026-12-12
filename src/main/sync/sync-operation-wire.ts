@@ -95,24 +95,30 @@ export function validateSyncOperationEnvelope(envelope: SyncOperationEnvelope): 
   }
 }
 
+/** 客户端沿用布尔验签契约：输入或公钥无法验证时均不接受该操作。 */
 export function verifySyncOperationSignature(envelope: SyncOperationEnvelope, publicKeySpkiBase64: string): boolean {
   try {
     validateSyncOperationEnvelope(envelope)
-    const operation = operationRecordFromWireUnchecked(envelope)
-    const publicKey = createPublicKey({
-      key: Buffer.from(publicKeySpkiBase64, 'base64'),
-      format: 'der',
-      type: 'spki'
-    })
-    return cryptoVerify(
-      'sha256',
-      Buffer.from(operationSigningMaterial(operation), 'utf8'),
-      publicKey,
-      Buffer.from(envelope.authorSignature, 'base64')
-    )
+    return verifyValidatedOperationSignature(envelope, publicKeySpkiBase64)
   } catch {
+    // 此入口的调用者只需要可验证性，不据此生成服务端持久回执。
     return false
   }
+}
+
+/** 仅用于已通过信封校验的操作；签名不匹配返回 false，登记公钥或加密库异常由事务处理。 */
+export function verifyValidatedOperationSignature(envelope: SyncOperationEnvelope, publicKeySpkiBase64: string): boolean {
+  const publicKey = createPublicKey({
+    key: Buffer.from(publicKeySpkiBase64, 'base64'),
+    format: 'der',
+    type: 'spki'
+  })
+  return cryptoVerify(
+    'sha256',
+    Buffer.from(operationSigningMaterial(operationRecordFromWireUnchecked(envelope)), 'utf8'),
+    publicKey,
+    Buffer.from(envelope.authorSignature, 'base64')
+  )
 }
 
 function operationRecordFromWireUnchecked(envelope: SyncOperationEnvelope): SyncOperationRecord {

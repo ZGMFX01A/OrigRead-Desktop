@@ -23,7 +23,7 @@ import type {
 } from '../../../shared/sync-protocol'
 import { SYNC_PROTOCOL_VERSION, emptySyncCoverageVector, coveragePrefix, normalizeSyncCoverage, coverageDominates, mergeSyncCoverage } from '../../../shared/sync-protocol'
 import { canonicalJson, sha256Hex } from '../sync-operation-canonicalizer'
-import { validateSyncOperationEnvelope, verifySyncOperationSignature } from '../sync-operation-wire'
+import { ServerOperationBatch } from './server-operation-batch'
 import { validateSyncAuthProtocolObject, verifySyncAuthSignature } from '../sync-auth-wire'
 import { ServerAuthLedger, parseAuthPayload, parseCoverage, type SyncServerMember } from './server-auth-ledger'
 export type { SyncServerMember } from './server-auth-ledger'
@@ -110,72 +110,21 @@ export class SyncServerStore {
     return { coverage: this.coverage(syncSpaceId), policyByLane: defaultPolicies(), serverCursor: this.currentCursor(syncSpaceId) }
   }
 
-  /** 连续前缀按 actor 计算，同一身份不能拼入其它作者的签名历史。 */
-  private requireActorOwner(operation: SyncOperationEnvelope): void {
-    const first = this.database.prepare(`SELECT json_extract(operation_json,'$.authorDeviceId') AS author
-      FROM sync_server_operations WHERE sync_space_id=? AND actor_incarnation_id=? LIMIT 1`)
-      .get(operation.syncSpaceId, operation.actorIncarnationId)
-    if (first && first.author !== operation.authorDeviceId) {
-      throw new SyncServerError(409, 'DOT_COLLISION', 'Actor is bound to a different author')
-    }
-  }
-
+  /** 按一次请求提交一次日志，回执的前缀和游标必须与同一批落库事实一致。 */
   putOperations(syncSpaceId: string, operations: SyncOperationEnvelope[]): SyncOperationBatchResult {
-    const acceptedOperationIds: string[] = []
-    const duplicateOperationIds: string[] = []
-    const rejected: SyncOperationBatchResult['rejected'] = []
-    for (const operation of operations) {
-      try {
-        validateSyncOperationEnvelope(operation)
-        if (operation.syncSpaceId !== syncSpaceId) throw new SyncServerError(400, 'INVALID_OPERATION', 'Operation Sync Space does not match endpoint')
-        if (defaultPolicies()[operation.replicationLaneId] !== 'ENABLED') {
-          throw new SyncServerError(409, 'PAUSED_LANE', `Replication lane ${operation.replicationLaneId} is paused by server policy`)
-        }
-        const member = this.findMember(syncSpaceId, operation.authorDeviceId)
-        if (!member) throw new SyncServerError(403, 'AUTH_FAILED', 'Author device is not a registered member')
-        if (!verifySyncOperationSignature(operation, member.publicKeySpkiBase64)) throw new SyncServerError(400, 'INVALID_OPERATION', 'Author signature verification failed')
-        const canonical = canonicalOperationJson(operation)
-        const existing = this.database.prepare('SELECT * FROM sync_server_operations WHERE operation_id=?').get(operation.operationId) as Record<string, unknown> | undefined
-        const dot = this.database.prepare('SELECT * FROM sync_server_operations WHERE actor_incarnation_id=? AND replication_lane_id=? AND sequence=?').get(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence) as Record<string, unknown> | undefined
-        if (existing || dot) {
-          const same = String((existing ?? dot)!.operation_json) === canonical
-          if (!same) throw new SyncServerError(409, 'DOT_COLLISION', 'Immutable Dot differs from stored operation')
-          const prior = (existing ?? dot)!
-          if (prior.state === 'REJECTED') {
-            const rejectionDigest = String(prior.rejection_digest)
-            const code = this.auth.operationRejectionCode(operation, member, rejectionDigest)
-            rejected.push({ operationId: operation.operationId, code, message: 'Previously rejected operation', rejectionDigest })
-          } else duplicateOperationIds.push(operation.operationId)
-          continue
-        }
-        this.requireActorOwner(operation)
-        const rejectionDigest = this.auth.operationRejectionDigest(syncSpaceId, operation, member)
-        const revoked = rejectionDigest != null
-        this.database.prepare(`
-          INSERT INTO sync_server_operations(
-            operation_id,sync_space_id,actor_incarnation_id,replication_lane_id,sequence,state,rejection_digest,operation_json,created_at
-          ) VALUES(?,?,?,?,?,?,?,?,?)
-        `).run(operation.operationId, syncSpaceId, operation.actorIncarnationId, operation.replicationLaneId, operation.sequence, revoked ? 'REJECTED' : 'ACCEPTED', rejectionDigest, canonical, Date.now())
-        if (revoked) {
-          const code = this.auth.operationRejectionCode(operation, member, rejectionDigest!)
-          rejected.push({
-            operationId: operation.operationId,
-            code,
-            message: code === 'AUTH_REVOKED'
-              ? 'Operation is outside the accepted member revoke cutoff'
-              : code === 'AUTH_EPOCH_CUT'
-                ? 'Operation is outside the accepted owner epoch cutoff'
-                : 'Operation has invalid or stale authorization',
-            rejectionDigest: rejectionDigest!
-          })
-        } else acceptedOperationIds.push(operation.operationId)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        const code = error instanceof SyncServerError ? error.code : message.includes('AUTH') ? 'AUTH_FAILED' : 'INVALID_OPERATION'
-        rejected.push({ operationId: typeof operation?.operationId === 'string' ? operation.operationId : null, code, message })
-      }
+    const batch = new ServerOperationBatch(this.database, this.auth, defaultPolicies())
+    this.database.exec('BEGIN IMMEDIATE')
+    try {
+      const receipts = batch.append(syncSpaceId, operations)
+      const coverage = this.coverage(syncSpaceId)
+      const serverCursor = this.currentCursor(syncSpaceId)
+      this.database.exec('COMMIT')
+      return { ...receipts, coverage, serverCursor }
+    } catch (error) {
+      // 只有 SQLite 明确已自动回滚才跳过；未暴露事务状态的旧版 Node 仍须执行回滚。
+      if (this.database.isTransaction !== false) this.database.exec('ROLLBACK')
+      throw error
     }
-    return { acceptedOperationIds, duplicateOperationIds, rejected, coverage: this.coverage(syncSpaceId), serverCursor: this.currentCursor(syncSpaceId) }
   }
 
   requestOperations(syncSpaceId: string, ranges: SyncRange[], cursor?: SyncCursor | null, limit = 500): SyncOperationsPage {
@@ -448,12 +397,6 @@ export class SyncServerStore {
     }
     return result
   }
-}
-
-function canonicalOperationJson(operation: SyncOperationEnvelope): string {
-  const value = { ...operation }
-  delete value.authorPublicKeySpkiBase64
-  return canonicalJson(JSON.stringify(value))
 }
 
 function filterCoverageByPolicy(coverage: SyncCoverage, policy: Record<string, SyncReplicationPolicy>): SyncCoverage {
