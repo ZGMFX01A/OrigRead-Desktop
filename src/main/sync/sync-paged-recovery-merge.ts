@@ -31,6 +31,13 @@ interface Input { local: SyncPagedSnapshotManifest; target: SyncPagedSnapshotMan
 /** 新合并保持稳定策略身份；单独的输出命名空间禁止复用旧版内容派生策略的已签名对象。 */
 const MERGE_BUNDLE_PREFIX = 'snapshot:merge:stable-policy:'
 
+/** 受理、重启和 Worker 共用同一输出键；不以当前远端头或时间推算原作业。 */
+export function recoveryBundle(localRootHash: string, targetRootHash: string, lanes: readonly string[]): string {
+  const identity = sha256Hex(canonicalJson(JSON.stringify({ localRootHash, targetRootHash,
+    pipelineRevision: PIPELINE_VERSION, lanes: [...lanes].sort() })))
+  return MERGE_BUNDLE_PREFIX + identity
+}
+
 /** 恢复在磁盘索引中合并两个完整固定视图，不把任一 lane 读成业务数组。 */
 export function mergePagedRecovery(deps: Dependencies, input: Input): SyncPagedSnapshotManifest {
   deps.validate(input.local); deps.validate(input.target)
@@ -43,9 +50,7 @@ export function mergePagedRecovery(deps: Dependencies, input: Input): SyncPagedS
 /** Worker 私有计算只产生真实 unsigned commitment，设备私钥留在主进程签名边界。 */
 export function preparePagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store' | 'createWriter'>, input: Input): SyncPagedSnapshotManifest {
   requireSameScope(input)
-  const identity = sha256Hex(canonicalJson(JSON.stringify({ localRootHash: input.local.rootHash,
-    targetRootHash: input.target.rootHash, pipelineRevision: PIPELINE_VERSION, lanes: input.local.lanes.map(lane => lane.replicationLaneId).sort() })))
-  const bundleId = MERGE_BUNDLE_PREFIX + identity
+  const bundleId = recoveryBundle(input.local.rootHash, input.target.rootHash, input.local.lanes.map(lane => lane.replicationLaneId))
   deps.store.lifecycle.protectInputs(bundleId, new Set([input.local.snapshotBundleId, input.target.snapshotBundleId]))
   const existing = deps.store.find(bundleId)
   if (existing?.state === 'VERIFIED') {
@@ -84,7 +89,7 @@ function openRecoveryIndex(deps: Pick<Dependencies, 'runtime' | 'store'>, input:
     targetId: input.target.snapshotBundleId, workId, lanes: input.local.lanes.map(lane => lane.replicationLaneId) }
 }
 
-/** 签名页发布后在事务外重准备证明，最终事务只比较修订并更新 Reader 目录。 */
+/** 签名页发布后在事务外重准备证明，最终事务只比较修订，正式目录留给安装发布。 */
 export function publishPagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store' | 'validate' | 'requirePrepared'>,
   input: Input & { manifest: SyncPagedSnapshotManifest }): SyncPagedSnapshotManifest {
   const origin = deps.runtime.findSnapshotBundle(input.local.sourceSnapshotBundleId)
@@ -96,9 +101,9 @@ export function publishPagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
       for (const manifest of [input.local, input.target, input.manifest]) deps.validate(manifest)
       snapshotTracePhase('merge.final-publish', () => deps.runtime.transaction(() => {
         for (const manifest of [input.local, input.target, input.manifest]) deps.requirePrepared?.(manifest)
-        deps.runtime.upsertSnapshotBundle({ ...origin, snapshotBundleId: input.manifest.snapshotBundleId, rootHash: input.manifest.rootHash,
-          snapshotClass: 'WORKING', authStabilityCheckpointId: null, policyHash: input.manifest.policyHash,
-          capturedAt: input.manifest.capturedAt, createdAt: input.now })
+        // 这里仅完成预览证明；不能借原始 Genesis 会话把未安装的合并结果写成已观察基线。
+        const current = deps.runtime.findSnapshotBundle(input.local.sourceSnapshotBundleId)
+        if (current?.rootHash !== origin.rootHash) throw new Error('REBASE_UNSAFE: local recovery source changed')
       }))
       deps.store.discardCapture(input.manifest.snapshotBundleId + ':index')
       return input.manifest
@@ -130,8 +135,8 @@ function copySharedRecords(input: RecoveryIndex): void {
         buffered.writeRecord({ snapshotBundleId: input.workId, lane, record })
       }
     }
-    for (const id of [input.localId, input.targetId]) for (const kind of ['GENESIS','ALIAS_EDGE'] as const) {
-      for (const record of input.store.records({ snapshotBundleId: id, lane, kind })) buffered.writeRecord({ snapshotBundleId: input.workId, lane, record })
+    for (const id of [input.localId, input.targetId]) {
+      for (const record of sharedHistory(input.store, id, lane)) buffered.writeRecord({ snapshotBundleId: input.workId, lane, record })
     }
   }
   buffered.flushCapture()
@@ -148,4 +153,9 @@ function finishManifest(input: Input & { bundleId: string; writer: SyncSnapshotP
     capturedAt: input.now, authStabilityCheckpoint: null, coverageCommitment: null, rootHash: '', authorSignature: '' }
   const rooted = { ...unsigned, rootHash: pagedSnapshotRoot(unsigned) }
   return rooted
+}
+
+/** 只复制两侧均允许传播的历史观察和别名边，不把远端 AUTH 混入本地证明。 */
+function *sharedHistory(store: SyncPagedSnapshotStore, snapshotBundleId: string, lane: string) {
+  for (const kind of ['GENESIS', 'ALIAS_EDGE'] as const) yield* store.records({ snapshotBundleId, lane, kind })
 }

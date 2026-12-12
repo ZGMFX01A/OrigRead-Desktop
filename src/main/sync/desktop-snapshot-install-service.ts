@@ -183,7 +183,7 @@ export class DesktopSnapshotInstallService {
   /** 生产安装由独立 Worker 执行；旧同步 API 保留给显式非网络工具调用。 */
   snapshotJobs?: SyncSnapshotJobs
   /** 正式 Worker 注入持久围栏；同步内存工具没有对外可见的业务账户。 */
-  snapshotFence?: { begin(): void; complete(): void }
+  snapshotFence?: { begin(): void }
   private readonly pagedProofs = new Map<string, string>()
   private readonly identities: SyncIdentityRepository
   private readonly aliases: DesktopSyncAliasResolver
@@ -403,7 +403,6 @@ export class DesktopSnapshotInstallService {
         this.aiHistory.requireSnapshotBodies(manifest.syncSpaceId, manifest.snapshotBundleId)
       }
     }, { localAccountId: input.localAccountId, manifest: scoped, now })
-    this.snapshotFence?.complete()
     return result
   }
 

@@ -1,3 +1,5 @@
+import type { SyncRuntimeRepository } from './sync-runtime-repository'
+import { finishMergeDelivery, markMergePublished, pendingDeliveries } from './sync-paged-merge-delivery'
 import type { SyncEndpointSession, SyncSnapshotShardWire } from '../../shared/sync-protocol'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
@@ -10,10 +12,12 @@ import { coverageDominates } from '../../shared/sync-protocol'
 export type SnapshotBlobIndex = Pick<SyncSnapshotShardWire, 'replicationLaneId' | 'blobManifestIndexJson' | 'blobReferenceIndexJson'>
 
 export interface PagedSessionSnapshotDependencies {
+  runtime: SyncRuntimeRepository
   genesis: DesktopGenesisSnapshotService
   installer: DesktopSnapshotInstallService
   transfer: SyncPagedSnapshotTransfer
   session: SyncEndpointSession
+  peer: string
   authorize(): void
   fetchBlobs(index: SnapshotBlobIndex): Promise<void>
   uploadBlobs(index: SnapshotBlobIndex): Promise<void>
@@ -35,6 +39,7 @@ interface RecoveryOptions extends RecoveryActions {
 
 /** 正式会话仅调度分页契约；LAN 不能借旧 streaming capability 回到聚合正文。 */
 export class SyncPagedSessionSnapshots {
+  private readonly publishedMerges = new Set<string>()
   private readonly lazyDownloads = new Map<string, SyncPagedSnapshotManifest>()
   private readonly lazyUploads = new Map<string, SyncPagedSnapshotManifest>()
   private readonly leases = new Map<string, string>()
@@ -85,6 +90,8 @@ export class SyncPagedSessionSnapshots {
     this.lazyUploads.clear()
     await this.flush(this.lazyDownloads.values(), index => this.deps.fetchBlobs(index))
     this.lazyDownloads.clear()
+    for (const id of this.publishedMerges) finishMergeDelivery(this.deps.runtime, this.deps.peer, id)
+    this.publishedMerges.clear()
   }
 
   /** 只处理本次发布新增的延迟清单；每个正文都重新确认传输授权。 */
@@ -118,6 +125,47 @@ export class SyncPagedSessionSnapshots {
     })
   }
 
+  /** 先接续原始合并，再恢复已经生成的预览；每个阶段只依赖自己的持久回执。 */
+  async resumeMerge(input: Pick<RecoveryOptions, 'localAccountId' | 'syncSpaceId' | 'lanes'>): Promise<{ staged?: string; pushed: boolean }> {
+    const { genesis, authorize, peer, now, runtime, installer } = this.deps
+    const session = { space: input.syncSpaceId, account: input.localAccountId, lanes: input.lanes, peer }
+    const pending = genesis.pendingPagedMerge(session)
+    if (pending) {
+      authorize()
+      this.hold(pending.local.snapshotBundleId)
+      this.hold(pending.target.snapshotBundleId)
+      await genesis.mergePagedRecoveryAsync({ localBundleId: pending.local.snapshotBundleId, target: pending.target, session, now })
+    }
+    const store = genesis.pagedSnapshotStore
+    let staged: string | undefined
+    let pushed = false
+    for (const item of pendingDeliveries({ runtime, store }, session)) {
+      authorize()
+      this.hold(item.target.snapshotBundleId)
+      this.hold(item.preview.snapshotBundleId)
+      installer.verifyPaged({ manifest: item.target, store })
+      this.lazyDownloads.set(item.target.snapshotBundleId, item.target)
+      if (!item.installed) staged = await this.install(input.localAccountId, item.preview)
+      if (!item.published) {
+        await this.publishMerge(item.preview)
+        pushed = true
+        continue
+      }
+      installer.verifyPaged({ manifest: item.preview, store })
+      this.lazyUploads.set(item.preview.snapshotBundleId, item.preview)
+      this.publishedMerges.add(item.preview.snapshotBundleId)
+    }
+    return { staged, pushed }
+  }
+
+  /** 远端确认与本地安装分别完成；即使提交后没有新日志，延迟正文仍有独立的交付义务。 */
+  async publishMerge(preview: SyncPagedSnapshotManifest): Promise<void> {
+    // 重连后的协商范围可能扩大；只发布已安装的原始签名视图，不得派生新身份。
+    await this.push(preview.snapshotBundleId, new Set(preview.lanes.map(lane => lane.replicationLaneId)))
+    markMergePublished(this.deps.runtime, this.deps.peer, preview)
+    this.publishedMerges.add(preview.snapshotBundleId)
+  }
+
   /** 两个真实固定视图总是保留字段候选和 Genesis 观察，零操作的既有库也参与合并。 */
   async mergeLocal(input: Pick<RecoveryOptions, 'localAccountId' | 'syncSpaceId' | 'lanes' | 'target'>): Promise<SyncPagedSnapshotManifest> {
     this.deps.authorize()
@@ -126,7 +174,7 @@ export class SyncPagedSessionSnapshots {
     if (input.target) this.hold(input.target.snapshotBundleId)
     if (!input.target) return this.deps.genesis.exportPagedManifest({ snapshotBundleId: cut.snapshotBundleId, selectedLanes: input.lanes })
     return this.deps.genesis.mergePagedRecoveryAsync({ localBundleId: cut.snapshotBundleId, target: input.target,
-      selectedLanes: input.lanes, now: this.deps.now })
+      session: { space: input.syncSpaceId, account: input.localAccountId, peer: this.deps.peer, lanes: input.lanes }, now: this.deps.now })
   }
 
   /** 只有真实历史缺口才请求 OWNER 接受；两条路径始终返回本机安装 ID，不能激活对外变体。 */
@@ -161,6 +209,7 @@ export class SyncPagedSessionSnapshots {
         errors.push(error)
       }
     }
+    this.publishedMerges.clear()
     this.leases.clear(); this.lazyDownloads.clear(); this.lazyUploads.clear()
     if (errors.length) throw new AggregateError(errors, errors.map(String).join('; '))
   }

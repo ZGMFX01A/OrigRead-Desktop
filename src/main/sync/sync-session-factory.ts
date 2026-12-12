@@ -119,7 +119,7 @@ export class SessionFactory {
     }
     const lanes = scope.lanes
     const snapshots = createPagedSnapshots({
-      genesis, installer, session, now,
+      runtime, genesis, installer, session, peer, now,
       authorize: () => {
         auth.requireActive()
         const local = this.policy.read(space)

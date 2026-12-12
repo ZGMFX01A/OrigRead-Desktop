@@ -429,7 +429,8 @@ export class SyncRuntimeRepository {
       FROM sync_paged_snapshot_record r JOIN sync_snapshot_bundle b ON b.snapshot_bundle_id=r.snapshot_bundle_id
       WHERE b.sync_space_id=? AND r.kind='GENESIS' AND (
         EXISTS(SELECT 1 FROM sync_genesis_session g WHERE g.genesis_session_id=b.genesis_session_id
-          AND g.sync_space_id=b.sync_space_id AND g.genesis_baseline_id=b.genesis_baseline_id)
+          AND g.sync_space_id=b.sync_space_id AND g.genesis_baseline_id=b.genesis_baseline_id
+          AND b.snapshot_bundle_id NOT LIKE 'snapshot:merge:%')
         OR EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.sync_space_id=b.sync_space_id
           AND c.target_snapshot_bundle_id=b.snapshot_bundle_id AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')))
       ORDER BY r.replication_lane_id,r.record_key`).iterate(syncSpaceId)

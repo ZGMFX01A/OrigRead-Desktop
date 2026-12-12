@@ -66,25 +66,34 @@ export class SyncSnapshotLifecycle {
   /** 仅供已核验的私有 capture 重试/丢弃，保留公开清单与保护状态的原有判断。 */
   clearCapture(bundle: string): void { clearSnapshotContent(this.database, bundle) }
 
-  /** 合并两端输入的持久依赖由实际安装完成解除，暂停作业不依赖 lease TTL 保护。 */
+  /** 原始依赖是集合，不能用新增一行来“修复”缺失或被替换的合并输入。 */
+  inputs(job: string): string[] {
+    return this.database.prepare('SELECT bundle_id FROM sync_snapshot_job_input WHERE job_id=?').all(job)
+      .map(row => String(row.bundle_id))
+  }
+
+  /** 一条 SQL 同时固定两个根，单源 scope 复制也沿用原有的依赖表。 */
   protectInputs(job: string, inputs: ReadonlySet<string>): void {
-    this.database.exec('CREATE TABLE IF NOT EXISTS sync_snapshot_job_input(job_id TEXT NOT NULL,bundle_id TEXT NOT NULL,PRIMARY KEY(job_id,bundle_id))')
-    for (const bundle of inputs) this.database.prepare('INSERT OR IGNORE INTO sync_snapshot_job_input VALUES(?,?)').run(job, bundle)
+    const saved = this.inputs(job)
+    if (saved.length) {
+      if (saved.length !== inputs.size || saved.some(id => !inputs.has(id))) throw new Error('SNAPSHOT_JOB_CONFLICT: fixed inputs changed')
+      return
+    }
+    this.database.prepare('INSERT INTO sync_snapshot_job_input SELECT ?,value FROM json_each(?)').run(job, JSON.stringify([...inputs]))
   }
 
   /** 不可比较 heads、恢复 capsule、当前 baseline 和活动 lease 均禁止回收。 */
   collect(input: { now: number; protected: ReadonlySet<string> }): number {
     this.database.prepare('DELETE FROM sync_snapshot_lease WHERE expires_at<=?').run(input.now)
-    const pinned = new Set(this.database.prepare('SELECT DISTINCT bundle_id FROM sync_snapshot_lease').all().map(row => String(row.bundle_id)))
-    for (const bundle of this.active.keys()) pinned.add(bundle)
+    const retained = new Set([...this.active.keys(), ...input.protected])
+    for (const row of this.database.prepare('SELECT DISTINCT bundle_id FROM sync_snapshot_lease').all()) retained.add(String(row.bundle_id))
     const rows = this.database.prepare('SELECT snapshot_bundle_id,sync_space_id,state,manifest_json,updated_at FROM sync_paged_snapshot').all()
     const verified = rows.filter(row => row.state === 'VERIFIED').map(row => ({ row, manifest: JSON.parse(String(row.manifest_json)) as SyncPagedSnapshotManifest }))
     let removed = 0
     for (const row of rows) {
       const bundle = String(row.snapshot_bundle_id)
-      if (pinned.has(bundle) || input.protected.has(bundle) || Number(row.updated_at) > input.now - RETENTION_MS) continue
-      if (this.database.prepare('SELECT 1 FROM sync_snapshot_resource_budget WHERE bundle=?').get(bundle)) continue
-      if (this.database.prepare('SELECT 1 FROM sync_snapshot_job_input WHERE bundle_id=? LIMIT 1').get(bundle)) continue
+      if (retained.has(bundle) || Number(row.updated_at) > input.now - RETENTION_MS) continue
+      if (this.hasJobDependency(bundle)) continue
       if (row.state === 'VERIFIED') {
         const candidate = verified.find(item => item.row === row)!
         if (!verified.some(other => other !== candidate && Number(other.row.updated_at) > Number(row.updated_at) && this.covers(other.manifest, candidate.manifest))) continue
@@ -93,6 +102,12 @@ export class SyncSnapshotLifecycle {
       removed++
     }
     return removed
+  }
+
+  /** 容量预约与持久原根都是活动依赖，不受消费租约到期时间影响。 */
+  private hasJobDependency(bundle: string): boolean {
+    return !!this.database.prepare(`SELECT 1 FROM sync_snapshot_resource_budget WHERE bundle=?
+      UNION ALL SELECT 1 FROM sync_snapshot_job_input WHERE bundle_id=? LIMIT 1`).get(bundle, bundle)
   }
 
   /** 比较同策略真实 coverage，并确认后继保留每个 Genesis 身份，不能只看时间戳。 */

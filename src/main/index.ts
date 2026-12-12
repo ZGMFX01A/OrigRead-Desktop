@@ -83,6 +83,9 @@ import { DesktopExternalConfigReconciler } from './sync/desktop-external-config-
 import { SyncSessionCoordinator } from './sync/sync-session-coordinator'
 import { DesktopGenesisSnapshotService } from './sync/genesis-snapshot-service'
 import { SyncPagedSnapshotStore } from './sync/sync-paged-snapshot-store'
+import { SyncLocalLanePolicy } from './sync/sync-local-lane-policy'
+import { isolateInterruptedInstalls, resumePagedInstall } from './sync/sync-paged-install-recovery'
+import { withRelease } from './sync/sync-session-release'
 import { SyncSnapshotJobs } from './sync/sync-snapshot-jobs'
 import { convertFrozenSnapshotSource } from './sync/sync-snapshot-capture-executor'
 import { mergeSnapshotInWorker } from './sync/sync-snapshot-merge-executor'
@@ -215,6 +218,8 @@ let articleFullContentService: ArticleFullContentService | null = null
 let originalArticleViewController: OriginalArticleViewController | null = null
 let periodicSyncScheduler: PeriodicSyncScheduler | null = null
 let desktopSyncService: DesktopSyncService | null = null
+/** 退出必须等主动和被动安装都释放实际连接后再关闭 Reader 库。 */
+let snapshotJobs: SyncSnapshotJobs | null = null
 let aiSettingsRepository: AiSettingsRepository | null = null
 let aiSummaryService: AiSummaryService | null = null
 let webSearchRepository: WebSearchRepository | null = null
@@ -3026,7 +3031,6 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     mcpCombinedRuntime
   )
   llmChatRepository = new LlmChatRepository(desktopDatabase.connection, llmSyncMutations, syncLocalBlobStore)
-  llmChatRepository.recoverInterruptedState()
   llmSkillRepository = new LlmSkillRepository(desktopDatabase.connection)
   llmCustomizationSettingsRepository = new LlmCustomizationSettingsRepository(desktopDatabase.connection)
   llmQuickMessageRepository = new LlmQuickMessageRepository(desktopDatabase.connection)
@@ -3113,16 +3117,43 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   const syncPagedSnapshotStore = new SyncPagedSnapshotStore(desktopDatabase.connection)
   const snapshotDatabasePath = desktopDatabase.connection.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file
   if (typeof snapshotDatabasePath !== 'string' || !snapshotDatabasePath) throw new Error('SNAPSHOT_WORKER_REQUIRED: production database is not on disk')
-  syncSnapshotInstaller.snapshotJobs = new SyncSnapshotJobs({ path: snapshotDatabasePath, userData: userDataPath,
+  // 聊天恢复会扫描全部会话。仅在旧进程的最后一道安装围栏解除后执行一次，期间保留同步设置入口。
+  let chatRecoveryPending = true
+  const recoverInterruptedChats = (): void => {
+    if (!chatRecoveryPending || jobs.isInstalling()) return
+    llmChatRepository!.recoverInterruptedState()
+    chatRecoveryPending = false
+  }
+  const jobs = new SyncSnapshotJobs({ path: snapshotDatabasePath, userData: userDataPath,
+    workerUrl: new URL('./sync-snapshot-install-worker.js', import.meta.url),
     blobRoot: syncLocalBlobStore.getRoot(), completed: input => {
       const stage = syncRuntimeRepository.findSnapshotStreamStage(input.space, input.manifest.snapshotBundleId)
       if (stage && stage.transportPeerDeviceId === input.peer) {
         syncRuntimeRepository.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
       }
+    }, published: input => {
+      recoverInterruptedChats()
       if (accountRepository?.current().id === input.account && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(IPC_CHANNELS.syncLibraryChanged)
       }
     } })
+  snapshotJobs = jobs
+  syncSnapshotInstaller.snapshotJobs = jobs
+  // 只有真实进程中断才在冷启动自动继续。原授权或依赖缺失时保持围栏并向用户显示错误，允许从设置恢复。
+  const policy = new SyncLocalLanePolicy(desktopDatabase.connection)
+  const interruptedInstalls = isolateInterruptedInstalls(syncRuntimeRepository, jobs)
+  for (const space of interruptedInstalls.unbound) {
+    console.error('[OrigRead] SPACE_MISMATCH: interrupted Snapshot retained without a bound account', space)
+  }
+  for (const space of interruptedInstalls.spaces) {
+    void resumePagedInstall({ runtime: syncRuntimeRepository, state: syncStateRepository, store: syncPagedSnapshotStore, jobs, policy },
+      { space, now: Date.now() }).catch(error => {
+      // 不把异常伪装成已安装；保留控制记录，避免失败后自动重试。
+      console.error('[OrigRead] interrupted Snapshot installation failed', space, error)
+      if (!isAppQuitting) dialog.showErrorBox(localizedAppName(), String(error))
+    })
+  }
+  recoverInterruptedChats()
   const syncGenesisService = new DesktopGenesisSnapshotService(
     desktopDatabase.connection,
     syncRuntimeRepository,
@@ -3139,7 +3170,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     {
       store: syncPagedSnapshotStore,
       mergeRecovery: (input, sign) => mergeSnapshotInWorker({ ...input, path: snapshotDatabasePath,
-        userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() }, sign),
+        userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() }, sign, new URL('./sync-snapshot-merge-worker.js', import.meta.url)),
       convertCapture: input => convertFrozenSnapshotSource({ ...input, path: snapshotDatabasePath,
         userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() }),
       prepareCapture: space => { while (syncOperationSigner.signPending(space) > 0) { /* 本机原签名先于 raw cut。 */ } },
@@ -3200,6 +3231,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
         throw new Error('Feed sidecar reconciliation is not ready')
       }
       const binding = syncRuntimeRepository.findBindingBySpace(syncSpaceId)
+      // STARTED 之前已可能建立写围栏，业务回填不得先于原安装恢复。
+      if (jobs.isInstalling(syncSpaceId)) return
       if (!binding || binding.lifecycleState !== 'ACTIVE' || !syncRuntimeRepository.findActiveActor(syncSpaceId)) return
       const identityReport = syncGenesisService.backfillIdentitiesForSpace(
         syncSpaceId,
@@ -3446,7 +3479,7 @@ app.on('before-quit', (event) => {
       const results = await Promise.allSettled([
         withShutdownTimeout(() => mcpRemoteClientManager?.disconnectAll(), 4_000),
         withShutdownTimeout(() => mcpLocalClientManager?.disconnectAll(), 4_000),
-        desktopSyncService?.close(),
+        withRelease(async () => desktopSyncService?.close(), () => snapshotJobs?.close()),
         withShutdownTimeout(() => translationService?.dispose(), 4_000)
       ])
       for (const result of results) {

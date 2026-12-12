@@ -20,12 +20,7 @@ export class SessionAuth {
   requireActive(): void {
     const { paged, space, remoteDeviceId } = this.peer
     if (!paged) return
-    const { state, runtime } = this.sources
-    if (state.findPeer(space, remoteDeviceId)?.status !== 'ACTIVE' ||
-      state.findTrustedDevice(space, remoteDeviceId)?.trustState !== 'TRUSTED' ||
-      !computeActiveGrant(runtime.listAuthObjects(space), remoteDeviceId)) {
-      throw new Error('AUTH_REVOKED: LAN transport peer is not an authorized member')
-    }
+    requireLanMember(this.sources, space, remoteDeviceId)
   }
 
   /** AUTH 两个方向必须成对提供；先取回撤销，再决定是否可以继续发送。 */
@@ -62,5 +57,15 @@ export class SessionAuth {
     const { runtime } = this.sources
     const device = runtime.findDeviceIdentity()
     return device != null && runtime.findActiveGrant(this.peer.space, device.deviceId)?.isOwner === true
+  }
+}
+
+/** 重启不依赖新连接，但必须用当前信任和授权事实重新验证原始传输设备。 */
+export function requireLanMember(sources: Pick<AuthSources, 'runtime' | 'state'>, space: string, remoteDeviceId: string): void {
+  const { state, runtime } = sources
+  if (state.findPeer(space, remoteDeviceId)?.status !== 'ACTIVE' ||
+    state.findTrustedDevice(space, remoteDeviceId)?.trustState !== 'TRUSTED' ||
+    !computeActiveGrant(runtime.listAuthObjects(space), remoteDeviceId)) {
+    throw new Error('AUTH_REVOKED: LAN transport peer is not an authorized member')
   }
 }

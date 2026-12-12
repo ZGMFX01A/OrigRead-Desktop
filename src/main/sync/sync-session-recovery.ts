@@ -37,22 +37,6 @@ interface RecoveryRound {
   allowStableGc?: boolean
 }
 
-/** 持久 STARTED/BASELINE_READY 是恢复依据，普通 Apply 前必须继续原清单。 */
-export function resumePagedInstall(sources: InstallSources, round: Pick<RecoveryRound, 'space' | 'now' | 'localAccountId'>): void {
-  const { runtime, installer, genesis } = sources
-  const row = runtime.databaseHandle().prepare(`SELECT target_snapshot_bundle_id FROM sync_recovery_capsule
-    WHERE sync_space_id=? AND capsule_id LIKE 'paged-install:%'
-    AND reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY') ORDER BY created_at DESC LIMIT 1`).get(round.space)
-  if (!row) return
-  if (!genesis || !installer) throw new Error('REBASE_UNSAFE: unfinished paged installer is unavailable')
-  const localAccountId = round.localAccountId ?? runtime.findBindingBySpace(round.space)?.localAccountId
-  if (localAccountId == null) throw new Error('REBASE_UNSAFE: unfinished paged install has no account')
-  const store = genesis.pagedSnapshotStore
-  const saved = store.find(String(row.target_snapshot_bundle_id))
-  if (!saved || saved.state !== 'VERIFIED') throw new Error('REBASE_UNSAFE: unfinished paged Snapshot missing')
-  installer.installPaged({ localAccountId, manifest: JSON.parse(saved.manifestJson), store, now: round.now })
-}
-
 /** 仅此对象持有待激活的本机安装 ID；向远端发布的派生 ID 不写入该槽位。 */
 export class SessionRecovery {
   private staged?: string
@@ -82,9 +66,12 @@ export class SessionRecovery {
     const { channel, scope, runtime } = this.deps
     const { space, localAccountId } = this.round
     if (channel.kind !== 'paged' || localAccountId == null) return
+    const resumed = await channel.snapshots.resumeMerge({ localAccountId, syncSpaceId: space, lanes: scope.lanes })
+    if (resumed.staged) this.staged = resumed.staged
     const target = await channel.snapshots.latest(scope.lanes)
-    if (!target || !channel.snapshots.hasUnobservedGenesis(target, runtime.observedGenesisBaselinesByLane(space))) return
-    await this.merge(channel.snapshots, target, localAccountId)
+    if (target && channel.snapshots.hasUnobservedGenesis(target, runtime.observedGenesisBaselinesByLane(space))) {
+      await this.merge(channel.snapshots, target, localAccountId)
+    } else if (!resumed.pushed) return
     await scope.refresh()
   }
 
@@ -131,7 +118,7 @@ export class SessionRecovery {
     const lanes = this.deps.scope.lanes
     const merged = await paged.mergeLocal({ localAccountId, syncSpaceId: this.round.space, lanes, target })
     this.staged = await paged.install(localAccountId, merged)
-    await paged.push(merged.snapshotBundleId, lanes)
+    await paged.publishMerge(merged)
   }
 
   /** 只有分页反向恢复执行本机安装，旧单包发布不覆盖原本待激活的 ID。 */

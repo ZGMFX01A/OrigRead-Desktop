@@ -495,14 +495,12 @@ export class DesktopSyncLanListener {
       // 分页路由复用上方已完成的 TLS、请求签名、Space 和 lane 授权。
       if (segments[3] === 'snapshots' && segments[5] === 'pages') {
         if (!this.genesis || !this.snapshotInstaller) throw new Error('SNAPSHOT_UNAVAILABLE: paged Snapshot services are not configured')
-        const paged = handlePagedSnapshotRoute({ runtime: this.runtime, state: this.state, genesis: this.genesis,
+        const paged = await handlePagedSnapshotRoute({ runtime: this.runtime, state: this.state, genesis: this.genesis,
           installer: this.snapshotInstaller, localAccountId: this.localAccountId,
           policy: space => new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(space) },
           { method: request.method ?? '', segments, url, body: bodyBuffer, syncSpaceId, remoteDeviceId })
-        if (paged) {
-          if (paged.status === 200 && segments[6] === 'commit') this.options.onBusinessDataChanged?.(syncSpaceId)
-          return this.sendJson(response, paged.status, paged.body)
-        }
+        if (paged.status === 200 && segments[6] === 'commit') this.options.onBusinessDataChanged?.(syncSpaceId)
+        return this.sendJson(response, paged.status, paged.body)
       }
 
       // LAN 兼容号 2 仅支持分页快照；OWNER acceptance 是独立授权接口。

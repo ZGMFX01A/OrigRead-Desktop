@@ -3,7 +3,7 @@ import { SyncKeyedWork } from './sync-keyed-work'
 import { SessionFactory, type Connection, type SessionSources } from './sync-session-factory'
 import { SessionMaintenance } from './sync-session-maintenance'
 import type { SyncSessionRunOptions, SyncSessionRunResult } from './sync-session-progress'
-import { resumePagedInstall } from './sync-session-recovery'
+import { resumePagedInstall } from './sync-paged-install-recovery'
 import { withRelease } from './sync-session-release'
 import { negotiate, SessionScope } from './sync-session-scope'
 
@@ -41,10 +41,15 @@ export class SyncSessionCoordinator {
     const { auth, inbox, progress } = preflight
     await progress.stage('AUTHORIZING')
     await auth.exchange()
-    if (contract.paged) resumePagedInstall(this.sources, { space, now, localAccountId: options.localAccountId })
+    const scope = await SessionScope.read(session, contract)
+    if (contract.paged) {
+      auth.requireActive()
+      const { runtime, state, installer, genesis } = this.sources
+      await resumePagedInstall({ runtime, state, jobs: installer?.snapshotJobs, store: genesis?.pagedSnapshotStore,
+        policy: this.factory.policy }, { space, now, session: { account: options.localAccountId, peer: contract.remoteDeviceId, lanes: scope.lanes } })
+    }
     inbox.drain(contract.policy)
     this.sources.reconcileExternalConfig?.(space)
-    const scope = await SessionScope.read(session, contract)
     await progress.stage('PREPARING')
     const exchange = this.factory.exchange(connection, scope, preflight)
     const { channel } = exchange

@@ -27,18 +27,15 @@ export class SnapshotInstallFence {
   }
 
   /** 开始安装前固定 root/scope/ownerGeneration，已有未完成身份不允许被新输入覆盖。 */
-  begin(input: { space: string; account: number; root: string; scope: string }): void {
-    const owner = this.control.prepare("SELECT generation FROM snapshot_space_owner WHERE space=? AND state='RUNNING'").get(input.space)
-    if (!owner || owners.getStore() !== input.space) throw new Error('SNAPSHOT_JOB_OWNER_MISSING')
-    const previous = this.control.prepare('SELECT root,scope FROM snapshot_install_fence WHERE space=?').get(input.space)
-    if (previous && (previous.root !== input.root || previous.scope !== input.scope)) throw new Error('SNAPSHOT_JOB_CONFLICT: unfinished install fence differs')
-    this.control.prepare('INSERT OR REPLACE INTO snapshot_install_fence VALUES(?,?,?,?,?)')
-      .run(input.space, input.account, input.root, input.scope, Number(owner.generation))
-  }
-
-  /** 完整同库回执、固定尾部与正文审计成功以后才解除围栏。 */
-  complete(input: { space: string; root: string }): void {
-    this.control.prepare('DELETE FROM snapshot_install_fence WHERE space=? AND root=?').run(input.space, input.root)
+  begin(input: { space: string; account: number; root: string; scope: string; generation: number }): void {
+    if (owners.getStore() !== input.space) throw new Error('SNAPSHOT_JOB_OWNER_MISSING')
+    // 代次核验与接管在同一条控制库语句内；过期 Worker 不能借用新执行器的代次。
+    const accepted = this.control.prepare(`INSERT INTO snapshot_install_fence(space,account,root,scope,generation)
+      SELECT space,?,?,?,generation FROM snapshot_space_owner WHERE space=? AND state='RUNNING' AND generation=?
+      ON CONFLICT(space) DO UPDATE SET generation=excluded.generation
+      WHERE account=excluded.account AND root=excluded.root AND scope=excluded.scope AND generation<=excluded.generation`)
+      .run(input.account, input.root, input.scope, input.space, input.generation)
+    if (!accepted.changes) throw new Error('SNAPSHOT_JOB_CONFLICT: unfinished install fence or generation differs')
   }
 
   /** 每次语句执行重新检查，缓存的 prepared statement 不能绕过后来开始的安装。 */

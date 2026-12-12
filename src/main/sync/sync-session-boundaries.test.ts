@@ -30,7 +30,7 @@ function fixture() {
 }
 
 /** 本机 preview、对外恢复变体和 GC 两个范围使用不同 ID，避免测试漏掉身份混用。 */
-function snapshots(session: ReturnType<SyncMemoryHub['session']>) {
+function snapshots({ session, runtime }: ReturnType<typeof fixture>) {
   const events: string[] = []
   const preview: SyncPagedSnapshotManifest = {
     snapshotBundleId: 'preview', coverage: { ARTICLE_STATE: { actor: 1 } }, formatVersion: PAGED_SNAPSHOT_FORMAT,
@@ -57,7 +57,7 @@ function snapshots(session: ReturnType<SyncMemoryHub['session']>) {
     ]
   } as unknown as SyncPagedSnapshotTransfer
   const authorize = vi.fn()
-  const paged = new SyncPagedSessionSnapshots({ genesis, installer, transfer, session, authorize, now: 1,
+  const paged = new SyncPagedSessionSnapshots({ runtime, genesis, installer, transfer, session, peer: 'phone', authorize, now: 1,
     fetchBlobs: vi.fn(), uploadBlobs: async index => { events.push('body:' + index.blobReferenceIndexJson) } })
   return { paged, installer, activateAfterTail, genesis, events, authorize }
 }
@@ -123,8 +123,9 @@ describe('会话回执与待处理依赖', () => {
 
 describe('分页安装和稳定发布', () => {
   it.each([true, false])('无远端清单时始终激活本机 preview，retained 足够：%s', async retained => {
-    const { db, runtime, state, session } = fixture()
-    const { paged, installer, activateAfterTail, events } = snapshots(session)
+    const local = fixture()
+    const { db, runtime, state, session } = local
+    const { paged, installer, activateAfterTail, events } = snapshots(local)
     try {
       session.getLatestPagedSnapshot = vi.fn(async () => null)
       const contract = await negotiate(session, { resolvePeerKey: () => null },
@@ -150,7 +151,7 @@ describe('分页安装和稳定发布', () => {
 
   it('GC 新入队的两个范围正文都在压缩之前发送，且同日不重复发布', async () => {
     const local = fixture()
-    const source = snapshots(local.session)
+    const source = snapshots(local)
     try {
       const { service, round } = maintenance(local, source)
       await source.paged.flushLazyBlobs()
@@ -162,7 +163,7 @@ describe('分页安装和稳定发布', () => {
 
   it('延迟正文前撤销授权会终止压缩且不占用当日发布机会', async () => {
     const local = fixture()
-    const source = snapshots(local.session)
+    const source = snapshots(local)
     try {
       const { service, gc, round } = maintenance(local, source)
       source.authorize.mockImplementation(() => {
@@ -176,7 +177,7 @@ describe('分页安装和稳定发布', () => {
 
   it('非 OWNER 或缺少稳定证明不生成快照、不占用发布机会', async () => {
     const local = fixture()
-    const source = snapshots(local.session)
+    const source = snapshots(local)
     try {
       const { service, ledger, round } = maintenance(local, source)
       expect(await service.finish({ ...round, isOwner: () => false })).toBe('AUTH_STABILITY_PENDING')
@@ -189,7 +190,7 @@ describe('分页安装和稳定发布', () => {
 
   it('单包完整范围晋升失败不得压缩或掩盖异常，同日再次请求仍可发布', async () => {
     const local = fixture()
-    const source = snapshots(local.session)
+    const source = snapshots(local)
     try {
       const { service, gc, round } = maintenance(local, source)
       const promote = vi.fn().mockReturnValueOnce('core').mockImplementationOnce(() => { throw new Error('promotion failed') })

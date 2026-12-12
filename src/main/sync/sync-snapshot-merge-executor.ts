@@ -7,20 +7,20 @@ export interface SnapshotMergeInput { path: string; userData: string; blobRoot: 
   local: SyncPagedSnapshotManifest; target: SyncPagedSnapshotManifest; now: number }
 
 /** 两次真实 Worker 分别计算和验证发布；主进程只负责使用真实设备私钥签名。 */
-export async function mergeSnapshotInWorker(input: SnapshotMergeInput, sign: (device: string, material: string) => string): Promise<SyncPagedSnapshotManifest> {
+export async function mergeSnapshotInWorker(input: SnapshotMergeInput, sign: (device: string, material: string) => string, workerUrl: URL): Promise<SyncPagedSnapshotManifest> {
   const { pagedSnapshotSigningMaterial } = await import('./sync-paged-snapshot-wire')
-  const prepared = await execute({ ...input, phase: 'PREPARE' })
+  const prepared = await execute(workerUrl, { ...input, phase: 'PREPARE' })
   const manifest = prepared.authorSignature ? prepared : { ...prepared,
     authorSignature: sign(prepared.authorDeviceId, pagedSnapshotSigningMaterial(prepared)) }
-  return execute({ ...input, phase: 'PUBLISH', manifest })
+  return execute(workerUrl, { ...input, phase: 'PUBLISH', manifest })
 }
 
 /** message 只携带结果，真实连接关闭与 Worker exit 才构成执行完成证据。 */
-function execute(input: SnapshotMergeInput & { phase: string; manifest?: SyncPagedSnapshotManifest }): Promise<SyncPagedSnapshotManifest> {
+function execute(workerUrl: URL, input: SnapshotMergeInput & { phase: string; manifest?: SyncPagedSnapshotManifest }): Promise<SyncPagedSnapshotManifest> {
   return new Promise((resolve, reject) => {
     const cancellation = snapshotCancellationBuffer() ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
     snapshotCheckpoint()
-    const worker = new Worker(new URL('./sync-snapshot-merge-worker.js', import.meta.url), { workerData: { ...input, cancellation, trace: snapshotTraceIdentity() } })
+    const worker = new Worker(workerUrl, { workerData: { ...input, cancellation, trace: snapshotTraceIdentity() } })
     let result: SyncPagedSnapshotManifest | undefined
     let failure: unknown
     worker.once('message', value => { result = value })

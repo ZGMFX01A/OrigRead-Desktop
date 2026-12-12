@@ -14,8 +14,14 @@ export class SyncSnapshotSpaceOwner {
       UPDATE snapshot_space_owner SET state='PAUSED' WHERE state IN ('RUNNING','CANCELLING')`)
   }
 
+  /** 以身份而非 phase 寻找未完作业，取消请求会改写 phase，但不能改变原始输入。 */
+  pending(space: string): { identity: string; generation: number; state: string } | null {
+    const row = this.database.prepare("SELECT identity,generation,state FROM snapshot_space_owner WHERE space=? AND state<>'COMPLETED'").get(space)
+    return row ? { identity: String(row.identity), generation: Number(row.generation), state: String(row.state) } : null
+  }
+
   /** 控制库的短受理事务不会访问业务库，固定输入与代次跨重启保留。 */
-  claim(input: Input): number {
+  claim(input: Input, accept?: () => void): number {
     this.database.exec('BEGIN IMMEDIATE')
     try {
       const row = this.database.prepare('SELECT identity,generation,state FROM snapshot_space_owner WHERE space=?').get(input.space)
@@ -24,6 +30,7 @@ export class SyncSnapshotSpaceOwner {
       const generation = Number(row?.generation ?? 0) + 1
       this.database.prepare("INSERT OR REPLACE INTO snapshot_space_owner VALUES(?,?,?,?,'RUNNING')")
         .run(input.space, input.identity, input.phase, generation)
+      accept?.()
       this.database.exec('COMMIT')
       return generation
     } catch (error) {
@@ -34,8 +41,9 @@ export class SyncSnapshotSpaceOwner {
 
   /** 只有真实退出的本代执行器可以发布终态。 */
   finish(input: Input & { generation: number; state: string }): void {
-    this.database.prepare('UPDATE snapshot_space_owner SET state=? WHERE space=? AND generation=?')
-      .run(input.state, input.space, input.generation)
+    const update = this.database.prepare(`UPDATE snapshot_space_owner SET state=?
+      WHERE space=? AND generation=? AND identity=? AND state IN ('RUNNING','CANCELLING')`)
+    if (!update.run(input.state, input.space, input.generation, input.identity).changes) throw new Error('SNAPSHOT_JOB_OWNER_MISSING')
   }
 
   /** 同步合并仍使用同一空间所有权，失败保留原输入供重试。 */

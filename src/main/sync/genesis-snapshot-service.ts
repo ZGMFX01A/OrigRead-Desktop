@@ -15,6 +15,8 @@ import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { PAGED_SNAPSHOT_FORMAT, type SyncPagedSnapshotManifest, type SyncSnapshotLanePages } from '../../shared/sync-paged-snapshot'
 import { pagedSnapshotRoot, pagedSnapshotSigningMaterial, reusePublishedPagedManifest } from './sync-paged-snapshot-wire'
 import { pagedPromotionId, promotePagedSnapshot } from './sync-paged-snapshot-promotion'
+import { recordMergeDelivery } from './sync-paged-merge-delivery'
+import { claimMergeInputs, pausedMerge, type MergeSession } from './sync-paged-merge-inputs'
 import { mergePagedRecovery } from './sync-paged-recovery-merge'
 import type { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
 import type { DatabaseSync } from 'node:sqlite'
@@ -540,13 +542,27 @@ export class DesktopGenesisSnapshotService {
       { local, target: input.target, now: input.now }))
   }
 
+  /** 会话必须在获取新远端头、申请新捕获身份前查询暂停作业。 */
+  pendingPagedMerge(session: MergeSession) {
+    if (!this.snapshotOwners) throw new Error('SNAPSHOT_OWNER_REQUIRED: merge ownership is not configured')
+    return pausedMerge({ runtime: this.runtime, store: this.pagedSnapshotStore, owners: this.snapshotOwners }, session)
+  }
+
   /** 正式恢复计算在 Worker 内执行，网络与独立控制库不再等待主线程全量合并。 */
-  async mergePagedRecoveryAsync(input: { localBundleId: string; target: SyncPagedSnapshotManifest; selectedLanes: ReadonlySet<string>; now: number }): Promise<SyncPagedSnapshotManifest> {
-    if (!this.pagedGenesis?.mergeRecovery || !this.signingKeys || !this.snapshotOwners) throw new Error('SNAPSHOT_WORKER_REQUIRED: recovery merge executor is not configured')
-    const local = this.exportPagedManifest({ snapshotBundleId: input.localBundleId, selectedLanes: input.selectedLanes })
-    return this.snapshotOwners.runAsync({ space: local.syncSpaceId, identity: `merge:${local.rootHash}:${input.target.rootHash}`, phase: 'MERGE' }, () =>
-      this.pagedGenesis!.mergeRecovery!({ local, target: input.target, now: input.now },
-        (device, material) => this.signingKeys!.signBase64(device, material)))
+  async mergePagedRecoveryAsync(input: { localBundleId: string; target: SyncPagedSnapshotManifest; session: MergeSession; now: number }): Promise<SyncPagedSnapshotManifest> {
+    const execute = this.pagedGenesis?.mergeRecovery
+    const keys = this.signingKeys
+    if (!execute || !keys || !this.snapshotOwners) throw new Error('SNAPSHOT_WORKER_REQUIRED: recovery merge executor is not configured')
+    const local = this.exportPagedManifest({ snapshotBundleId: input.localBundleId, selectedLanes: input.session.lanes })
+    const identity = claimMergeInputs({ runtime: this.runtime, store: this.pagedSnapshotStore, owners: this.snapshotOwners },
+      input.session, { local, target: input.target })
+    return this.snapshotOwners.runAsync({ space: local.syncSpaceId, identity, phase: 'MERGE' }, async () => {
+      const preview = await execute({ local, target: input.target, now: input.now }, (device, material) => keys.signBase64(device, material))
+      // 若写回执前中断，原 owner 仍可接续；写入后即使尚未启动安装也可恢复。
+      recordMergeDelivery({ runtime: this.runtime, store: this.pagedSnapshotStore }, input.session,
+        { preview, target: input.target, now: input.now })
+      return preview
+    })
   }
 
   exportWire(

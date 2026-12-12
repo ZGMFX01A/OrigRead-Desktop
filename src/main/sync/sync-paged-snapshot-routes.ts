@@ -29,21 +29,24 @@ interface RouteRequest {
 interface RouteResponse { status: number; body: unknown }
 
 /** 该入口仅在 listener 完成 TLS、签名、Space 与兼容号认证后调用。 */
-export function handlePagedSnapshotRoute(dependencies: Dependencies, request: RouteRequest): RouteResponse | null {
-  if (request.segments[3] !== 'snapshots' || request.segments[5] !== 'pages') return null
-  if (request.segments[4] === 'latest' && request.method === 'GET') return latest(dependencies, request)
+export async function handlePagedSnapshotRoute(dependencies: Dependencies, request: RouteRequest): Promise<RouteResponse> {
+  if (request.method === 'GET' && request.segments[4] === 'latest') return latest(dependencies, request)
   const action = request.segments[6]
   if (action === 'job-status' || action === 'job-cancel') return control(dependencies, request)
-  if (action === 'manifest' && request.method === 'PUT') return stageManifest(dependencies, request)
-  if (action === 'commit' && request.method === 'POST') return commit(dependencies, request)
-  if (action === 'status' && request.method === 'GET') {
-    const manifest = staged(dependencies, request)
-    requireAuthor(dependencies, manifest)
-    requirePolicy(dependencies, manifest)
-    return { status: 200, body: dependencies.genesis.pagedSnapshotStore.pageStatus(manifest) }
-  }
+  const route = request.method + ':' + action
+  if (route === 'PUT:manifest') return stageManifest(dependencies, request)
+  if (route === 'POST:commit') return commit(dependencies, request)
+  if (route === 'GET:status') return pageStatus(dependencies, request)
   if (request.segments[7] && ['GET', 'PUT'].includes(request.method)) return page(dependencies, request)
   throw new Error('REQUEST_ERROR: unknown paged Snapshot route')
+}
+
+/** 断点页号只对原始传输方返回，重新确认当前作者和策略。 */
+function pageStatus(dependencies: Dependencies, request: RouteRequest): RouteResponse {
+  const manifest = staged(dependencies, request)
+  requireAuthor(dependencies, manifest)
+  requirePolicy(dependencies, manifest)
+  return { status: 200, body: dependencies.genesis.pagedSnapshotStore.pageStatus(manifest) }
 }
 
 /** 页清单按已协商 lane 读取；暂停域不通过另一个 Snapshot 入口重新公开。 */
@@ -67,13 +70,19 @@ function stageManifest(dependencies: Dependencies, request: RouteRequest): Route
   requireIdentity(manifest, request)
   requireAuthor(dependencies, manifest)
   requirePolicy(dependencies, manifest)
-  dependencies.genesis.pagedSnapshotStore.lifecycle.reserve(manifest, request.remoteDeviceId, Date.now())
-  dependencies.genesis.pagedSnapshotStore.lifecycle.pin(manifest.snapshotBundleId, request.remoteDeviceId)
   const existing = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)
   const encoded = canonicalJson(JSON.stringify(manifest))
   if (existing && (existing.transportPeerDeviceId !== request.remoteDeviceId || canonicalJson(existing.manifestJson) !== encoded)) {
     throw new Error('SNAPSHOT_CONFLICT: Snapshot manifest has another transport source')
   }
+  // 旧断点若已丢失传输凭据，不允许后来者通过补发清单冒充原始来源。
+  if (!existing && dependencies.runtime.databaseHandle().prepare(`SELECT 1 FROM sync_recovery_capsule
+    WHERE sync_space_id=? AND target_snapshot_bundle_id=? AND capsule_id LIKE 'paged-install:%'
+    AND reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY')`).get(request.syncSpaceId, manifest.snapshotBundleId)) {
+    throw new Error('SNAPSHOT_CONFLICT: unfinished Snapshot has no original transport stage')
+  }
+  dependencies.genesis.pagedSnapshotStore.lifecycle.reserve(manifest, request.remoteDeviceId, Date.now())
+  dependencies.genesis.pagedSnapshotStore.lifecycle.pin(manifest.snapshotBundleId, request.remoteDeviceId)
   dependencies.genesis.pagedSnapshotStore.beginReceive(manifest, Date.now())
   dependencies.runtime.upsertSnapshotStreamStage({ syncSpaceId: request.syncSpaceId, snapshotBundleId: manifest.snapshotBundleId,
     sourceSnapshotBundleId: manifest.sourceSnapshotBundleId, transportPeerDeviceId: request.remoteDeviceId, manifestJson: encoded,
@@ -108,36 +117,25 @@ function page(dependencies: Dependencies, request: RouteRequest): RouteResponse 
 }
 
 /** 提交前再次验证授权/策略及全部页面，错误不允许进入业务安装事务。 */
-function commit(dependencies: Dependencies, request: RouteRequest): RouteResponse {
+async function commit(dependencies: Dependencies, request: RouteRequest): Promise<RouteResponse> {
   const manifest = staged(dependencies, request)
   requireAuthor(dependencies, manifest)
   requirePolicy(dependencies, manifest)
-  dependencies.genesis.prepareInstallTail(request.syncSpaceId)
-  if (request.url.searchParams.get('jobs') === 'v1') {
-    const jobs = dependencies.installer.snapshotJobs
-    if (!jobs) throw new Error('SNAPSHOT_WORKER_REQUIRED')
-    const status = jobs.submit({ space: request.syncSpaceId, peer: request.remoteDeviceId,
-      account: dependencies.localAccountId(), manifest, now: Date.now() })
-    const stage = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)!
-    if (status.state !== 'COMPLETED') dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: Date.now() })
-    return { status: status.state === 'COMPLETED' ? 200 : 202, body: status }
-  }
+  const jobs = dependencies.installer.snapshotJobs
+  if (!jobs) throw new Error('SNAPSHOT_WORKER_REQUIRED')
   const stage = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)!
   if (!['RECEIVING','COMMITTING','READY'].includes(stage.state)) throw new Error('SNAPSHOT_CONFLICT: invalid Snapshot commit state')
-  const store = dependencies.genesis.pagedSnapshotStore
-  store.verifyAndPublish(manifest, Date.now())
-  dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: Date.now() })
-  try {
-    const result = dependencies.installer.installPaged({ localAccountId: dependencies.localAccountId(), manifest, store,
-      selectedLanes: new Set(manifest.lanes.map(lane => lane.replicationLaneId)) })
-    dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
-    return { status: 200, body: { accepted: true, snapshotBundleId: result.snapshotBundleId,
-      materializedEntities: result.materializedEntities, lifecycleState: 'STAGING' } }
-  } catch (error) {
-    // 安装失败保留固定页面及可重试状态，原始错误继续暴露给同步历史。
-    dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'RECEIVING', updatedAt: Date.now() })
-    throw error
-  }
+  const account = dependencies.localAccountId()
+  if (dependencies.runtime.findBinding(account)?.syncSpaceId !== request.syncSpaceId) throw new Error('SPACE_MISMATCH: Snapshot account changed')
+  dependencies.genesis.prepareInstallTail(request.syncSpaceId)
+  const input = { space: request.syncSpaceId, peer: request.remoteDeviceId, account, manifest, now: Date.now() }
+  const status = jobs.submit(input)
+  if (status.state !== 'COMPLETED') dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: input.now })
+  if (request.url.searchParams.get('jobs') === 'v1') return { status: status.state === 'COMPLETED' ? 200 : 202, body: status }
+  // 旧请求只改变等待和响应形状，不能绕过正式执行者、持久围栏或原始 peer。
+  const result = await jobs.install(input)
+  return { status: 200, body: { accepted: true, snapshotBundleId: result.snapshotBundleId,
+    materializedEntities: result.materializedEntities, lifecycleState: 'STAGING' } }
 }
 
 /** 控制操作不读取页、Reader/Chat 或业务路由锁，只核对控制库中的认证来源。 */

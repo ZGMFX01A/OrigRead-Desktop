@@ -7,6 +7,7 @@ export interface PagedInstallJournal {
   installedLanes: readonly string[]
   previous: SyncCoverageVector
   baselineReady: boolean
+  installed: boolean
 }
 
 /** 可恢复记录绑定固定根哈希与安装域，正文保存在专用 records/tail 表。 */
@@ -20,7 +21,7 @@ export function readPagedInstallJournal(database: DatabaseSync, manifest: SyncPa
   if (state.rootHash !== manifest.rootHash || JSON.stringify(state.installedLanes) !== JSON.stringify(lanes)) {
     throw new Error('SNAPSHOT_CONFLICT: paged installation retry changed its fixed scope')
   }
-  return { ...state, previous: JSON.parse(String(row.coverage_json)) as SyncCoverageVector,
+  return { ...state, installed: row.reason === 'SNAPSHOT_INSTALL_READY', previous: JSON.parse(String(row.coverage_json)) as SyncCoverageVector,
     baselineReady: row.reason === 'SNAPSHOT_BASELINE_READY' || row.reason === 'SNAPSHOT_INSTALL_READY' }
 }
 
