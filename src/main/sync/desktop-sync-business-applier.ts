@@ -152,11 +152,7 @@ export class DesktopSyncBusinessApplier {
     generationField: string,
     winnerToken: string
   ): number | null {
-    const paired = this.state.listFieldCandidates(operation.syncSpaceId).find((row) =>
-      row.entityType === operation.entityType &&
-      row.entitySyncId === operation.entitySyncId &&
-      row.entityGeneration === operation.entityGeneration &&
-      row.fieldId === generationField &&
+    const paired = this.state.fieldCandidates(operation, generationField).find((row) =>
       this.sameRelationVersionOrigin(row.versionToken, winnerToken)
     )
     if (!paired) return null
@@ -200,11 +196,7 @@ export class DesktopSyncBusinessApplier {
         generationField
       )
     }
-    const paired = this.state.listFieldCandidates(syncSpaceId).find((row) =>
-      row.entityType === entityType &&
-      row.entitySyncId === entitySyncId &&
-      row.entityGeneration === entityGeneration &&
-      row.fieldId === generationField &&
+    const paired = this.state.fieldCandidates({ syncSpaceId, entityType, entitySyncId, entityGeneration }, generationField).find((row) =>
       this.sameRelationVersionOrigin(row.versionToken, idWinner.versionToken)
     )
     if (!paired) {
@@ -239,11 +231,7 @@ export class DesktopSyncBusinessApplier {
     generationField: string,
     winnerToken: string
   ): number | null {
-    const paired = this.state.listFieldCandidates(syncSpaceId).find((row) =>
-      row.entityType === entityType &&
-      row.entitySyncId === entitySyncId &&
-      row.entityGeneration === entityGeneration &&
-      row.fieldId === generationField &&
+    const paired = this.state.fieldCandidates({ syncSpaceId, entityType, entitySyncId, entityGeneration }, generationField).find((row) =>
       this.sameRelationVersionOrigin(row.versionToken, winnerToken)
     )
     if (!paired) return null
@@ -1781,9 +1769,7 @@ export class DesktopSyncBusinessApplier {
     const policy = field === 'isUnread' ? 'READ_WINS' : field === 'isStarred' ? 'STARRED_WINS' : 'DETERMINISTIC'
     const candidates = new Map<string, SyncFieldCandidate>()
     const candidateMetadata = new Map<string, { causalContextJson: string | null; logicalClock: number | null }>()
-    for (const row of this.state.listFieldCandidates(operation.syncSpaceId)) {
-      if (row.entityType !== operation.entityType || row.entitySyncId !== operation.entitySyncId ||
-          row.entityGeneration !== operation.entityGeneration || row.fieldId !== field) continue
+    for (const row of this.state.fieldCandidates(operation, field)) {
       candidates.set(row.versionToken, { versionToken: row.versionToken, valueJson: row.valueJson,
         causalContext: row.causalContextJson ? decodeCausalCoverage(row.causalContextJson) : undefined,
         observedGenesisBaselinesByLane: row.causalContextJson ? decodeObservedGenesis(row.causalContextJson) : undefined,

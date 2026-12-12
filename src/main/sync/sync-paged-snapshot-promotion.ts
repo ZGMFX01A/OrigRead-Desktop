@@ -36,12 +36,14 @@ export function promotePagedSnapshot(deps: Dependencies, input: Promotion): Sync
   const rooted = { ...unsigned, rootHash: pagedSnapshotRoot(unsigned) }
   const existing = deps.store.find(bundleId)
   const published = reusePublishedPagedManifest({ rooted, existingJson: existing?.state === 'VERIFIED' ? existing.manifestJson : undefined })
-  if (published) return published
-  const manifest = { ...rooted, authorSignature: deps.sign(rooted.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
+  if (published && deps.runtime.findSnapshotBundle(bundleId)) return published
+  const manifest = published ?? { ...rooted, authorSignature: deps.sign(rooted.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
   const origin = deps.runtime.findSnapshotBundle(input.source.sourceSnapshotBundleId)
   if (!origin) throw new Error('SNAPSHOT_INCOMPATIBLE: promotion source has no published bundle')
+  // 私有复制先按批完成；即使在登记前中断，也能从已验证的不可变页恢复。
+  deps.store.copyScope({ sourceBundleId: input.source.snapshotBundleId, manifest, now: input.now })
   deps.runtime.transaction(() => {
-    deps.store.copyScope({ sourceBundleId: input.source.snapshotBundleId, manifest, now: input.now })
+    verifyCheckpoint(deps, { ...input, bundleId })
     deps.runtime.upsertSnapshotBundle({ ...origin, snapshotBundleId: bundleId, snapshotClass: input.snapshotClass,
       authStabilityCheckpointId: input.checkpointId, rootHash: manifest.rootHash, policyHash: manifest.policyHash, createdAt: input.now })
   })

@@ -244,6 +244,15 @@ export class DesktopGenesisSnapshotService {
     return this.runGenesis({ ...input, now: input.now ?? Date.now(), paged: true })
   }
 
+  /** 被动接收快照时本机可能从未发起会话。先构建并签名本地尾日志，Worker 不接触设备私钥。 */
+  prepareInstallTail(space: string): void {
+    const prepare = this.pagedGenesis?.prepareCapture
+    if (!prepare) throw new Error('SNAPSHOT_INCOMPATIBLE: local operation signing is not configured')
+    while (this.operationBuilder.buildPending(space) > 0) prepare(space)
+    // 也覆盖已构建但在签名前退出的批次。
+    prepare(space)
+  }
+
   /** 生产分页导出先冻结业务记录，再由独立 Worker 分页；锁外不再访问活业务表。 */
   runPagedAsync(input: { localAccountId: number; syncSpaceId?: string; genesisSessionId?: string; now?: number }): Promise<DesktopGenesisCutoverResult> {
     if (!this.snapshotOwners) throw new Error('SNAPSHOT_OWNER_REQUIRED: capture ownership is not configured')
@@ -482,9 +491,8 @@ export class DesktopGenesisSnapshotService {
     const published = reusePublishedPagedManifest({ rooted, existingJson: existing?.state === 'VERIFIED' ? existing.manifestJson : undefined })
     if (published) return published
     const scoped = { ...rooted, authorSignature: this.signingKeys.signBase64(manifest.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
-    this.runtime.transaction(() => {
-      this.pagedGenesis!.store.copyScope({ sourceBundleId: manifest.snapshotBundleId, manifest: scoped, now: Date.now() })
-    })
+    // 复制器按页提交数据与断点，外层事务会破坏独立批次和崩溃续传。
+    this.pagedGenesis.store.copyScope({ sourceBundleId: manifest.snapshotBundleId, manifest: scoped, now: Date.now() })
     return scoped
   }
 

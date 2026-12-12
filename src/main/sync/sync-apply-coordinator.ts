@@ -120,7 +120,7 @@ export class SyncApplyCoordinator {
                   `Dot collision at ${operation.actorIncarnationId}/${operation.replicationLaneId}/${operation.sequence}`
                 )
               }
-              if (stored === 'INSERTED') this.state.markApplied(operation.operationId, now)
+              if (stored === 'INSERTED') this.confirmLocalOperation(operation, now)
             }
           })
           duplicateOperationIds.push(operation.operationId)
@@ -208,7 +208,7 @@ export class SyncApplyCoordinator {
           const operation = this.runtime.findOperation(inbox.operationId)
           const localDeviceId = this.runtime.findDeviceIdentity()?.deviceId ?? null
           if (operation && localDeviceId && operation.authorDeviceId === localDeviceId) {
-            this.runtime.transaction(() => this.state.markApplied(operation.operationId, now))
+            this.runtime.transaction(() => this.confirmLocalOperation(operation, now))
             appliedOperationIds.push(operation.operationId)
             continue
           }
@@ -375,6 +375,13 @@ export class SyncApplyCoordinator {
       ) return 'AUTH_EPOCH_CUT'
     }
     return null
+  }
+
+  /** 本地已提交操作经另一设备转回时无需重放业务，但仍须登记已验证的稳定前缀。 */
+  private confirmLocalOperation(operation: SyncOperationRecord, now: number): void {
+    const checkpoint = this.stabilityCheckpointFor(operation)
+    if (checkpoint) this.state.markAuthorizationStable(operation.operationId, checkpoint)
+    this.state.markApplied(operation.operationId, now)
   }
 
   private stabilityCheckpointFor(operation: Pick<SyncOperationEnvelope, 'syncSpaceId' | 'authGrantId' | 'replicationLaneId' | 'actorIncarnationId' | 'sequence'>): string | null {

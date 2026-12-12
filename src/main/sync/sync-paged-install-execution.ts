@@ -104,7 +104,8 @@ function publishCompleted(deps: Dependencies, input: Input & { previous: SyncCov
 /** 未构建 Outbox 与已压缩历史均有真实恢复要求，不能把失败当成可安装的空 tail。 */
 function requireRecoverable(deps: Dependencies, manifest: SyncPagedSnapshotManifest, previous: SyncCoverageVector): void {
   if (deps.database.prepare(`SELECT 1 FROM sync_outbox WHERE sync_space_id=? AND status='PENDING_BUILD'
-    AND genesis_included_at IS NULL LIMIT 1`).get(manifest.syncSpaceId)) throw new Error('REBASE_UNSAFE: build and sign local Outbox before Snapshot installation')
+    AND genesis_included_at IS NULL UNION ALL SELECT 1 FROM sync_operation_log
+    WHERE sync_space_id=? AND build_status='AWAITING_SIGNATURE' LIMIT 1`).get(manifest.syncSpaceId, manifest.syncSpaceId)) throw new Error('REBASE_UNSAFE: build and sign local Outbox before Snapshot installation')
   for (const lane of manifest.lanes.map(value => value.replicationLaneId)) {
     if (Object.entries(previous.stableGc[lane] ?? {}).some(([actor, prefix]) => prefix > (manifest.coverage[lane]?.[actor] ?? 0))) {
       deps.requireRecovery()

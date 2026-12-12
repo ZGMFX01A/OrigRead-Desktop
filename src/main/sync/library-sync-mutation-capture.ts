@@ -121,17 +121,26 @@ export class DesktopLibrarySyncMutationCapture implements LibrarySyncMutationCap
     this.localEviction = new DesktopSyncLocalEvictionService(database)
   }
 
+  /** 仅修复早期空 UPSERT。已经由本机 Genesis 发布的值不能被伪装成较新的用户修改。 */
+  private needsLibraryBootstrap(space: string, accountId: number): boolean {
+    const marker = this.database.prepare(`SELECT completed_at FROM sync_space_join_bootstrap
+      WHERE sync_space_id=? AND local_account_id=?`).get(space, accountId)
+    const genesis = this.runtime.findLatestGenesisSession(space)
+    if (!marker && genesis?.stage !== 'ACTIVE') return true
+    const device = this.runtime.findDeviceIdentity()
+    if (!device) throw new Error('Active Sync Space has no device identity')
+    const invalid = this.database.prepare(`SELECT 1 FROM sync_operation_log
+      WHERE sync_space_id=? AND author_device_id=? AND operation_type='UPSERT'
+      AND payload_json='{"fields":{}}' AND created_at>=? LIMIT 1`).get(space, device.deviceId, Number(marker?.completed_at ?? 0))
+    return Boolean(invalid)
+  }
+
+  /** 无 Genesis 的旧空间才需要整库补发，默认组的历史删除仍按独立恢复流程处理。 */
   bootstrapCurrentLibraryState(accountId: number): boolean {
     const context = this.coordinator.currentWritableContext(accountId)
     if (!context) return false
-    const completed = this.database.prepare(`
-      SELECT 1 AS present
-      FROM sync_space_join_bootstrap
-      WHERE sync_space_id=? AND local_account_id=?
-      LIMIT 1
-    `).get(context.syncSpaceId, accountId) as { present: number } | undefined
     const restoreDefault = hasDeletedDefaultGroup(this.database, { accountId, syncSpaceId: context.syncSpaceId })
-    if (completed && !restoreDefault) return false
+    if (!restoreDefault && !this.needsLibraryBootstrap(context.syncSpaceId, accountId)) return false
 
     this.runtime.transaction(() => {
       // 旧 actor 的错误删除阻塞了顺序前缀；合法新 incarnation 才能先到达目标端恢复实体。

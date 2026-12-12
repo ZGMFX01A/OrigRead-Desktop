@@ -1023,8 +1023,8 @@ export class SyncSessionCoordinator {
         const records = this.runtime.listPushableOperations(syncSpaceId, received, maxOperations,
           (operation) => laneIsEnabled(remoteState.policyByLane, operation.replicationLaneId) && !acknowledged.has(operation.operationId) &&
             operation.sequence <= (pushTarget[operation.replicationLaneId]?.[operation.actorIncarnationId] ?? 0))
-        if (!records.length) return
-        if (batch >= maxBatches) { moreWork = true; return }
+        if (!records.length) break
+        if (batch >= maxBatches) { moreWork = true; break }
         const envelopes = records.map((operation) => toSyncOperationEnvelope(operation))
         envelopes.forEach(operation => requireExportableConfig(operation.entityType, JSON.parse(operation.payloadJson)))
         await uploadReferencedBlobs(envelopes)
@@ -1043,6 +1043,8 @@ export class SyncSessionCoordinator {
         if (result.coverage?.received) received = result.coverage.received
         await reportStage('SYNCING_OPERATIONS')
       }
+      // 对端 OWNER 可能在接收本批操作后才推进稳定前缀，安装快照前先取回签名证明。
+      if (acknowledged.size > 0) await exchangeAuth()
     }
 
     const pushLocalRecoverySnapshot = async (

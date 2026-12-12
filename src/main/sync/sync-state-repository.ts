@@ -495,6 +495,19 @@ export class SyncStateRepository {
       .all(syncSpaceId) as Array<Record<string, unknown>>).map(toFieldVersion)
   }
 
+  /** 单字段合并与关系回滚只需要同一代次的可见候选，不应每次加载整个空间。 */
+  fieldCandidates(
+    entity: Pick<SyncFieldVersionRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
+    fieldId: string
+  ): SyncFieldVersionRecord[] {
+    const rows = this.database.prepare(`SELECT c.* FROM sync_field_candidate c
+      LEFT JOIN sync_inbox_operation i ON i.operation_id=c.source_operation_id
+      WHERE c.sync_space_id=? AND c.entity_type=? AND c.entity_sync_id=? AND c.entity_generation=?
+        AND c.field_id=? AND (i.operation_id IS NULL OR i.state='APPLIED') ORDER BY c.version_token`)
+      .all(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, fieldId)
+    return rows.map(toFieldVersion)
+  }
+
   /** 按当前实体代次读取完整候选，分页捕获和安装不能扫描整库候选再筛选。 */
   *iterateEntityFieldCandidates(input: { syncSpaceId: string; entityType: string; entitySyncId: string; generation: number }): Generator<SyncFieldVersionRecord> {
     const rows = this.database.prepare(`SELECT c.* FROM sync_field_candidate c
@@ -562,7 +575,7 @@ export class SyncStateRepository {
           UPDATE sync_inbox_operation
           SET authorization_state='STABLE_AUTHORIZED',stabilized_by_auth_object_id=?
           WHERE sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?
-            AND sequence<=? AND state='APPLIED' AND authorization_state='PROVISIONAL_AUTHORIZED'
+            AND sequence<=? AND state IN ('PENDING','APPLIED') AND authorization_state='PROVISIONAL_AUTHORIZED'
         `).run(checkpointId, syncSpaceId, lane, actor, prefix)
       }
     }

@@ -112,6 +112,7 @@ function commit(dependencies: Dependencies, request: RouteRequest): RouteRespons
   const manifest = staged(dependencies, request)
   requireAuthor(dependencies, manifest)
   requirePolicy(dependencies, manifest)
+  dependencies.genesis.prepareInstallTail(request.syncSpaceId)
   if (request.url.searchParams.get('jobs') === 'v1') {
     const jobs = dependencies.installer.snapshotJobs
     if (!jobs) throw new Error('SNAPSHOT_WORKER_REQUIRED')

@@ -62,7 +62,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       authLedger.append(spaceId, [root], now)
       let listenerTlsPort = 0
       const pairing = new DesktopPairingCoordinator(runtime, state, keys, authLedger, () => 1, () => listenerTlsPort)
-      const listener = new DesktopSyncLanListener(runtime, state, keys, authLedger, {} as any, pairing, undefined, { port: 0, host: '127.0.0.1' })
+      const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, {} as any, pairing, undefined, { port: 0, host: '127.0.0.1' })
       return { database, runtime, state, keys, authLedger, pairing, listener, getBootstrapPort: () => listener.bootstrapPort, setTlsPort: (port: number) => { listenerTlsPort = port } }
     }
 
@@ -237,7 +237,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       runtime,
       state,
       keys,
-      authLedger,
+      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
       {} as any,
       pairing,
       undefined,
@@ -294,7 +294,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       runtime,
       state,
       keys,
-      authLedger,
+      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
       {} as any,
       pairing,
       undefined,
@@ -335,7 +335,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       runtime,
       state,
       keys,
-      authLedger,
+      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
       {} as any,
       pairing,
       undefined,
@@ -372,7 +372,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       runtime,
       state,
       keys,
-      authLedger,
+      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
       {} as any,
       pairing,
       undefined,

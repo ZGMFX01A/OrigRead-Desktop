@@ -1,3 +1,4 @@
+import type { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { randomUUID } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import type { SecretStore } from '../security/secret-store'
@@ -89,12 +90,12 @@ export class DesktopSyncService {
     private readonly genesis: DesktopGenesisSnapshotService,
     private readonly beforeRun: (syncSpaceId: string) => void = () => {},
     private readonly isAccountSyncEligible: (localAccountId: number) => boolean = () => true,
-    private readonly apply?: SyncApplyCoordinator,
+    private readonly inbound: { apply: SyncApplyCoordinator; signer: DesktopSyncOperationSigner },
     private readonly localBlobStore?: DesktopSyncLocalBlobStore,
     private readonly snapshotInstaller?: DesktopSnapshotInstallService
   ) {
     this.desiredLanEnabled = readLanRequested(this.runtime.databaseHandle())
-    this.authLedgerInstance = new DesktopAuthLedgerService(this.runtime, this.state, this.apply)
+    this.authLedgerInstance = new DesktopAuthLedgerService(this.runtime, this.state, this.inbound.apply)
     this.maintenanceTimer = setInterval(() => {
       try {
         const binding = this.runtime.findBinding(this.localAccountId())
@@ -477,8 +478,8 @@ export class DesktopSyncService {
       this.runtime,
       this.state,
       this.keys,
-      this.authLedgerInstance,
-      this.apply ?? ({} as any),
+      { ledger: this.authLedgerInstance, signer: this.inbound.signer },
+      this.inbound.apply,
       this.pairingCoordinatorInstance,
       this.localBlobStore,
       { port: 0, host: '::', onBusinessDataChanged: (space) => {

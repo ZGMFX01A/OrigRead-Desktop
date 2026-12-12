@@ -1,3 +1,5 @@
+import { receiveLanOperations, LAN_BATCH_SIZE } from './lan-operation-receiver'
+import type { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { parseSyncJson } from './sync-strict-json'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { handlePagedSnapshotRoute } from './sync-paged-snapshot-routes'
@@ -131,7 +133,7 @@ export class DesktopSyncLanListener {
     private readonly runtime: SyncRuntimeRepository,
     private readonly state: SyncStateRepository,
     private readonly keys: DesktopSyncDeviceSigningKeyStore,
-    private readonly authLedger: DesktopAuthLedgerService,
+    private readonly authority: { ledger: DesktopAuthLedgerService; signer: DesktopSyncOperationSigner },
     private readonly apply: SyncApplyCoordinator,
     private readonly pairing: DesktopPairingCoordinator,
     private readonly localBlobStore?: DesktopSyncLocalBlobStore,
@@ -172,7 +174,7 @@ export class DesktopSyncLanListener {
       supportedReplicationLanes: ['CORE_META', 'AUTH', 'LIBRARY', 'ARTICLE_STATE', 'CONFIG', 'AI_HISTORY'],
       snapshotClasses: ['WORKING', 'GC_BASELINE', 'BOOTSTRAP_RECOVERY'],
       blobTransfer: true,
-      maxOperationBatch: 500,
+      maxOperationBatch: LAN_BATCH_SIZE,
       maxBlobChunkBytes: 1048576,
       supportsRangeResume: true,
       streamingSnapshots: true,
@@ -318,26 +320,15 @@ export class DesktopSyncLanListener {
   }
 
   private warmUpTrustedPeers(): void {
-    try {
-      const row = (this.runtime as any).database.prepare(
-        "SELECT sync_space_id FROM sync_local_space_binding WHERE lifecycle_state='ACTIVE' LIMIT 1"
-      ).get() as { sync_space_id: string } | undefined
-      if (!row) return
-      const trusted = this.state.listTrustedDevices(row.sync_space_id)
-      for (const dev of trusted) {
-        if (dev.trustState === 'TRUSTED') {
-          this.state.registerPeer({
-            syncSpaceId: dev.syncSpaceId,
-            deviceId: dev.deviceId,
-            publicKeySpkiBase64: dev.staticPublicKey,
-            status: 'ACTIVE',
-            authEpoch: dev.authEpoch,
-            updatedAt: dev.lastSeenAt
-          })
-        }
-      }
-    } catch {
-      // best-effort warm up
+    // 只载入当前账户的绑定，数据库故障不能伪装成未配对。
+    const binding = this.runtime.findBinding(this.localAccountId())
+    if (!binding || binding.lifecycleState !== 'ACTIVE') return
+    for (const peer of this.state.listTrustedDevices(binding.syncSpaceId)) {
+      if (peer.trustState !== 'TRUSTED') continue
+      this.state.registerPeer({
+        syncSpaceId: peer.syncSpaceId, deviceId: peer.deviceId, publicKeySpkiBase64: peer.staticPublicKey,
+        status: 'ACTIVE', authEpoch: peer.authEpoch, updatedAt: peer.lastSeenAt
+      })
     }
   }
 
@@ -435,7 +426,7 @@ export class DesktopSyncLanListener {
       // State 状态向量（修复 B15, C16：读取本地真实 Lane 策略，过滤 PAUSED 与 LOCAL_PURGE）
       if (segments[3] === 'state' && request.method === 'GET') {
         const coverage = this.state.getCoverage(syncSpaceId)
-        const localPolicy = new SyncLocalLanePolicy((this.runtime as any).databaseHandle?.() ?? (this.runtime as any).database).read(syncSpaceId)
+        const localPolicy = new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId)
         const policyByLane: Record<string, string> = {
           CORE_META: 'ENABLED',
           AUTH: 'ENABLED',
@@ -453,7 +444,7 @@ export class DesktopSyncLanListener {
 
       // Operations 拉取与推送（修复 B15, B16, C08, C16, B37）
       if (segments[3] === 'operations') {
-        const localPolicy = new SyncLocalLanePolicy((this.runtime as any).databaseHandle?.() ?? (this.runtime as any).database).read(syncSpaceId)
+        const localPolicy = new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId)
         if (request.method === 'GET') {
           const ranges = parseRanges(url.searchParams.get('ranges'))
           const operations: Record<string, SyncOperationEnvelope> = {}
@@ -469,12 +460,12 @@ export class DesktopSyncLanListener {
               range.replicationLaneId,
               range.fromSequence,
               range.toSequence,
-              500 - Object.keys(operations).length
+              LAN_BATCH_SIZE - Object.keys(operations).length
             )
             for (const row of rows) {
               operations[row.operationId] = toSyncOperationEnvelope(row)
             }
-            if (Object.keys(operations).length >= 500) break
+            if (Object.keys(operations).length >= LAN_BATCH_SIZE) break
           }
           return this.sendJson(response, 200, {
             operations: Object.values(operations),
@@ -483,68 +474,21 @@ export class DesktopSyncLanListener {
         }
         if (request.method === 'POST') {
           const body = parseJson(bodyBuffer) as { operations?: SyncOperationEnvelope[] }
-          const envelopes = Array.isArray(body.operations) ? body.operations : []
-
-          // 批次上限强制限制（B37）：超过 500 条直接拒绝
-          if (envelopes.length > 500) {
+          if (!Array.isArray(body.operations)) {
+            return this.sendJson(response, 400, { error: 'INVALID_OPERATIONS', message: 'Expected an operations array' })
+          }
+          if (body.operations.length > LAN_BATCH_SIZE) {
             return this.sendJson(response, 413, {
               error: 'PAYLOAD_TOO_LARGE',
-              message: `Operation batch exceeds maximum allowed limit of 500 (received: ${envelopes.length})`
+              message: `Operation batch exceeds maximum allowed limit of ${LAN_BATCH_SIZE} (received: ${body.operations.length})`
             })
           }
-
-          const validEnvelopes: SyncOperationEnvelope[] = []
-          const earlyRejected: Array<{ operationId: string | null; code: string; message: string }> = []
-
-          for (const env of envelopes) {
-            // 空间校验（B16）：操作的 syncSpaceId 必须与当前路径完全一致
-            if (env.syncSpaceId !== syncSpaceId) {
-              earlyRejected.push({
-                operationId: env.operationId ?? null,
-                code: 'SPACE_MISMATCH',
-                message: 'Operation Sync Space does not match endpoint'
-              })
-              continue
-            }
-            // 策略校验（B15, C16）：被本地 PAUSED 或 LOCAL_PURGE 的 lane 拒绝写入
-            const p = localPolicy[env.replicationLaneId]
-            if (p === 'PAUSED' || p === 'LOCAL_PURGE' || p === 'UNSUPPORTED') {
-              earlyRejected.push({
-                operationId: env.operationId ?? null,
-                code: 'PAUSED_LANE',
-                message: `Replication lane ${env.replicationLaneId} is not enabled`
-              })
-              continue
-            }
-            validEnvelopes.push(env)
-          }
-
-          const report = this.apply.ingest(validEnvelopes, {
-            resolvePeerKey: (space, peerDev) => {
-              const peer = this.state.findPeer(space, peerDev)
-              return peer ? { publicKeySpkiBase64: peer.publicKeySpkiBase64, status: peer.status, authEpoch: peer.authEpoch } : null
-            }
+          const result = receiveLanOperations({
+            space: syncSpaceId, policy: localPolicy, operations: body.operations,
+          }, {
+            ...this.authority, apply: this.apply, state: this.state, changed: this.options.onBusinessDataChanged
           })
-
-          // LAN push is also an inbound materialization boundary. Durable ingest alone would leave
-          // accepted operations PENDING until this device happened to initiate a later sync run.
-          // Drain everything that is currently applicable now; dependency/auth-gated operations
-          // remain PENDING and will be retried by the normal session path.
-          for (let pass = 0; pass < 20; pass++) {
-            const applied = this.apply.applyPending(syncSpaceId, 500, Date.now(), localPolicy)
-            if (applied.appliedOperationIds.length > 0) this.options.onBusinessDataChanged?.(syncSpaceId)
-            if (applied.failedOperationIds.length > 0) {
-              throw new Error(`Sync business application failed: ${applied.failedOperationIds.join(',')}`)
-            }
-            if (applied.appliedOperationIds.length === 0) break
-          }
-
-          return this.sendJson(response, 200, {
-            acceptedOperationIds: report.acceptedOperationIds,
-            duplicateOperationIds: report.duplicateOperationIds,
-            rejected: [...earlyRejected, ...report.rejected],
-            coverage: this.state.getCoverage(syncSpaceId)
-          })
+          return this.sendJson(response, 200, result)
         }
       }
 
@@ -581,7 +525,7 @@ export class DesktopSyncLanListener {
         if (request.method === 'POST') {
           const body = parseJson(bodyBuffer) as { objects?: SyncAuthProtocolObject[]; object?: SyncAuthProtocolObject }
           const objects = Array.isArray(body.objects) ? body.objects : body.object ? [body.object] : []
-          this.authLedger.append(syncSpaceId, objects)
+          this.authority.ledger.append(syncSpaceId, objects)
           const updated = this.runtime.listAuthObjects(syncSpaceId)
           return this.sendJson(response, 200, {
             objects: updated,
@@ -593,7 +537,7 @@ export class DesktopSyncLanListener {
 
       // 快照查询与上传恢复路由（修复 B15, B21, C09, C10, C16）
       if (segments[3] === 'snapshots') {
-        const localPolicy = new SyncLocalLanePolicy((this.runtime as any).databaseHandle?.() ?? (this.runtime as any).database).read(syncSpaceId)
+        const localPolicy = new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId)
 
         // GET /v1/spaces/:spaceId/snapshots/latest/stream
         if (segments[4] === 'latest' && segments[5] === 'stream' && request.method === 'GET') {
@@ -1061,7 +1005,7 @@ export class DesktopSyncLanListener {
               })
             }
           } else {
-            this.authLedger.append(syncSpaceId, [acceptance])
+            this.authority.ledger.append(syncSpaceId, [acceptance])
             const latestCheckpoint = [...this.runtime.listAuthObjects(syncSpaceId)].reverse()
               .find((entry) => entry.objectType === 'AUTH_STABILITY_CHECKPOINT')
             if (latestCheckpoint?.authObjectId !== acceptance.authObjectId) {
@@ -1149,7 +1093,7 @@ export class DesktopSyncLanListener {
           })
         }
         try {
-          const db = (this.runtime as any).databaseHandle?.() ?? (this.runtime as any).database
+          const db = this.runtime.databaseHandle()
           const previous = db.prepare(
             'SELECT received_json,applied_json,retained_json,coverage_json FROM sync_peer_coverage_report WHERE sync_space_id=? AND peer_device_id=? LIMIT 1'
           ).get(syncSpaceId, peerDeviceId) as {

@@ -8,7 +8,7 @@ function formatIpcErrorMessage(error: unknown): string {
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, Notification, powerMonitor, protocol, shell, Tray, type IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -2920,7 +2920,9 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   // Electron safeStorage still binds the ciphertext to the OS account/machine protection available.
   const syncIdentityRepository = new SyncIdentityRepository(desktopDatabase.connection)
   const syncRuntimeRepository = new SyncRuntimeRepository(desktopDatabase.connection)
-  const syncWitnessSecretStore = createProfileWitnessStore({ appDataPath: app.getPath('appData'), userDataPath,
+  // 联调见证与测试配置相邻，仍位于资料目录外，不读取或写入真实用户的系统见证。
+  const appDataPath = runtimeOverrides.e2eUserDataDir ? dirname(userDataPath) : app.getPath('appData')
+  const syncWitnessSecretStore = createProfileWitnessStore({ appDataPath, userDataPath,
     hasPersistentDevice: syncRuntimeRepository.findDeviceIdentity() !== null })
   const syncRollbackWitness = new DesktopSyncRollbackWitnessStore(syncWitnessSecretStore, userDataPath)
   const syncRuntimeCoordinator = new DesktopSyncRuntimeCoordinator(
@@ -3207,34 +3209,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       if (identityReport.conflicts.length > 0) {
         throw new Error(`Sync identity reconciliation found ${identityReport.conflicts.length} canonical identity conflict(s)`)
       }
-      const localLibraryRows = desktopDatabase!.connection.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM groups WHERE account_id=?) +
-          (SELECT COUNT(*) FROM feeds WHERE account_id=?) +
-          (SELECT COUNT(*) FROM articles WHERE account_id=?) AS count
-      `).get(binding.localAccountId, binding.localAccountId, binding.localAccountId) as { count: number }
-      if (Number(localLibraryRows.count) > 0) {
-        const localDeviceId = syncRuntimeRepository.findDeviceIdentity()?.deviceId ?? null
-        if (localDeviceId) {
-          const malformed = desktopDatabase!.connection.prepare(`
-            SELECT MAX(created_at) AS latest_created_at
-            FROM sync_operation_log
-            WHERE sync_space_id=? AND author_device_id=? AND operation_type='UPSERT' AND payload_json='{"fields":{}}'
-          `).get(syncSpaceId, localDeviceId) as { latest_created_at: number | null } | undefined
-          const marker = desktopDatabase!.connection.prepare(`
-            SELECT completed_at
-            FROM sync_space_join_bootstrap
-            WHERE sync_space_id=? AND local_account_id=?
-          `).get(syncSpaceId, binding.localAccountId) as { completed_at: number } | undefined
-          if (
-            malformed?.latest_created_at != null &&
-            (!marker || marker.completed_at <= Number(malformed.latest_created_at))
-          ) {
-            syncRuntimeRepository.clearSpaceJoinBootstrap(binding.localAccountId)
-          }
-        }
-        librarySyncMutations.bootstrapCurrentLibraryState(binding.localAccountId)
-      }
+      librarySyncMutations.bootstrapCurrentLibraryState(binding.localAccountId)
       const orphanFeedIds = new Set(
         syncIdentityRepository
           .listByType(syncSpaceId, 'feed')
@@ -3253,7 +3228,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       cleanupDeletedFeedSidecars(orphanFeedIds, binding.localAccountId)
     },
     (localAccountId) => accountRepository?.get(localAccountId)?.type === 'local',
-    syncApplyCoordinator,
+    { apply: syncApplyCoordinator, signer: syncOperationSigner },
     syncLocalBlobStore,
     syncSnapshotInstaller
   )
