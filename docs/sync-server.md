@@ -40,6 +40,18 @@ curl -fsS http://127.0.0.1:18787/healthz
 
 容器以非 root 用户运行，程序目录只读，端口仅发布到宿主机回环。需要远程访问时使用 SSH 本地转发或受信任的 HTTPS 反向代理。代理应原样保留请求路径、参数、签名头与 Range，不记录请求正文和授权值，不要重定向。直接使用 Node 运行的部署示例为 `deploy/sync/origread-sync.service`，本次 ARM64 服务器使用此方式。
 
+## 启用 HTTPS（独立域名）
+
+为同步服务单独准备域名、受信任的完整证书链和 PEM 私钥。将 `SYNC_HTTPS_CHAIN`、`SYNC_HTTPS_KEY` 设为宿主机绝对路径，两项只读挂载；容器 UID 101 必须可读，不能把私钥设为所有人可读。证书不得放入项目或数据卷。
+
+```sh
+docker compose -f deploy/sync/compose.yaml -f deploy/sync/compose.https.yaml up -d --wait
+```
+
+HTTPS 默认监听宿主机回环的 18443。对外部署时将 `SYNC_HTTPS_BIND` 指向本机预留的服务地址，`SYNC_HTTPS_PORT` 设为专用 TLS 端口。已有 443 服务时不要占用同一地址与端口。DNS 和安全组必须由部署者指向该入口。使用 `https://域名:端口`，不要附加路径、查询参数或任何密钥。证书轮换后使用同一组 Compose 文件重建 https 容器。不要把明文后端 8787 直接发布给外部设备。
+
+使用已有网关时可参考 [nginx.conf](../deploy/sync/nginx.conf)。设备签名包含原始请求目标，按照 [Nginx 的 proxy_pass 规则](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 不附加 URI，避免改变转义、路径或参数顺序。示例在容器内部通过服务名转发；宿主机网关应改用已绑定的回环地址。不要把设置令牌写入代理配置。
+
 ## 连接设备
 
 在桌面本地账户的「设置 → 多端同步」创建同步空间。已有空间先与创建者配对，不要重复创建。创建者在「云同步」输入服务器地址和初始化令牌，点「连接并同步」。其他已配对设备只填写地址。Android 的可选代理令牌不是服务器初始化令牌。客户端按设备私钥签名，明文 HTTP 仅支持本机回环；手机的 localhost 不指向电脑。

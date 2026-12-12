@@ -1,0 +1,29 @@
+services:
+  https:
+    # Nginx 1.29.5，多架构清单固定到已验证的发布版本。
+    image: nginx@sha256:b19d9923c62ec9545779e9f85a113d4735ca83bfd6a953b3268e681847cbe350
+    depends_on:
+      sync:
+        condition: service_healthy
+        restart: true
+    user: "101:101"
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    ports:
+      - "${SYNC_HTTPS_BIND:-127.0.0.1}:${SYNC_HTTPS_PORT:-18443}:8443"
+    volumes:
+      - type: bind
+        source: ./nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets: [fullchain, key]
+secrets:
+  fullchain:
+    file: ${SYNC_HTTPS_CHAIN:?Specify a readable PEM certificate chain}
+  key:
+    file: ${SYNC_HTTPS_KEY:?Specify a protected PEM key}
