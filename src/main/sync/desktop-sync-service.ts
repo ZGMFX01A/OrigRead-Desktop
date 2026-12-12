@@ -155,16 +155,29 @@ export class DesktopSyncService {
     }
   }
 
-  /** 本地维护不依赖 LAN，只有激活的空间参与空闲云同步。 */
+  /** 共用时钟但独立执行，离线基线缺件时仍需云同步补回内容。 */
   private pollMaintenance(): void {
+    let binding
     try {
-      const binding = this.runtime.findBinding(this.localAccountId())
-      if (!binding) return
-      this.sessions.maintainLocal(binding.syncSpaceId)
-      if (binding.lifecycleState === 'ACTIVE') this.refreshCloud(binding.syncSpaceId)
+      binding = this.runtime.findBinding(this.localAccountId())
     } catch (error) {
-      // 定时器没有调用方；公开失败且不改变既有维护周期。
-      console.error('Local Sync maintenance failed:', error)
+      // 读不到当前绑定时，两项任务都没有合法的目标空间。
+      console.error('Sync maintenance binding lookup failed:', error)
+      return
+    }
+    if (!binding) return
+    try {
+      this.sessions.maintainLocal(binding.syncSpaceId)
+    } catch (error) {
+      // 压缩失败保留原始异常和空间信息，不取消本轮独立的云端机会。
+      console.error('Local Sync maintenance failed:', binding.syncSpaceId, error)
+    }
+    if (binding.lifecycleState !== 'ACTIVE') return
+    try {
+      this.refreshCloud(binding.syncSpaceId)
+    } catch (error) {
+      // 端点枚举或准入失败与已启动的异步网络任务分开诊断。
+      console.error('Cloud synchronization scheduling failed:', binding.syncSpaceId, error)
     }
   }
 

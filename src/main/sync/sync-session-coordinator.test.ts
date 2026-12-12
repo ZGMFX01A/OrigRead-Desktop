@@ -25,13 +25,14 @@ function localOperation() {
   return database
 }
 
-function bootstrapOwnerAuth(
-  runtime: SyncRuntimeRepository,
-  state: SyncStateRepository,
-  keys: DesktopSyncDeviceSigningKeyStore,
-  syncSpaceId: string,
-  now = 1
-) {
+interface TestOwner {
+  runtime: SyncRuntimeRepository
+  state: SyncStateRepository
+  keys: DesktopSyncDeviceSigningKeyStore
+}
+
+/** 在独立内存库建立真实签名的 OWNER 根，避免测试绕过正式授权校验。 */
+function bootstrapOwnerAuth({ runtime, state, keys }: TestOwner, syncSpaceId: string, now: number) {
   const deviceId = runtime.findDeviceIdentity()?.deviceId
   if (!deviceId) throw new Error('Test device identity is missing')
   const publicKey = keys.publicKeySpkiBase64(deviceId)
@@ -68,14 +69,12 @@ function bootstrapOwnerAuth(
   return root
 }
 
-function trustAuthHistory(
-  targetRuntime: SyncRuntimeRepository,
-  targetState: SyncStateRepository,
-  sourceRuntime: SyncRuntimeRepository,
-  sourceKeys: DesktopSyncDeviceSigningKeyStore,
-  syncSpaceId: string,
-  now = 1
-): void {
+/** 接收端预置根公钥，再走真实账本验证。 */
+function trustAuthHistory(target: Pick<TestOwner, 'runtime' | 'state'>, source: Pick<TestOwner, 'runtime' | 'keys'>,
+  input: { syncSpaceId: string; now: number }): void {
+  const { runtime: targetRuntime, state: targetState } = target
+  const { runtime: sourceRuntime, keys: sourceKeys } = source
+  const { syncSpaceId, now } = input
   const history = sourceRuntime.listAuthObjects(syncSpaceId)
   const root = history.find((object) => object.objectType === 'SPACE_ROOT')
   if (!root) throw new Error('Test source AUTH ledger has no SPACE_ROOT')
@@ -90,15 +89,12 @@ function trustAuthHistory(
   new DesktopAuthLedgerService(targetRuntime, targetState).append(syncSpaceId, history, now)
 }
 
-function grantMemberAuth(
-  ownerRuntime: SyncRuntimeRepository,
-  ownerState: SyncStateRepository,
-  ownerKeys: DesktopSyncDeviceSigningKeyStore,
-  syncSpaceId: string,
-  memberDeviceId: string,
-  memberPublicKeySpkiBase64: string,
-  now = 1
-): void {
+/** 由当前 OWNER 签发对端成员证明，供历史回退后的中继验证使用。 */
+function grantMemberAuth(owner: TestOwner, input: {
+  syncSpaceId: string; memberDeviceId: string; memberPublicKeySpkiBase64: string; now: number
+}): void {
+  const { runtime: ownerRuntime, state: ownerState, keys: ownerKeys } = owner
+  const { syncSpaceId, memberDeviceId, memberPublicKeySpkiBase64, now } = input
   const ownerDeviceId = ownerRuntime.findDeviceIdentity()?.deviceId
   if (!ownerDeviceId) throw new Error('Test owner device identity is missing')
   const head = ownerRuntime.listAuthObjects(syncSpaceId).at(-1)
@@ -140,9 +136,14 @@ describe('R10/R11/R12 anti-entropy session', () => {
         VALUES(?,?,?,?,?,?,?,?,?)`).run('snapshot-install:space', 'space', 'bundle', '{}', '[]', '[]',
           JSON.stringify({ rootHash: 'root', installedLanes: ['CORE_META', 'AUTH'] }), 'SNAPSHOT_INSTALL_READY', 1)
       const activateAfterTail = vi.fn()
-      const coordinator = new SyncSessionCoordinator(runtime, state, new DesktopOperationBuilder(runtime),
-        new DesktopSyncOperationSigner(runtime, keys), new SyncApplyCoordinator(runtime, state),
-        { activateAfterTail } as any)
+      const coordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder: new DesktopOperationBuilder(runtime),
+        signer: new DesktopSyncOperationSigner(runtime, keys),
+        apply: new SyncApplyCoordinator(runtime, state),
+        installer: { activateAfterTail } as any
+      })
       await coordinator.run('space', new SyncMemoryHub().session('space', localDeviceId), { localAccountId: 1, resolvePeerKey: () => null })
       expect(activateAfterTail).toHaveBeenCalledWith(1, 'bundle', expect.any(Number), [])
     } finally { db.close() }
@@ -162,8 +163,13 @@ describe('R10/R11/R12 anti-entropy session', () => {
       })
       const lookup = vi.spyOn(endpoint, 'getLatestSnapshot').mockRejectedValue(new Error('snapshot lookup reached'))
       const request = vi.spyOn(endpoint, 'requestOperations')
-      const coordinator = new SyncSessionCoordinator(runtime, state, new DesktopOperationBuilder(runtime),
-        new DesktopSyncOperationSigner(runtime, keys), new SyncApplyCoordinator(runtime, state))
+      const coordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder: new DesktopOperationBuilder(runtime),
+        signer: new DesktopSyncOperationSigner(runtime, keys),
+        apply: new SyncApplyCoordinator(runtime, state)
+      })
       await expect(coordinator.run('space', endpoint, { localAccountId: 1, resolvePeerKey: () => null })).rejects.toThrow('snapshot lookup reached')
       expect(lookup).toHaveBeenCalled()
       expect(request).not.toHaveBeenCalled()
@@ -186,7 +192,13 @@ describe('R10/R11/R12 anti-entropy session', () => {
         if (prop === 'pushAuthObjects') return async () => { throw new Error('unexpected push') }
         return Reflect.get(target, prop, receiver)
       } })
-      const coordinator = new SyncSessionCoordinator(runtime, state, builder, signer, new SyncApplyCoordinator(runtime, state))
+      const coordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder,
+        signer,
+        apply: new SyncApplyCoordinator(runtime, state)
+      })
       await expect(coordinator.run('auth-first', session, { resolvePeerKey: () => null })).rejects.toThrow('AUTH proof unavailable')
       expect(build).not.toHaveBeenCalled()
       expect(push).not.toHaveBeenCalled()
@@ -210,12 +222,18 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const hub = new SyncMemoryHub()
       hub.registerMember('paused-space', device, keys.publicKeySpkiBase64(device))
       const state = new SyncStateRepository(db)
-      bootstrapOwnerAuth(runtime, state, keys, 'paused-space', 3)
+      bootstrapOwnerAuth({ runtime, state, keys }, 'paused-space', 3)
       new SyncLocalLanePolicy(db).set('paused-space', 'AI_HISTORY', 'PAUSED')
       state.upsertEndpoint({ endpointId: 'shared-endpoint', syncSpaceId: 'other-space', kind: 'SERVER', url: 'http://localhost', displayName: 'Test', enabled: true, createdAt: 1, updatedAt: 1, lastError: null })
       state.saveCursor('shared-endpoint', 'other-space', { serverEpoch: 'old', logOffset: 1, checkpointHash: 'old' })
       expect(state.readCursor('shared-endpoint', 'paused-space')).toBeNull()
-      const coordinator = new SyncSessionCoordinator(runtime, state, new DesktopOperationBuilder(runtime), new DesktopSyncOperationSigner(runtime, keys), new SyncApplyCoordinator(runtime, state))
+      const coordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder: new DesktopOperationBuilder(runtime),
+        signer: new DesktopSyncOperationSigner(runtime, keys),
+        apply: new SyncApplyCoordinator(runtime, state)
+      })
       const result = await coordinator.run('paused-space', hub.session('paused-space', device), { resolvePeerKey: () => null, maxOperations: 1 })
       expect(result.pushedOperationIds).toHaveLength(1)
       expect(runtime.findOperation(result.pushedOperationIds[0]!)?.replicationLaneId).toBe('ARTICLE_STATE')
@@ -240,7 +258,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       }, [], 3))
       const sourceKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const sourceState = new SyncStateRepository(sourceDb)
-      bootstrapOwnerAuth(sourceRuntime, sourceState, sourceKeys, 'space-relay', 3)
+      bootstrapOwnerAuth({ runtime: sourceRuntime, state: sourceState, keys: sourceKeys }, 'space-relay', 3)
       const sourceBuilder = new DesktopOperationBuilder(sourceRuntime)
       sourceBuilder.buildPending('space-relay', 10, 4)
       const sourceSigner = new DesktopSyncOperationSigner(sourceRuntime, sourceKeys)
@@ -250,7 +268,13 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const hub = new SyncMemoryHub()
       hub.registerMember('space-relay', sourceOperation.authorDeviceId, sourceKeys.publicKeySpkiBase64(sourceOperation.authorDeviceId))
       const sourceApply = new SyncApplyCoordinator(sourceRuntime, sourceState)
-      const sourceSession = new SyncSessionCoordinator(sourceRuntime, sourceState, sourceBuilder, sourceSigner, sourceApply)
+      const sourceSession = new SyncSessionCoordinator({
+        runtime: sourceRuntime,
+        state: sourceState,
+        builder: sourceBuilder,
+        signer: sourceSigner,
+        apply: sourceApply
+      })
       const sourceResult = await sourceSession.run('space-relay', hub.session('space-relay', sourceOperation.authorDeviceId), {
         resolvePeerKey: () => null, now: 6
       })
@@ -259,13 +283,20 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const targetRuntime = new SyncRuntimeRepository(targetDb)
       targetRuntime.replaceDeviceIdentity({ deviceId: 'target-device', witnessId: 'target-witness', createdAt: 1, updatedAt: 1 })
       const targetState = new SyncStateRepository(targetDb)
-      trustAuthHistory(targetRuntime, targetState, sourceRuntime, sourceKeys, 'space-relay', 7)
+      trustAuthHistory({ runtime: targetRuntime, state: targetState }, { runtime: sourceRuntime, keys: sourceKeys },
+        { syncSpaceId: 'space-relay', now: 7 })
       const applied: string[] = []
       const targetApply = new SyncApplyCoordinator(targetRuntime, targetState, { apply: (operation) => applied.push(operation.operationId) })
       const targetKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const targetSigner = new DesktopSyncOperationSigner(targetRuntime, targetKeys)
       const targetBuilder = new DesktopOperationBuilder(targetRuntime)
-      const targetSession = new SyncSessionCoordinator(targetRuntime, targetState, targetBuilder, targetSigner, targetApply)
+      const targetSession = new SyncSessionCoordinator({
+        runtime: targetRuntime,
+        state: targetState,
+        builder: targetBuilder,
+        signer: targetSigner,
+        apply: targetApply
+      })
       const targetResult = await targetSession.run('space-relay', hub.session('space-relay', 'target-device'), {
         resolvePeerKey: (space, device) => space === 'space-relay' && device === sourceOperation.authorDeviceId
           ? { publicKeySpkiBase64: sourceKeys.publicKeySpkiBase64(device), status: 'ACTIVE', authEpoch: 0 }
@@ -311,7 +342,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
 
       const sourceKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const sourceState = new SyncStateRepository(sourceDb)
-      bootstrapOwnerAuth(sourceRuntime, sourceState, sourceKeys, 'space-large', 40)
+      bootstrapOwnerAuth({ runtime: sourceRuntime, state: sourceState, keys: sourceKeys }, 'space-large', 40)
       const sourceBuilder = new DesktopOperationBuilder(sourceRuntime)
       sourceBuilder.buildPending('space-large', 100, 50)
       const sourceSigner = new DesktopSyncOperationSigner(sourceRuntime, sourceKeys)
@@ -325,7 +356,13 @@ describe('R10/R11/R12 anti-entropy session', () => {
       hub.registerMember('space-large', authorDeviceId, sourceKeys.publicKeySpkiBase64(authorDeviceId))
 
       const sourceApply = new SyncApplyCoordinator(sourceRuntime, sourceState)
-      const sourceSession = new SyncSessionCoordinator(sourceRuntime, sourceState, sourceBuilder, sourceSigner, sourceApply)
+      const sourceSession = new SyncSessionCoordinator({
+        runtime: sourceRuntime,
+        state: sourceState,
+        builder: sourceBuilder,
+        signer: sourceSigner,
+        apply: sourceApply
+      })
 
       // 使用 maxOperations = 8 运行，要求在单次 run 中自动循环 4 个批次完成全部 25 条推送
       const sourceResult = await sourceSession.run('space-large', hub.session('space-large', authorDeviceId), {
@@ -339,13 +376,20 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const targetRuntime = new SyncRuntimeRepository(targetDb)
       targetRuntime.replaceDeviceIdentity({ deviceId: 'target-large-device', witnessId: 'target-witness', createdAt: 1, updatedAt: 1 })
       const targetState = new SyncStateRepository(targetDb)
-      trustAuthHistory(targetRuntime, targetState, sourceRuntime, sourceKeys, 'space-large', 80)
+      trustAuthHistory({ runtime: targetRuntime, state: targetState }, { runtime: sourceRuntime, keys: sourceKeys },
+        { syncSpaceId: 'space-large', now: 80 })
       const appliedOps: string[] = []
       const targetApply = new SyncApplyCoordinator(targetRuntime, targetState, { apply: (op) => appliedOps.push(op.operationId) })
       const targetKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const targetSigner = new DesktopSyncOperationSigner(targetRuntime, targetKeys)
       const targetBuilder = new DesktopOperationBuilder(targetRuntime)
-      const targetSession = new SyncSessionCoordinator(targetRuntime, targetState, targetBuilder, targetSigner, targetApply)
+      const targetSession = new SyncSessionCoordinator({
+        runtime: targetRuntime,
+        state: targetState,
+        builder: targetBuilder,
+        signer: targetSigner,
+        apply: targetApply
+      })
 
       const targetResult = await targetSession.run('space-large', hub.session('space-large', 'target-large-device'), {
         resolvePeerKey: (space, device) => space === 'space-large' && device === authorDeviceId
@@ -396,7 +440,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
 
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const state = new SyncStateRepository(db)
-      bootstrapOwnerAuth(runtime, state, keys, 'space-rewind', 20)
+      bootstrapOwnerAuth({ runtime, state, keys }, 'space-rewind', 20)
       const builder = new DesktopOperationBuilder(runtime)
       builder.buildPending('space-rewind', 10, 30)
       const signer = new DesktopSyncOperationSigner(runtime, keys)
@@ -408,7 +452,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
         apply: (op) => appliedOps.push(op.operationId),
         canApplyProvisionally: () => true
       })
-      const sessionCoordinator = new SyncSessionCoordinator(runtime, state, builder, signer, apply)
+      const sessionCoordinator = new SyncSessionCoordinator({ runtime, state, builder, signer, apply })
 
       const signedOps = runtime.listSignedOperations('space-rewind', 10)
       const authorDeviceId = signedOps[0]!.authorDeviceId
@@ -429,16 +473,12 @@ describe('R10/R11/R12 anti-entropy session', () => {
         peerCoordinator.prepareSpace(1, 'space-rewind', 1)
         const peerState = new SyncStateRepository(peerDb)
         const peerDeviceId = peerRuntime.findDeviceIdentity()!.deviceId
-        grantMemberAuth(
-          runtime,
-          state,
-          keys,
-          'space-rewind',
-          peerDeviceId,
-          peerKeys.publicKeySpkiBase64(peerDeviceId),
-          21
-        )
-        trustAuthHistory(peerRuntime, peerState, runtime, keys, 'space-rewind', 2)
+        grantMemberAuth({ runtime, state, keys }, {
+          syncSpaceId: 'space-rewind', memberDeviceId: peerDeviceId,
+          memberPublicKeySpkiBase64: peerKeys.publicKeySpkiBase64(peerDeviceId), now: 21
+        })
+        trustAuthHistory({ runtime: peerRuntime, state: peerState }, { runtime, keys },
+          { syncSpaceId: 'space-rewind', now: 2 })
         const peerContext = peerCoordinator.beginGenesisCapture(1, 'genesis-peer', 2)
         peerRuntime.transaction(() => peerAllocator.allocate(peerContext, 'ARTICLE_STATE', {
           entityType: 'article', entitySyncId: 'article-peer-1', mutationType: 'FIELD_SET',
@@ -544,7 +584,14 @@ describe('R10/R11/R12 anti-entropy session', () => {
         }
       }
 
-      const sessionCoordinator = new SyncSessionCoordinator(runtime, state, builder, signer, apply, mockSnapshotInstaller)
+      const sessionCoordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder,
+        signer,
+        apply,
+        installer: mockSnapshotInstaller
+      })
 
       let baselineRequiredInjected = false
       const mockSession: any = {
@@ -626,7 +673,14 @@ describe('R10/R11/R12 anti-entropy session', () => {
         }
       }
 
-      const sessionCoordinator = new SyncSessionCoordinator(runtime, state, builder, signer, apply, failingSnapshotInstaller)
+      const sessionCoordinator = new SyncSessionCoordinator({
+        runtime,
+        state,
+        builder,
+        signer,
+        apply,
+        installer: failingSnapshotInstaller
+      })
 
       let reversePushed = false
       const mockSession: any = {
@@ -692,9 +746,9 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const signer = new DesktopSyncOperationSigner(runtime, keys)
       const state = new SyncStateRepository(db)
-      bootstrapOwnerAuth(runtime, state, keys, 'space-drain', 150)
+      bootstrapOwnerAuth({ runtime, state, keys }, 'space-drain', 150)
       const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {} })
-      const sessionCoordinator = new SyncSessionCoordinator(runtime, state, builder, signer, apply)
+      const sessionCoordinator = new SyncSessionCoordinator({ runtime, state, builder, signer, apply })
 
       let totalPushedOps = 0
       let pushCallCount = 0

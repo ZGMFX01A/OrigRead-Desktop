@@ -6,9 +6,8 @@ import type { DesktopSyncRunHistory, SyncSessionProgress } from './sync-run-hist
 import { computeActiveGrant, type SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncSessionCoordinator, SyncSessionRunResult } from './sync-session-coordinator'
 import type { SyncEndpointConfigRecord, SyncStateRepository } from './sync-state-repository'
+import { errorMessage, withRelease } from './sync-session-release'
 
-/** 运行历史与端点诊断共享原有消息长度。 */
-const MAX_ERROR_LENGTH = 1_000
 /** LAN 端点以配对设备 ID 索引，不能用普通地址替代身份。 */
 const LAN_PREFIX = 'lan:'
 /** 旧 LAN 配置的 HTTP 引导端口与相邻 TLS 业务端口约束。 */
@@ -142,24 +141,6 @@ export class SyncOutboundAttempt {
   }
 }
 
-/** 外层业务通知和内层传输都必须释放；清理失败不能掩盖网络、业务或持久化错误。 */
-async function withRelease<T>(action: () => Promise<T>, release: () => void | Promise<void>): Promise<T> {
-  const errors: unknown[] = []
-  try {
-    return await action()
-  } catch (error) {
-    // 先保留原始失败，正常清理时原样抛回。
-    errors.push(error)
-    throw error
-  } finally {
-    try { await release() } catch (error) {
-      // 单独标识释放失败，使关闭屏障也能报告它。
-      errors.push(error)
-      throw new AggregateError(errors, errors.map(errorMessage).join('; '))
-    }
-  }
-}
-
 /** 最终计数来自完成的协议结果，不能沿用上次阶段的中间进度。 */
 function finalProgress(result: SyncSessionRunResult): SyncSessionProgress {
   return {
@@ -174,10 +155,6 @@ function finalProgress(result: SyncSessionRunResult): SyncSessionProgress {
 function finalStage(result: SyncSessionRunResult): string {
   if (result.status === 'MORE_WORK') return 'MORE_WORK'
   return result.maintenanceStatus === 'AUTH_STABILITY_PENDING' ? result.maintenanceStatus : 'COMPLETED'
-}
-
-function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, MAX_ERROR_LENGTH)
 }
 
 /** 仅升级旧 LAN 引导地址；云 HTTP 不能走这个转换。 */

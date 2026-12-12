@@ -65,7 +65,13 @@ function fixture() {
   const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, new DesktopSyncRollbackWitnessStore(secrets, 'jobs'))
   coordinator.prepareSpace(1, 'space', 1)
   runtime.upsertBinding({ ...runtime.findBinding(1)!, lifecycleState: 'ACTIVE' })
-  const sessions = new SyncSessionCoordinator(runtime, state, new DesktopOperationBuilder(runtime), signer, apply)
+  const sessions = new SyncSessionCoordinator({
+    runtime,
+    state,
+    builder: new DesktopOperationBuilder(runtime),
+    signer,
+    apply
+  })
   const genesis = new DesktopGenesisSnapshotService(database, runtime, coordinator, new ArticleFilterRepository('unused'))
   const service = new DesktopSyncService(runtime, state, identity, sessions, keys, secrets, () => 1, genesis,
     undefined, undefined, { signer, apply })
@@ -102,8 +108,14 @@ function blobFixture(directory: string) {
   const store = new DesktopSyncLocalBlobStore(directory)
   const business = new DesktopSyncBusinessApplier(database, state, undefined, store)
   vi.spyOn(business, 'shouldRefillReferencedBlob').mockReturnValue(true)
-  const sessions = new SyncSessionCoordinator(runtime, state, new DesktopOperationBuilder(runtime), signer, apply,
-    undefined, new DesktopSyncBlobTransferCoordinator(blobs), store, business)
+  const sessions = new SyncSessionCoordinator({
+    runtime,
+    state,
+    builder: new DesktopOperationBuilder(runtime),
+    signer,
+    apply,
+    blobs: { transfer: new DesktopSyncBlobTransferCoordinator(blobs), store, business }
+  })
   const session = new SyncMemoryHub().session('space', runtime.findDeviceIdentity()!.deviceId)
   const bytes = Buffer.from('optional attachment')
   const hash = createHash('sha256').update(bytes).digest('hex')
@@ -313,6 +325,28 @@ it('reports a release failure to both the current request and the shutdown barri
   await Promise.all([run, shutdown])
   expect(service.listRunHistory()[0]?.status).toBe('FAILED')
   database.close()
+})
+
+it('continues eligible cloud work after local GC fails and stops both tasks on shutdown', async () => {
+  const { database, service, sessions, state } = fixture()
+  const failure = new Error('SNAPSHOT_BODY_CORRUPTED: required AI_HISTORY Blob is missing')
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const local = vi.spyOn(sessions, 'maintainLocal').mockImplementation(() => { throw failure })
+  const run = vi.spyOn(sessions, 'run').mockResolvedValue(result())
+  try {
+    // 已撤权端点不能因为本地缺件而绕过自动同步的准入条件。
+    state.upsertEndpoint({ ...state.findEndpoint('b')!, lastError: 'AUTH_REVOKED' })
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(log).toHaveBeenCalledWith('Local Sync maintenance failed:', 'space', failure)
+    expect(run.mock.calls.map(call => call[2].endpointId)).toEqual(['a'])
+    expect(service.listRunHistory()).toMatchObject([{ endpointId: 'a', status: 'SUCCEEDED' }])
+  } finally {
+    await service.close()
+    database.close()
+  }
+  await vi.advanceTimersByTimeAsync(POLL_MS)
+  expect(local).toHaveBeenCalledOnce()
+  expect(run).toHaveBeenCalledOnce()
 })
 
 it('skips a busy automatic opportunity but admits a late manual run after the first failure and release', async () => {

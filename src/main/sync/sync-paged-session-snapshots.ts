@@ -20,14 +20,17 @@ export interface PagedSessionSnapshotDependencies {
   now: number
 }
 
-interface RecoveryOptions {
+export interface RecoveryActions {
+  pushOperations(): Promise<void>
+  retained(): Promise<SyncCoverage>
+  accept(bundleId: string, coverage?: SyncCoverage): Promise<SyncAuthProtocolObject>
+}
+
+interface RecoveryOptions extends RecoveryActions {
   localAccountId: number
   syncSpaceId: string
   lanes: ReadonlySet<string>
   target?: SyncPagedSnapshotManifest
-  pushOperations(): Promise<void>
-  retained(): Promise<SyncCoverage>
-  accept(bundleId: string, coverage?: SyncCoverage): Promise<SyncAuthProtocolObject>
 }
 
 /** 正式会话仅调度分页契约；LAN 不能借旧 streaming capability 回到聚合正文。 */
@@ -53,12 +56,17 @@ export class SyncPagedSessionSnapshots {
     await this.deps.transfer.receive({ manifest, session, authorize: this.deps.authorize, now: this.deps.now })
     this.deps.installer.verifyPaged({ manifest, store: this.deps.genesis.pagedSnapshotStore })
     this.lazyDownloads.set(manifest.snapshotBundleId, manifest)
-    for (const index of this.deps.transfer.blobIndexes(manifest)) if (index.replicationLaneId !== 'ARTICLE_STATE') await this.deps.fetchBlobs(index)
+    for (const index of this.deps.transfer.blobIndexes(manifest)) {
+      if (index.replicationLaneId === 'ARTICLE_STATE') continue
+      this.deps.authorize()
+      await this.deps.fetchBlobs(index)
+    }
     return manifest
   }
 
   /** 本机发布的原始页逐页发送，持久接收进度和 commit 都绑定最终 bundle ID。 */
   async push(bundleId: string, lanes: ReadonlySet<string>): Promise<string> {
+    this.deps.authorize()
     const manifest = this.deps.genesis.exportPagedManifest({ snapshotBundleId: bundleId, selectedLanes: lanes })
     this.hold(manifest.snapshotBundleId)
     this.deps.installer.verifyPaged({ manifest, store: this.deps.genesis.pagedSnapshotStore })
@@ -73,13 +81,21 @@ export class SyncPagedSessionSnapshots {
 
   /** 本轮 metadata 已应用后才按索引流式补齐正文，不在内存收集全部 Blob 引用。 */
   async flushLazyBlobs(): Promise<void> {
-    for (const manifest of this.lazyUploads.values()) for (const index of this.deps.transfer.blobIndexes(manifest)) {
-      if (index.replicationLaneId === 'ARTICLE_STATE') { this.deps.authorize(); await this.deps.uploadBlobs(index) }
+    await this.flush(this.lazyUploads.values(), index => this.deps.uploadBlobs(index))
+    this.lazyUploads.clear()
+    await this.flush(this.lazyDownloads.values(), index => this.deps.fetchBlobs(index))
+    this.lazyDownloads.clear()
+  }
+
+  /** 只处理本次发布新增的延迟清单；每个正文都重新确认传输授权。 */
+  private async flush(manifests: Iterable<SyncPagedSnapshotManifest>, transfer: (index: SnapshotBlobIndex) => Promise<void>): Promise<void> {
+    for (const manifest of manifests) {
+      for (const index of this.deps.transfer.blobIndexes(manifest)) {
+        if (index.replicationLaneId !== 'ARTICLE_STATE') continue
+        this.deps.authorize()
+        await transfer(index)
+      }
     }
-    for (const manifest of this.lazyDownloads.values()) for (const index of this.deps.transfer.blobIndexes(manifest)) {
-      if (index.replicationLaneId === 'ARTICLE_STATE') { this.deps.authorize(); await this.deps.fetchBlobs(index) }
-    }
-    this.lazyUploads.clear(); this.lazyDownloads.clear()
   }
 
   /** 当前已经收到的精确清单进入安装；调用方处理真实本地 Recovery 要求。 */
@@ -113,14 +129,14 @@ export class SyncPagedSessionSnapshots {
       selectedLanes: input.lanes, now: this.deps.now })
   }
 
-  /** 真实历史缺口才请求 OWNER 接受；接受对象绑定提前计算的最终 Recovery ID。 */
-  async recover(input: RecoveryOptions): Promise<void> {
+  /** 只有真实历史缺口才请求 OWNER 接受；两条路径始终返回本机安装 ID，不能激活对外变体。 */
+  async recover(input: RecoveryOptions): Promise<string> {
     const preview = await this.mergeLocal(input)
-    await this.install(input.localAccountId, preview)
+    const installed = await this.install(input.localAccountId, preview)
     await input.pushOperations()
     if (coverageDominates(await input.retained(), preview.coverage)) {
       await this.push(preview.snapshotBundleId, input.lanes)
-      return
+      return installed
     }
     if (!this.deps.session.acceptRecoverySnapshot) throw new Error('REBASE_UNSAFE: paged recovery acceptance is unavailable')
     const finalId = this.deps.genesis.pagedVariantId({ snapshotBundleId: preview.snapshotBundleId,
@@ -131,12 +147,22 @@ export class SyncPagedSessionSnapshots {
     await this.push(bundleId, input.lanes)
     this.deps.authorize()
     await this.deps.session.acceptRecoverySnapshot(bundleId, acceptance)
+    return installed
   }
 
   /** 任何结束路径均释放本轮根，失败不把正文队列传给下一 Peer。 */
   close(): void {
-    for (const [bundle, owner] of this.leases) this.deps.genesis.pagedSnapshotStore.lifecycle.release(bundle, owner)
+    const errors: unknown[] = []
+    for (const [bundle, owner] of this.leases) {
+      try {
+        this.deps.genesis.pagedSnapshotStore.lifecycle.release(bundle, owner)
+      } catch (error) {
+        // 独立租约必须逐一释放，最后统一向调用者暴露全部故障。
+        errors.push(error)
+      }
+    }
     this.leases.clear(); this.lazyDownloads.clear(); this.lazyUploads.clear()
+    if (errors.length) throw new AggregateError(errors, errors.map(String).join('; '))
   }
 
   /** 每个根只持有一份消费租约，覆盖后续安装和延迟正文读取。 */

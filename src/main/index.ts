@@ -3095,9 +3095,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     websitePreferenceRepository
   )
   const syncApplyCoordinator = new SyncApplyCoordinator(syncRuntimeRepository, syncStateRepository, syncBusinessApplier)
-  const syncBlobTransfer = new DesktopSyncBlobTransferCoordinator(
-    new DesktopSyncBlobStateService(desktopDatabase.connection)
-  )
+  const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
+  const syncBlobTransfer = new DesktopSyncBlobTransferCoordinator(syncBlobState)
   const syncSnapshotInstaller = new DesktopSnapshotInstallService(
     desktopDatabase.connection,
     syncRuntimeRepository,
@@ -3159,12 +3158,10 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     }
   )
   syncGenesisService.snapshotOwners = syncSnapshotInstaller.snapshotJobs.spaceOwner
-  const syncStableGcCoordinator = new DesktopSyncStableGcCoordinator(
-    desktopDatabase.connection,
-    syncRuntimeRepository,
-    syncStateRepository,
-    syncLocalBlobStore
-  )
+  const syncStableGcCoordinator = new DesktopSyncStableGcCoordinator({
+    runtime: syncRuntimeRepository, state: syncStateRepository, blobs: syncLocalBlobStore, blobState: syncBlobState,
+    genesis: syncGenesisService, installer: syncSnapshotInstaller
+  })
   const syncExternalConfigReconciler = new DesktopExternalConfigReconciler(
     desktopDatabase.connection,
     syncRuntimeRepository,
@@ -3173,22 +3170,20 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     jsonRuleRepository,
     websitePreferenceRepository
   )
-  const syncSessionCoordinator = new SyncSessionCoordinator(
-    syncRuntimeRepository,
-    syncStateRepository,
-    syncOperationBuilder,
-    syncOperationSigner,
-    syncApplyCoordinator,
-    syncSnapshotInstaller,
-    syncBlobTransfer,
-    syncLocalBlobStore,
-    syncBusinessApplier,
-    syncGenesisService,
-    syncStableGcCoordinator,
-    (syncSpaceId) => syncExternalConfigReconciler.reconcile(syncSpaceId),
-    deps => new SyncPagedSessionSnapshots({ ...deps, transfer: createWorkerSnapshotTransfer({
+  const syncSessionCoordinator = new SyncSessionCoordinator({
+    runtime: syncRuntimeRepository,
+    state: syncStateRepository,
+    builder: syncOperationBuilder,
+    signer: syncOperationSigner,
+    apply: syncApplyCoordinator,
+    installer: syncSnapshotInstaller,
+    blobs: { transfer: syncBlobTransfer, store: syncLocalBlobStore, business: syncBusinessApplier },
+    genesis: syncGenesisService,
+    gc: syncStableGcCoordinator,
+    reconcileExternalConfig: (syncSpaceId) => syncExternalConfigReconciler.reconcile(syncSpaceId),
+    createPagedSnapshots: deps => new SyncPagedSessionSnapshots({ ...deps, transfer: createWorkerSnapshotTransfer({
       database: desktopDatabase!.connection, store: syncPagedSnapshotStore }) })
-  )
+  })
   // 仅新进程初始化时回收上次异常退出的记录，先于任何后台或手动执行。
   new DesktopSyncRunHistory(syncRuntimeRepository.databaseHandle()).recoverInterrupted()
   desktopSyncService = new DesktopSyncService(

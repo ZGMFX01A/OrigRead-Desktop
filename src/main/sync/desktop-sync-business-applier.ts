@@ -412,59 +412,33 @@ export class DesktopSyncBusinessApplier {
     )
   }
 
-  materializeArticleBlobOwnersFromLocal(
-    syncSpaceId: string,
-    manifest: SyncBlobManifest,
-    owners: ReadonlyArray<{
-      ownerEntityType: string
-      ownerEntitySyncId: string
-      ownerEntityGeneration: number
-      referenceKind: string
-    }>
-  ): void {
-    const articleOwners = owners.filter((owner) =>
-      owner.ownerEntityType === 'article' &&
-      owner.referenceKind === SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND &&
-      this.blobs.isCurrentReference(
-        syncSpaceId,
-        owner.ownerEntityType,
-        owner.ownerEntitySyncId,
-        owner.ownerEntityGeneration,
-        owner.referenceKind,
-        manifest.hash
-      )
-    )
-    if (!articleOwners.length) return
-    const bytes = this.localBlobStore?.readVerified(manifest.hash) ?? null
+  /** 在文件校验后重新锁定当前引用，再把同一正文物化到所有仍有效的文章。 */
+  materializeArticleBlobOwnersFromLocal(space: string, manifest: SyncBlobManifest, write: (work: () => void) => void): void {
+    const bytes = this.localBlobStore?.readVerified(manifest.hash)
     if (!bytes || bytes.byteLength !== manifest.totalBytes) {
-      this.blobs.markMissing(manifest.hash)
-      return
+      throw new Error('SNAPSHOT_BODY_CORRUPTED: verified article file is missing or changed: ' + manifest.hash)
     }
-    const binding = this.database.prepare(
-      'SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=? LIMIT 1'
-    ).get(syncSpaceId) as { local_account_id: number } | undefined
-    if (!binding) throw new SyncApplyDeferredError('Missing local Space binding for Blob refill')
-    const content = Buffer.from(bytes).toString('utf8')
-    this.blobs.markReadyVerified(manifest.hash, bytes.byteLength)
-    for (const owner of articleOwners) {
-      if (this.localEviction.isEvicted(
-        syncSpaceId,
-        'article',
-        owner.ownerEntitySyncId,
-        owner.ownerEntityGeneration,
-        SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-      )) continue
-      const mapping = this.aliases.resolveMapping(
-        syncSpaceId,
-        'article',
-        owner.ownerEntitySyncId,
-        owner.ownerEntityGeneration
-      )
-      if (!mapping) throw new SyncApplyDeferredError('Missing Article mapping for Blob refill')
-      this.database.prepare(
-        'UPDATE articles SET full_content_html=?,updated_at=? WHERE id=? AND account_id=?'
-      ).run(content, Date.now(), mapping.localId, binding.local_account_id)
-    }
+    const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+    write(() => {
+      const binding = this.database.prepare('SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=?')
+        .get(space)
+      if (!binding) throw new SyncApplyDeferredError('Missing local Space binding for Blob refill')
+      const current = this.database.prepare('SELECT full_content_html FROM articles WHERE id=? AND account_id=?')
+      const update = this.database.prepare('UPDATE articles SET full_content_html=?,updated_at=? WHERE id=? AND account_id=?')
+      for (const owner of this.blobs.articleOwners(space, manifest.hash)) {
+        const mapping = this.aliases.resolveMapping(space, 'article', owner.ownerEntitySyncId, owner.ownerEntityGeneration)
+        if (!mapping) throw new SyncApplyDeferredError('Missing Article mapping for Blob refill')
+        const account = Number(binding.local_account_id)
+        const article = current.get(mapping.localId, account)
+        if (!article) throw new SyncApplyDeferredError('Missing current Article for Blob refill')
+        if (article.full_content_html === content) continue
+        // 不以文件已存在或 SQL 未报错代替业务投影成功。
+        update.run(content, Date.now(), mapping.localId, account)
+        if (current.get(mapping.localId, account)?.full_content_html !== content) {
+          throw new Error('SNAPSHOT_BODY_WRITE_MISMATCH: ' + owner.ownerEntitySyncId)
+        }
+      }
+    })
   }
 
   /**

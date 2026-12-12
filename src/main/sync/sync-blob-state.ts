@@ -6,6 +6,7 @@ import type {
   SyncBlobPersistedAck
 } from '../../shared/sync-protocol'
 import { canonicalJson } from './sync-operation-canonicalizer'
+import { SYNC_ARTICLE_FULL_CONTENT_FIELD, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
 
 export interface SyncBlobReferenceRecord {
   replicationLaneId: string
@@ -211,6 +212,28 @@ export class DesktopSyncBlobStateService {
     return rows.some((row) =>
       !['PAUSED', 'UNSUPPORTED', 'LOCAL_PURGE'].includes(policyByLane[row.replication_lane_id] ?? 'ENABLED')
     )
+  }
+
+  /** 正文可由多个文章共享；只按实时的引用、代次、墓碑与本机清理记录确定可回填者。 */
+  articleOwners(space: string, hash: string): SyncBlobReferenceRecord[] {
+    const rows = this.database.prepare(`SELECT r.owner_entity_sync_id AS ownerEntitySyncId,
+      r.owner_entity_generation AS ownerEntityGeneration, r.replication_lane_id AS replicationLaneId,
+      r.owner_entity_type AS ownerEntityType, r.reference_kind AS referenceKind, r.hash
+      FROM sync_blob_reference r WHERE r.sync_space_id=? AND r.hash=? AND r.owner_entity_type='article'
+        AND r.replication_lane_id='ARTICLE_STATE' AND r.reference_kind=?
+        AND NOT EXISTS(SELECT 1 FROM sync_entity_tombstone t WHERE t.sync_space_id=r.sync_space_id
+          AND t.entity_type='article' AND t.entity_sync_id=r.owner_entity_sync_id AND t.generation>=r.owner_entity_generation)
+        AND NOT EXISTS(SELECT 1 FROM sync_local_eviction e WHERE e.sync_space_id=r.sync_space_id
+          AND e.entity_type='article' AND e.entity_sync_id=r.owner_entity_sync_id
+          AND e.entity_generation=r.owner_entity_generation AND e.resource_kind=r.reference_kind)
+        AND NOT EXISTS(SELECT 1 FROM sync_identity_mapping i WHERE i.sync_space_id=r.sync_space_id
+          AND i.entity_type='article' AND i.sync_id=r.owner_entity_sync_id AND i.generation>r.owner_entity_generation)
+        AND NOT EXISTS(SELECT 1 FROM sync_field_version v WHERE v.sync_space_id=r.sync_space_id
+          AND v.entity_type='article' AND v.entity_sync_id=r.owner_entity_sync_id AND v.field_id=?
+          AND (v.entity_generation>r.owner_entity_generation OR
+            (v.entity_generation=r.owner_entity_generation AND json_extract(v.value_json,'$') IS NOT r.hash)))`)
+      .all(space, hash, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, SYNC_ARTICLE_FULL_CONTENT_FIELD)
+    return rows as unknown as SyncBlobReferenceRecord[]
   }
 
   listRetryableReferencedBlobs(syncSpaceId: string, limit = 100): SyncBlobRetryCandidate[] {
