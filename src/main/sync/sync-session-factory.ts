@@ -88,8 +88,7 @@ export class SessionFactory {
       }
     })
     const blobs = new SessionBlobs(io, local.business, scope)
-    const push = new SessionPush({ runtime, builder, signer, auth, progress, scope, session,
-      upload: operations => blobs.operations('send', operations) }, { space, now, limits })
+    const push = new SessionPush({ runtime, builder, signer, auth, progress, scope, session, blobs }, { space, now, limits })
     const pull = new SessionPull({ state, runtime, apply, session, scope, auth, inbox, blobs, progress },
       { space, now, limits, endpointId, resolvePeerKey })
     // 共享同一套进度事实，恢复阶段不持有运行历史对象。

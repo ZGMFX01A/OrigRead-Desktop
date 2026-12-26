@@ -1,4 +1,5 @@
 import type { SyncBlobManifest, SyncBlobUploadReservation, SyncOperationEnvelope, SyncPayloadBlobRef } from '../../shared/sync-protocol'
+import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import type { SyncBlobReferenceRecord } from './sync-blob-state'
 import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, syncPayloadBlobRefs } from './sync-blob-payload'
 import type { SnapshotBlobIndex } from './sync-paged-session-snapshots'
@@ -13,15 +14,23 @@ const BLOB_SCHEMA = 1
 type IndexedOperation = { operation: SyncOperationEnvelope; refs: SyncPayloadBlobRef[] }
 type Direction = 'send' | 'receive'
 
-/** 每轮只缓存可延后操作的已解析引用，分页快照仍逐索引消费，不收集整份正文。 */
+/** 只有接收方可以先应用元数据。发送方必须在提交日志前拿到正文持久回执。 */
 export class SessionBlobs {
   private readonly materialized = new Set<string>()
-  private readonly lazy = { send: new Map<string, IndexedOperation>(), receive: new Map<string, IndexedOperation>() }
+  private readonly pendingDownloads = new Map<string, IndexedOperation>()
 
   constructor(private readonly io: SessionBlobIO, private readonly business: BlobSources['business'],
-    private readonly scope: Pick<SessionScope, 'policy'>) {}
+    private readonly scope: Pick<SessionScope, 'policy' | 'localDeviceId'>) {}
 
-  /** 必需引用随操作处理；只有全部引用都能独立应用的操作才进入延迟队列。 */
+  /** 只有非本机作者且全部附件可延期的历史允许等到下一轮。其他缺件沿用正式上传的失败语义。 */
+  waitingForRelayBody(operation: SyncOperationRecord): boolean {
+    if (operation.authorDeviceId === this.scope.localDeviceId || operation.replicationLaneId !== 'AI_HISTORY') return false
+    const refs = syncPayloadBlobRefs(operation.payloadJson)
+    return refs.every(ref => this.business?.canApplyWithoutBlob(operation.entityType, ref.referenceKind)) &&
+      refs.some(ref => !this.io.hasVerifiedFile(ref.manifest.hash))
+  }
+
+  /** 文件齐全的中继与本机操作一样，必须先上传再交付操作。 */
   async operations(direction: Direction, operations: readonly SyncOperationEnvelope[]): Promise<void> {
     const immediate: IndexedOperation[] = []
     for (const operation of operations) {
@@ -29,8 +38,8 @@ export class SessionBlobs {
       if (direction === 'receive' && !supportsReferences(operation)) continue
       const refs = syncPayloadBlobRefs(operation.payloadJson)
       if (!refs.length) continue
-      if (refs.every(ref => this.business?.canApplyWithoutBlob(operation.entityType, ref.referenceKind))) {
-        this.lazy[direction].set(operation.operationId, { operation, refs })
+      if (direction === 'receive' && refs.every(ref => this.business?.canApplyWithoutBlob(operation.entityType, ref.referenceKind))) {
+        this.pendingDownloads.set(operation.operationId, { operation, refs })
       } else {
         immediate.push({ operation, refs })
       }
@@ -45,11 +54,10 @@ export class SessionBlobs {
     }
   }
 
-  /** 消费完成再清除，使维护后的第二次收尾仅处理新增引用。 */
-  async flush(direction: Direction): Promise<void> {
-    const queue = this.lazy[direction]
-    await this.transfer(direction, queue.values())
-    queue.clear()
+  /** 元数据提交后再补取非必需正文，传输成功才清理本轮下载队列。 */
+  async flushDownloads(): Promise<void> {
+    await this.transfer('receive', this.pendingDownloads.values())
+    this.pendingDownloads.clear()
   }
 
   /** 同一批按 hash 合并字节请求，仍保留每个 owner 的权限和必需性。 */

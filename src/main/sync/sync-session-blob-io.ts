@@ -2,7 +2,7 @@ import type { SyncBlobManifest, SyncBlobUploadReservation, SyncEndpointSession, 
 import type { BusinessBlobs } from './sync-business-blobs'
 import type { DesktopSyncBlobTransferCoordinator } from './sync-blob-transfer-coordinator'
 import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
-import type { DesktopSyncBlobStateService } from './sync-blob-state'
+import type { DesktopSyncBlobStateService, SyncBlobReferenceRecord } from './sync-blob-state'
 import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
 import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import type { RoundProgress } from './sync-session-progress'
@@ -204,8 +204,19 @@ export class SessionBlobIO {
       store!.putVerified(item.manifest.hash, bytes)
       return
     }
+    const { space } = this.peer
     for (const owner of item.references) {
-      business.persist(this.peer.space, owner, { manifest: item.manifest, bytes, refill })
+      business.persist(space, owner, { manifest: item.manifest, bytes, refill })
+    }
+    // READY 是整个摘要的状态，提交前还须覆盖此前其他批次已应用的同域缺件。
+    if (!item.references.some(owner => owner.replicationLaneId === 'AI_HISTORY')) return
+    this.peer.authorize(['AI_HISTORY'])
+    const requested = new Set(item.references.map(ownerKey))
+    for (const owner of this.local.state.referencesForHash(space, item.manifest.hash)) {
+      if (owner.replicationLaneId !== 'AI_HISTORY' || requested.has(ownerKey(owner))) continue
+      if (!business.shouldRefillReferencedBlob(space, owner)) continue
+      // 正式回填路径在写事务内重验策略、墓碑、映射代次及当前胜者。
+      business.persist(space, owner, { manifest: item.manifest, bytes, refill: true })
     }
   }
 
@@ -214,11 +225,22 @@ export class SessionBlobIO {
     return this.peer.capabilities.blobTransfer && Boolean(this.local.transfer && this.local.store)
   }
 
+  /** 选择中继操作时只确认本机是否持有原件，远端回执仍由上传流程核验。 */
+  hasVerifiedFile(hash: string): boolean {
+    return this.verifiedPath(hash) !== null
+  }
+
   /** 只有校验通过的文件才能参与复用或发送。 */
   private verifiedPath(hash: string): string | null {
     const path = this.local.store?.getBlobPath(hash)
     return path && this.local.store?.verifyFile(hash, path) ? path : null
   }
+}
+
+/** 本次传输内空间和摘要固定，正文与提示引用仍须独立物化。 */
+function ownerKey(owner: SyncBlobReferenceRecord): string {
+  return JSON.stringify([owner.replicationLaneId, owner.ownerEntityType, owner.ownerEntitySyncId,
+    owner.ownerEntityGeneration, owner.referenceKind])
 }
 
 /** 旧的非正文文章引用仍走内存回填，只有正文支持直接从文件物化。 */

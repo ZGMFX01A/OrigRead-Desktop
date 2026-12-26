@@ -2899,6 +2899,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   const syncLocalBlobStore = new DesktopSyncLocalBlobStore(join(userDataPath, 'sync-blobs-v1'))
   const syncStateRepository = new SyncStateRepository(desktopDatabase.connection)
   const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
+  // 已持有单实例锁，且尚未启动会话或 Worker，只有此时能断定 FETCHING 来自上次进程。
+  syncBlobState.recoverInterruptedDownloads()
   // 本地业务、增量投影和正文共享同一连接；凭据见证独立于 SQLite 回滚。
   librarySyncMutations = createLibraryMutations({
     database: desktopDatabase.connection, runtime: syncRuntimeRepository, coordinator: syncRuntimeCoordinator,

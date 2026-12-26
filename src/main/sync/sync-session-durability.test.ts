@@ -46,6 +46,11 @@ import { SessionFactory } from './sync-session-factory'
 import { SessionScope, negotiate } from './sync-session-scope'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
+import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
+import { SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { SyncServerHttp } from './server/sync-server-http'
+import { SyncHttpEndpointSession } from './sync-http-session'
+import type { SyncEndpointSession } from '../../shared/sync-protocol'
 import { SyncMemoryHub } from './sync-memory-session'
 import { SyncSessionCoordinator } from './sync-session-coordinator'
 import { SyncLocalLanePolicy } from './sync-local-lane-policy'
@@ -118,16 +123,24 @@ function promote(local: Local) {
   return { operation, bundle, ref }
 }
 
-/** 每个测试都走真实协商与正文管线，不依赖重放操作来物化首装正文。 */
-async function exchange(local: Local) {
+/** 阶段测试与完整会话共用正式业务投影及持久传输器。 */
+function sessionSources(local: Local) {
   const { runtime, state, sql, blobs, blobState, builder, signer } = local
-  const applier = new DesktopSyncBusinessApplier(sql, state, { files: blobs })
-  const factory = new SessionFactory({ runtime, state, builder, signer, apply: new SyncApplyCoordinator(runtime, state, applier),
-    blobs: { store: blobs, business: applier.blobs, transfer: new DesktopSyncBlobTransferCoordinator(blobState) } })
+  const ai = new DesktopAiHistoryApplier({ runtime, state, database: sql, identities: local.identity, blobs: blobState },
+    new SyncSnapshotBodies(sql, blobs))
+  const applier = new DesktopSyncBusinessApplier(sql, state, { files: blobs, ai })
+  return { runtime, state, builder, signer, apply: new SyncApplyCoordinator(runtime, state, applier),
+    blobs: { store: blobs, business: applier.blobs, transfer: new DesktopSyncBlobTransferCoordinator(blobState) } }
+}
+
+/** 每个测试都走真实协商与正文管线，不依赖重放操作来物化首装正文。 */
+async function exchange(local: Local, remote?: SyncEndpointSession) {
+  const { runtime, signer } = local
+  const factory = new SessionFactory(sessionSources(local))
   const hub = new SyncMemoryHub()
   const device = runtime.findDeviceIdentity()!.deviceId
   hub.registerMember('space', device, signer.publicKeySpkiBase64(device))
-  const session = hub.session('space', device)
+  const session = remote ?? hub.session('space', device)
   const options = { resolvePeerKey: () => null }
   const contract = await negotiate(session, options, { space: 'space', deviceId: () => device, policy: {} })
   const connection = { session, now: 10, contract, options }
@@ -164,7 +177,199 @@ async function articles(local: Local) {
   return { text, ref, session, receive, bodies }
 }
 
+/** 成员使用正式授权、Outbox 和设备签名提交可延期的 Chat 正文，云端独立验证上传和日志。 */
+async function memberBody(local: Local, server: SyncServerHttp) {
+  const { runtime, control, keys, state, witness, blobs, blobState } = local
+  const { deviceId } = control.prepareSpace(1, 'space')
+  control.markActive(1)
+  const owner = { syncSpaceId: 'space', authorDeviceId: 'owner', ownerDeviceId: 'owner', authEpoch: 0 }
+  const root = makeAuth(keys, { ...owner, objectType: 'SPACE_ROOT', payload: {} })
+  const grant = makeAuth(keys, { ...owner, objectType: 'MEMBER_GRANT', targetDeviceId: deviceId,
+    payload: { publicKeySpkiBase64: keys.publicKeySpkiBase64(deviceId) } })
+  state.registerPeer({ syncSpaceId: 'space', deviceId: 'owner', publicKeySpkiBase64: keys.publicKeySpkiBase64('owner'),
+    status: 'ACTIVE', authEpoch: 0, updatedAt: 1 })
+  new DesktopAuthLedgerService(runtime, state).append('space', [root, grant])
+  server.store.initializeSpace(root)
+  server.store.appendAuthObjects('space', [grant])
+  const ref = utf8TextBlobRef('contentSnapshot', 'context_snapshot', '原始正文', 'SYNC_DURABLE')
+  blobs.putUtf8Text(ref, '原始正文')
+  blobState.registerManifest(ref.manifest, 'READY')
+  const actor = control.currentWritableContext(1)!
+  new DesktopSyncOutboxAllocator(runtime, witness).allocate(actor, 'AI_HISTORY', {
+    entityType: 'context_ref', entitySyncId: 'context', mutationType: 'UPSERT',
+    payloadJson: JSON.stringify({ conversationSyncId: 'chat', assistantMessageSyncId: 'answer', blobRefs: [ref] })
+  })
+  const { port } = await server.listen()
+  const session = new SyncHttpEndpointSession({ baseUrl: 'http://127.0.0.1:' + port, syncSpaceId: 'space', deviceId,
+    signer: material => keys.signBase64(deviceId, material) })
+  return { session, actor, ref }
+}
+
+/** 真实上下文行持有同一摘要，旧代引用仍在库中时不能越代填入。 */
+function missingContexts(local: Local) {
+  const { sql, control, identity, blobState } = local
+  control.prepareSpace(1, 'space')
+  control.markActive(1)
+  const text = '共用正文'
+  const ref = utf8TextBlobRef('contentSnapshot', 'context_snapshot', text, 'SYNC_DURABLE')
+  const { hash, totalBytes } = ref.manifest
+  blobState.registerManifest(ref.manifest, 'BLOB_MISSING')
+  sql.exec(`INSERT INTO llm_conversations(id,title,created_at,updated_at) VALUES('chat','Chat',1,1);
+    INSERT INTO llm_messages(id,conversation_id,role,created_at,updated_at) VALUES('reply','chat','ASSISTANT',1,1)`)
+  for (const id of ['A', 'B', 'old']) {
+    sql.prepare(`INSERT INTO llm_context_refs(id,conversation_id,assistant_message_id,context_id,type,
+      content_snapshot,content_sha256,priority,included_in_prompt,truncated_in_prompt,created_at)
+      VALUES(?,'chat','reply',?,'MANUAL','',?,0,1,0,1)`).run(id, id, hash)
+    identity.insertMapping({ syncSpaceId: 'space', entityType: 'context_ref', localId: id, syncId: id,
+      canonicalKey: null, generation: id === 'old' ? 1 : 0, createdAt: 1, updatedAt: 1 })
+    blobState.addReference('space', 'AI_HISTORY', 'context_ref', id, 0, ref.referenceKind, hash)
+  }
+  const chunk = { hash, totalBytes, bytes: Buffer.from(text), offset: 0, isFinal: true }
+  return { text, ref, chunk }
+}
+
+/** 同一原作者签署缺件、其后无附件的操作及另一域的独立日志。 */
+function ownerRecord(local: Local, dot: { lane: 'AI_HISTORY' | 'LIBRARY'; sequence: number },
+  data: Record<string, unknown>) {
+  const { lane, sequence } = dot
+  const payloadJson = canonicalJsonValue(data)
+  const log: SyncOperationRecord = {
+    operationId: operationId('space', 'writer', lane, sequence), syncSpaceId: 'space', authorDeviceId: 'owner',
+    actorIncarnationId: 'writer', replicationLaneId: lane, sequence, logicalClock: sequence,
+    causalContextJson: '{}', dependencyDotsJson: '[]', entityType: lane === 'AI_HISTORY' ? 'context_ref' : 'group',
+    entitySyncId: lane === 'AI_HISTORY' ? String(data.contextId) : 'new-group', entityGeneration: 0, operationType: 'UPSERT',
+    payloadSchemaVersion: 1, payloadJson, schemaVersion: 1, authEpoch: 0,
+    authGrantId: local.runtime.findActiveGrant('space', 'owner')!.authGrantId, createdWallClock: 1,
+    payloadHash: sha256Hex(payloadJson), signingDigest: '', authorSignature: null,
+    buildStatus: 'SIGNED', createdAt: 1, updatedAt: 1
+  }
+  return toSyncOperationEnvelope({ ...log, signingDigest: operationSigningDigest(log),
+    authorSignature: local.keys.signBase64('owner', operationSigningMaterial(log)) })
+}
+
+/** 先通过真实收件箱物化无正文历史，再让云端交付尚未收到的分组。 */
+async function relayContext(local: Local, session: SyncHttpEndpointSession, apply: SyncApplyCoordinator) {
+  const { ref, chunk, text } = missingContexts(local)
+  for (const [entityType, id] of [['conversation', 'chat'], ['message', 'reply']] as const) {
+    local.identity.insertMapping({ syncSpaceId: 'space', entityType, localId: id, syncId: id,
+      canonicalKey: null, generation: 0, createdAt: 1, updatedAt: 1 })
+  }
+  const proof = makeAuth(local.keys, { syncSpaceId: 'space', authorDeviceId: 'owner', ownerDeviceId: 'owner',
+    authEpoch: 0, authSequence: 2, objectType: 'AUTH_STABILITY_CHECKPOINT',
+    payload: { acceptedPrefixByActorLane: { AI_HISTORY: { writer: 2 }, LIBRARY: { writer: 1 } } } })
+  new DesktopAuthLedgerService(local.runtime, local.state).append('space', [proof])
+  const parent = { conversationSyncId: 'chat', assistantMessageSyncId: 'reply' }
+  const context = ownerRecord(local, { lane: 'AI_HISTORY', sequence: 1 }, { ...parent, contextId: 'A', blobRefs: [ref] })
+  const tail = ownerRecord(local, { lane: 'AI_HISTORY', sequence: 2 }, { ...parent, contextId: 'C', contentSnapshot: 'Tail' })
+  const ids = [context.operationId, tail.operationId]
+  expect(apply.ingest([context, tail], { resolvePeerKey: local.state.findPeer.bind(local.state) }).acceptedOperationIds)
+    .toEqual(ids)
+  expect(apply.applyPending('space').appliedOperationIds).toEqual(ids)
+  expect(local.blobs.readVerified(chunk.hash)).toBeNull()
+  const group = ownerRecord(local, { lane: 'LIBRARY', sequence: 1 }, { name: 'From cloud' })
+  expect((await session.pushOperations([group])).acceptedOperationIds).toEqual([group.operationId])
+  return { ids, chunk, text, group }
+}
+
 describe('会话的持久边界', () => {
+  it.each([true, false])('中继缺件不阻塞其他域入站与正文补取，云端有副本：%s', async available => {
+    const local = profile()()
+    const server = new SyncServerHttp({ databasePath: join(local.dir, 'relay.db'), port: 0 })
+    const { session, ref } = await memberBody(local, server)
+    try {
+      const sources = sessionSources(local)
+      const { ids, chunk, text, group } = await relayContext(local, session, sources.apply)
+      if (available) await session.pushBlob(chunk)
+      const transfer = vi.spyOn(session, 'fetchBlob')
+      const coordinator = new SyncSessionCoordinator(sources)
+      const options = { resolvePeerKey: local.state.findPeer.bind(local.state) }
+      const firstRun = coordinator.run('space', session, options)
+      if (available) {
+        const first = await firstRun
+        expect(first.status).toBe('MORE_WORK')
+        expect(first.appliedOperationIds).toContain(group.operationId)
+        expect(first.pushedOperationIds).toHaveLength(1)
+        for (const id of ids) expect(first.pushedOperationIds).not.toContain(id)
+      } else {
+        // 双方都缺件不能触发调度器每秒重跑；本轮入站记录和真实远端向量仍须正确。
+        await expect(firstRun).rejects.toThrow('Relay body still unavailable after refill')
+      }
+      expect(transfer).toHaveBeenCalledWith(chunk.hash, expect.anything())
+      expect(local.sql.prepare("SELECT name FROM groups WHERE name='From cloud'").get()).toBeDefined()
+      expect((await session.getRemoteStateVector()).coverage.received.AI_HISTORY?.writer).toBeUndefined()
+      expect((await session.getBlobStatus(ref.manifest.hash))?.complete).toBe(true)
+      expect(local.sql.prepare("SELECT content_snapshot FROM llm_context_refs WHERE id='A'").get()?.content_snapshot)
+        .toBe(available ? text : '')
+      const ack = local.sql.prepare('SELECT hash FROM sync_blob_persisted_ack WHERE hash=?')
+      expect(ack.get(chunk.hash)).toBeUndefined()
+
+      // 云端也缺件时以另一端提供的真实字节补齐；下一轮按原始 Received 重选整个尾段。
+      if (!available) {
+        const other = await exchange(local)
+        await other.session.pushBlob!(chunk)
+        await other.io.refill(1)
+      }
+      expect(local.sql.prepare("SELECT content_snapshot FROM llm_context_refs WHERE id='A'").get()?.content_snapshot).toBe(text)
+      const post = session.pushOperations.bind(session)
+      vi.spyOn(session, 'pushOperations').mockImplementationOnce(async batch => {
+        expect(ack.get(chunk.hash)).toBeDefined()
+        expect((await session.getBlobStatus(chunk.hash))?.complete).toBe(true)
+        return post(batch)
+      })
+      const second = await coordinator.run('space', session, options)
+      expect(second.pushedOperationIds).toEqual(ids)
+      expect((await session.getRemoteStateVector()).coverage.received.AI_HISTORY?.writer).toBe(2)
+    } finally { await session.close(); await server.close() }
+  })
+  it('成员 POST 成功但丢失回执时云端已持有正文，重连无需重推日志', async () => {
+    const local = profile()()
+    const server = new SyncServerHttp({ databasePath: join(local.dir, 'server.db'), port: 0 })
+    const { session, actor, ref } = await memberBody(local, server)
+    try {
+      const post = session.pushOperations.bind(session)
+      const sent = vi.spyOn(session, 'pushOperations').mockImplementationOnce(async batch => {
+        await post(batch)
+        throw new Error('connection lost after POST')
+      })
+      const first = await exchange(local, session)
+      await expect(first.push.send()).rejects.toThrow('connection lost after POST')
+      expect((await session.getRemoteStateVector()).coverage.received.AI_HISTORY?.[actor.actorIncarnationId]).toBe(1)
+      expect(await session.getBlobStatus(ref.manifest.hash)).toMatchObject({ complete: true, receivedPrefixSha256: ref.manifest.hash })
+      await (await exchange(local, session)).push.send()
+      expect(sent).toHaveBeenCalledTimes(1)
+    } finally { await session.close(); await server.close() }
+  })
+
+  it('只有冷启动重领 FETCHING，正常会话重建不干扰在途下载', async () => {
+    const open = profile()
+    const first = open()
+    const { chunk, text } = missingContexts(first)
+    first.blobState.markFetching(chunk.hash)
+    await exchange(first)
+    expect(new DesktopSyncBlobStateService(first.sql).listRetryableReferencedBlobs('space')).toEqual([])
+    first.db.close()
+    const next = open()
+    next.blobState.recoverInterruptedDownloads()
+    expect(next.blobState.listRetryableReferencedBlobs('space')).toHaveLength(1)
+    const { io, session } = await exchange(next)
+    await session.pushBlob!(chunk)
+    await io.refill(1)
+    expect(next.sql.prepare('SELECT content_snapshot FROM llm_context_refs ORDER BY id').all()
+      .map(row => row.content_snapshot)).toEqual([text, text, ''])
+    expect(next.blobState.listRetryableReferencedBlobs('space')).toEqual([])
+  })
+
+  it('本批只传 B 的正文时，之前缺件的 A 同时回填，旧代保留空值', async () => {
+    const local = profile()()
+    const { text, ref, chunk } = missingContexts(local)
+    const { session, io } = await exchange(local)
+    await session.pushBlob!(chunk)
+    const owner = local.blobState.referencesForHash('space', chunk.hash).find(row => row.ownerEntitySyncId === 'B')!
+    await io.fetch({ manifest: ref.manifest, references: [owner] }, true, 'body unavailable')
+    expect(local.sql.prepare('SELECT content_snapshot FROM llm_context_refs ORDER BY id').all()
+      .map(row => row.content_snapshot)).toEqual([text, text, ''])
+    expect(local.blobState.listRetryableReferencedBlobs('space')).toEqual([])
+  })
   it.each([true, false])('无尾日志首装物化所有有效正文，文件此前已存在：%s', async existing => {
     const local = profile()()
     const { ref, text, session, bodies, receive } = await articles(local)

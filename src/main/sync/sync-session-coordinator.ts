@@ -75,11 +75,11 @@ export class SyncSessionCoordinator {
     if (!progress.moreWork) await recovery.activate()
 
     // 先完成普通同步的正文，不能把可选缺件混同为 GC 发布的成功回执。
-    await blobs.flush('send')
     if (channel.kind === 'paged') await channel.snapshots.flushLazyBlobs()
-    await blobs.flush('receive')
+    await blobs.flushDownloads()
     await pull.drain()
     await io.refill(contract.limits.maxOperations)
+    push.finishRelays()
     await progress.stage('FINALIZING')
 
     const maintenanceStatus = await this.maintenance.finish({
@@ -87,11 +87,11 @@ export class SyncSessionCoordinator {
       automatic: options.automaticMaintenance === true, explicit: options.allowStableGc === true,
       supportsGc: contract.capabilities.snapshotClasses.includes('GC_BASELINE'), lanes: scope.lanes, channel,
       isOwner: () => auth.isOwner(), moreWork: () => progress.moreWork,
-      // 捕获会形成新的尾部，快照提交前先补推日志、最新证明及其可延迟引用。
+      // 维护阶段产生的新尾部也必须在快照提交前完成中继附件的传输。
       pushTail: async () => {
         await push.send()
+        push.finishRelays()
         await auth.checkpoint()
-        await blobs.flush('send')
       }
     })
     return progress.result(contract.capabilities, scope.policy, maintenanceStatus)

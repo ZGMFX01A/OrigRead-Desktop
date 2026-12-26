@@ -100,6 +100,12 @@ export class DesktopSyncBlobStateService {
     this.setAvailability(hash, 'BLOB_MISSING', null, null, now)
   }
 
+  /** 仅主进程冷启动调用。保留磁盘前缀和已有字节，交给原补件流程重新校验或续传。 */
+  recoverInterruptedDownloads(): void {
+    this.liveDatabase.prepare(`UPDATE sync_blob_manifest SET availability_state='BLOB_MISSING'
+      WHERE availability_state='BLOB_FETCHING'`).run()
+  }
+
   markFetching(hash: string, now = Date.now()): void {
     this.setAvailability(hash, 'BLOB_FETCHING', null, null, now)
   }
@@ -247,33 +253,17 @@ export class DesktopSyncBlobStateService {
       ORDER BY COALESCE(m.last_accessed_at,0) ASC,m.hash ASC
       LIMIT ?
     `).all(syncSpaceId, limit) as unknown as BlobManifestRow[]
-    return manifests.map((row) => {
-      const references = this.database.prepare(`
-        SELECT replication_lane_id,owner_entity_type,owner_entity_sync_id,
-               owner_entity_generation,reference_kind,hash
-        FROM sync_blob_reference
-        WHERE sync_space_id=? AND hash=?
-        ORDER BY replication_lane_id,owner_entity_type,owner_entity_sync_id,reference_kind
-      `).all(syncSpaceId, row.hash) as unknown as Array<{
-        replication_lane_id: string
-        owner_entity_type: string
-        owner_entity_sync_id: string
-        owner_entity_generation: number
-        reference_kind: string
-        hash: string
-      }>
-      return {
-        manifest: asManifest(row),
-        references: references.map((reference) => ({
-          replicationLaneId: reference.replication_lane_id,
-          ownerEntityType: reference.owner_entity_type,
-          ownerEntitySyncId: reference.owner_entity_sync_id,
-          ownerEntityGeneration: Number(reference.owner_entity_generation),
-          referenceKind: reference.reference_kind,
-          hash: reference.hash
-        }))
-      }
-    })
+    return manifests.map(row => ({ manifest: asManifest(row), references: this.referencesForHash(syncSpaceId, row.hash) }))
+  }
+
+  /** 传输期间归属可能改变；只读取当前空间仍持有该摘要的引用。 */
+  referencesForHash(space: string, hash: string): SyncBlobReferenceRecord[] {
+    return this.database.prepare(`SELECT replication_lane_id AS replicationLaneId,owner_entity_type AS ownerEntityType,
+      owner_entity_sync_id AS ownerEntitySyncId,owner_entity_generation AS ownerEntityGeneration,
+      reference_kind AS referenceKind,hash FROM sync_blob_reference
+      WHERE sync_space_id=? AND hash=?
+      ORDER BY replication_lane_id,owner_entity_type,owner_entity_sync_id,reference_kind`)
+      .all(space, hash) as unknown as SyncBlobReferenceRecord[]
   }
 
   removeOwnerReferences(

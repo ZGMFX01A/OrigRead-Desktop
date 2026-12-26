@@ -121,6 +121,9 @@ export class SessionScope {
     this.vector = next
   }
 
+  /** 协商时已与本地设备身份核对；转发日志的原始作者不一定是当前设备。 */
+  get localDeviceId(): string { return this.contract.localDeviceId }
+
   get historyVersion(): number { return this.history }
 
   get policy(): SyncPolicyByLane { return this.vector.policyByLane }
