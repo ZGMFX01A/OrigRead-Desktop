@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { SyncServerHttp, type SyncServerHttpOptions } from './sync-server-http'
-import { initialize, lockVolume, requireVolume, volume } from './server-volume'
+import { initialize, lockVolume, requireVolume, volume, type Volume } from './server-volume'
 import { backup, reconcile, restore } from './server-recovery'
 
 /** 维护参数必须明确指定，不能把当前工作目录当作恢复集。 */
@@ -26,6 +26,17 @@ async function serve(storage: SyncServerHttpOptions, release: () => void): Promi
   process.once('SIGTERM', shutdown)
 }
 
+/** 非服务命令只在卷锁内执行，完成或失败均由调用方释放锁。 */
+function maintain(action: string, target: Volume): void {
+  switch (action) {
+    case 'init': return initialize(target)
+    case 'backup': return backup(target, argument())
+    case 'restore': return restore(target, argument())
+    case 'reconcile': return reconcile(target, argument())
+    default: throw new Error('Expected init, serve, backup, restore or reconcile')
+  }
+}
+
 /** 生产卷不会因挂载遗漏而自动初始化。旧开发入口仍接受显式 DB 和附件路径。 */
 async function run(): Promise<void> {
   const action = process.argv[2] ?? 'serve'
@@ -38,18 +49,10 @@ async function run(): Promise<void> {
   const lock = lockVolume(target)
   let serving = false
   try {
-    switch (action) {
-      case 'init': return initialize(target)
-      case 'backup': return backup(target, argument())
-      case 'restore': return restore(target, argument())
-      case 'reconcile': return reconcile(target, argument())
-      case 'serve':
-        requireVolume(target, 'SERVING')
-        await serve(target, () => lock.close())
-        serving = true
-        return
-      default: throw new Error('Expected init, serve, backup, restore or reconcile')
-    }
+    if (action !== 'serve') return maintain(action, target)
+    requireVolume(target, 'SERVING')
+    await serve(target, () => lock.close())
+    serving = true
   } finally { if (!serving) lock.close() }
 }
 

@@ -319,7 +319,14 @@ it.each([true, false])('离线撤销向缺日志的另一云端传播，撤销�
       // ACK 写失败发生在本地收件事务提交之后、签发稳定证明之前。
       source.store.database.exec(`CREATE TEMP TRIGGER fail_ack BEFORE INSERT ON sync_server_peer_coverage
         WHEN NEW.coverage_kind='received' BEGIN SELECT RAISE(ABORT, 'ack failure'); END`)
-      await expect(owner.service.run('a')).rejects.toThrow(/ack failure/)
+      // 远端只能看到稳定错误码；SQLite 原因保留在服务端日志，不暴露触发器或 SQL。
+      const diagnostics = vi.spyOn(console, 'error')
+      try {
+        await expect(owner.service.run('a')).rejects.toThrow(
+          /^Sync endpoint 500: \{"error":"INTERNAL_ERROR","message":"Sync storage failure"\}$/
+        )
+        expect(diagnostics).toHaveBeenCalledWith('Sync database request failed', expect.objectContaining({ message: 'ack failure' }))
+      } finally { diagnostics.mockRestore() }
       await checkRevokeRollback(owner, targetDeviceId)
     }
     expect(owner.state.getCoverage('space').retained).toEqual(cut)

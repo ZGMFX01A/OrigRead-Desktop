@@ -2,8 +2,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { URL } from 'node:url'
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto'
 import { BlobCancelled, type BlobAccess } from './server-blob-integrity'
-import type { SyncBlobChunk, SyncAuthProtocolObject, SyncOperationEnvelope, SyncSnapshotBundleWire, SyncRange, SyncCoverage, SyncCursor } from '../../../shared/sync-protocol'
+import type { SyncBlobChunk, SyncAuthProtocolObject } from '../../../shared/sync-protocol'
 import { SyncServerError, SyncServerStore, SYNC_SERVER_CAPABILITIES, type SyncServerStoreOptions } from './sync-server-store'
+import { parseJson, ServerJsonRoutes } from './server-json-routes'
+import { isStorageFailure } from './server-error'
 import { computeActiveGrant } from '../sync-runtime-repository'
 import {
   HEADER_DEVICE_ID,
@@ -49,11 +51,14 @@ export class SyncServerHttp {
   readonly store: SyncServerStore
   private readonly pending = new Set<Promise<void>>()
   private readonly server: Server
+  private readonly routes: ServerJsonRoutes
   private readonly options: Required<Pick<SyncServerHttpOptions, 'host' | 'port'>> & SyncServerHttpOptions
 
+  /** 共用同一持久化入口，关闭时等待真实请求释放资源。 */
   constructor(options: SyncServerHttpOptions) {
     this.options = { host: options.host ?? '127.0.0.1', port: options.port ?? 8787, ...options }
     this.store = new SyncServerStore(options)
+    this.routes = new ServerJsonRoutes(this.store)
     this.server = createServer((request, response) => {
       const task = this.handle(request, response)
       this.pending.add(task)
@@ -61,6 +66,7 @@ export class SyncServerHttp {
     })
   }
 
+  /** 仅在成功绑定 TCP 端口后公布监听地址。 */
   listen(): Promise<{ host: string; port: number }> {
     return new Promise((resolve, reject) => {
       const onError = (error: Error): void => { this.server.off('listening', onListening); reject(error) }
@@ -109,12 +115,10 @@ export class SyncServerHttp {
       )
 
       // 验证设备成员身份、防重放与数字签名
-      const grant = this.requireMember({ request, syncSpaceId, bodyBuffer }, rawTarget)
-
-      const route = { request, response, segments, syncSpaceId, bodyBuffer, url }
-      if (blobRequest) return await this.handleFiles(route, grant)
-      if (segments[3] === 'snapshots' || segments[3] === 'coverage') return this.handleSnapshots(route)
-      return this.handleLog(route)
+      const { grant, ledger, deviceId } = this.requireMember({ request, syncSpaceId, bodyBuffer }, rawTarget)
+      if (blobRequest) return await this.handleFiles({ request, response, segments, syncSpaceId, bodyBuffer, url }, grant)
+      const result = this.routes.dispatch({ method: request.method, segments, syncSpaceId, bodyBuffer, url, ledger, deviceId })
+      return this.sendJson(response, result === undefined ? 204 : 200, result)
     } catch (error) {
       // 仅把业务拒绝映射为协议错误，附件存储失败保留服务端诊断。
       this.sendFailure(response, error, blobRequest)
@@ -128,98 +132,14 @@ export class SyncServerHttp {
       if (!response.destroyed) this.sendJson(response, 500, { error: 'INTERNAL_ERROR', message: 'Blob storage failure' })
       return
     }
+    if (isStorageFailure(error)) {
+      console.error('Sync database request failed', error)
+      if (!response.destroyed) this.sendJson(response, 500, { error: 'INTERNAL_ERROR', message: 'Sync storage failure' })
+      return
+    }
     if (response.destroyed) return
     const failure = error instanceof SyncServerError ? error : new SyncServerError(400, 'INVALID_REQUEST', error instanceof Error ? error.message : String(error))
     this.sendJson(response, failure.status, { error: failure.code, message: failure.message })
-  }
-
-  /** 鉴权、状态和操作日志只消费已验证的请求。 */
-  private handleLog(input: SignedRequest): void {
-    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
-    if (segments[3] === 'auth' && segments[4] === 'ledger') {
-      if (request.method === 'GET') return this.sendJson(response, 200, this.store.authLedger(syncSpaceId))
-      if (request.method === 'POST') {
-        const body = parseJson(bodyBuffer)
-        const objects = Array.isArray(body.objects) ? body.objects as SyncAuthProtocolObject[] : body.object ? [body.object as SyncAuthProtocolObject] : []
-        return this.sendJson(response, 200, this.store.appendAuthObjects(syncSpaceId, objects))
-      }
-    }
-    if (segments[3] === 'session' && request.method === 'POST') {
-      const deviceId = this.deviceId(request)
-      return this.sendJson(response, 200, {
-        syncSpaceId,
-        localDeviceId: deviceId,
-        remoteDeviceId: this.store.serverReplicaId,
-        capabilities: SYNC_SERVER_CAPABILITIES,
-        serverCursor: this.store.currentCursor(syncSpaceId)
-      })
-    }
-    if (segments[3] === 'state' && request.method === 'GET') return this.sendJson(response, 200, this.store.state(syncSpaceId))
-    if (segments[3] === 'operations') {
-      if (request.method === 'GET') {
-        const ranges = parseRanges(url.searchParams.get('ranges'))
-        const cursor = parseCursor(url.searchParams.get('cursor'))
-        return this.sendJson(response, 200, this.store.requestOperations(syncSpaceId, ranges, cursor))
-      }
-      if (request.method === 'POST') {
-        return this.appendOperations(input)
-      }
-    }
-    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
-  }
-
-  /** 外层请求格式在事务外校验，正常业务拒绝由批回执表达。 */
-  private appendOperations({ response, syncSpaceId, bodyBuffer }: SignedRequest): void {
-    const { operations } = parseJson(bodyBuffer)
-    const limit = SYNC_SERVER_CAPABILITIES.maxOperationBatch
-    if (!Array.isArray(operations) || operations.length > limit) {
-      throw new SyncServerError(400, 'INVALID_REQUEST', `Expected at most ${limit} operations`)
-    }
-    let result
-    try {
-      result = this.store.putOperations(syncSpaceId, operations as SyncOperationEnvelope[])
-    } catch (error) {
-      // 未生成完整回执即为服务端故障；保留底层诊断，但不向远端泄露数据库细节。
-      console.error('Sync operation batch failed', error)
-      throw new SyncServerError(500, 'INTERNAL_ERROR', 'Failed to persist operation batch')
-    }
-    this.sendJson(response, 200, result)
-  }
-
-  /** 不可变快照与客户端覆盖报告只消费已验证的请求。 */
-  private handleSnapshots(input: SignedRequest): void {
-    const { request, response, segments, syncSpaceId, bodyBuffer, url } = input
-    if (segments[3] === 'snapshots' && segments[4] === 'latest' && request.method === 'GET') {
-      const lanes = url.searchParams.get('lanes')?.split(',').filter(Boolean)
-      return this.sendJson(response, 200, this.store.latestSnapshot(syncSpaceId, url.searchParams.get('class') as SyncSnapshotBundleWire['snapshotClass'] | null ?? undefined, lanes))
-    }
-    if (segments[3] === 'snapshots' && segments[4] && request.method === 'PUT') {
-      const snapshot = parseJson(bodyBuffer) as unknown as SyncSnapshotBundleWire
-      if (snapshot.syncSpaceId !== syncSpaceId || snapshot.snapshotBundleId !== segments[4]) {
-        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot identity does not match the endpoint scope')
-      }
-      this.store.putSnapshot(snapshot)
-      return this.sendJson(response, 204, null)
-    }
-    if (segments[3] === 'snapshots' && segments[4] && segments[5] === 'accept' && request.method === 'POST') {
-      const body = parseJson(bodyBuffer)
-      this.store.promoteRecoverySnapshot(syncSpaceId, segments[4], body.acceptance as SyncAuthProtocolObject)
-      return this.sendJson(response, 204, null)
-    }
-    if (segments[3] === 'coverage' && segments[4] && request.method === 'POST') {
-      const body = parseJson(bodyBuffer)
-      const kind = segments[4]
-      if (kind !== 'received' && kind !== 'applied' && kind !== 'retained') throw new SyncServerError(404, 'NOT_FOUND', 'Unknown coverage kind')
-      const coverage = (
-        kind === 'received' ? body.received ?? body.coverage :
-        kind === 'applied' ? body.applied ?? body.coverage :
-        body.retained ?? body.coverage
-      ) as SyncCoverage | undefined
-      if (!coverage) throw new SyncServerError(400, 'INVALID_COVERAGE', `${kind} coverage is required`)
-      this.store.putCoverage(syncSpaceId, this.deviceId(request), kind, coverage)
-      return this.sendJson(response, 204, null)
-    }
-    throw new SyncServerError(404, 'NOT_FOUND', 'Unknown Sync endpoint')
   }
 
   /** 在异步扫描和排队区间可能先撤销再重新授予同一设备。旧请求不能继承新授权。 */
@@ -303,17 +223,17 @@ export class SyncServerHttp {
     if (!member || member.status === 'REVOKED') {
       throw new SyncServerError(403, 'AUTH_FAILED', 'Registered active device authorization required')
     }
-    const history = this.store.authLedger(syncSpaceId).objects
-    const grant = computeActiveGrant(history, deviceId)
+    const ledger = this.store.authLedger(syncSpaceId)
+    const grant = computeActiveGrant(ledger.objects, deviceId)
     if (!grant) throw new SyncServerError(403, 'AUTH_FAILED', 'Device has no current signed authorization')
-    return { member, grant: grant.authGrantId }
+    return { member, grant: grant.authGrantId, ledger }
   }
 
   /** 只有初次验签才消费 Nonce；异步返回前只重查当前授权。 */
-  private requireMember(input: Pick<SignedRequest, 'request' | 'syncSpaceId' | 'bodyBuffer'>, targetPath: string): string {
+  private requireMember(input: Pick<SignedRequest, 'request' | 'syncSpaceId' | 'bodyBuffer'>, targetPath: string) {
     const { request, syncSpaceId, bodyBuffer } = input
     const deviceId = this.deviceId(request)
-    const { member, grant } = this.activeMember(syncSpaceId, deviceId)
+    const { member, grant, ledger } = this.activeMember(syncSpaceId, deviceId)
 
     // 检查时间戳偏差
     const { timestamp, nonce, rawTimestamp } = this.requestWindow(request)
@@ -329,7 +249,7 @@ export class SyncServerHttp {
     if (!this.store.consumeNonce(witness, Date.now())) {
       throw new SyncServerError(401, 'REPLAY_DETECTED', 'Request nonce has already been used')
     }
-    return grant
+    return { grant, ledger, deviceId }
   }
 
   /** 签名使用时间戳原文，重放见证使用同一时间戳的毫秒值。 */
@@ -352,6 +272,7 @@ export class SyncServerHttp {
     return { timestamp, rawTimestamp, nonce }
   }
 
+  /** 请求设备必须由签名头明确标识。 */
   private deviceId(request: IncomingMessage): string {
     const value = request.headers[HEADER_DEVICE_ID]
     if (typeof value !== 'string' || !value.trim()) {
@@ -360,6 +281,7 @@ export class SyncServerHttp {
     return value.trim()
   }
 
+  /** 区分无正文的写入回执与显式 JSON null。 */
   private sendJson(response: ServerResponse, status: number, value: unknown): void {
     if (status === 204) {
       response.writeHead(204).end()
@@ -398,6 +320,7 @@ function uploadChunk({ request, bodyBuffer }: SignedRequest, hash: string): Sync
   }
 }
 
+/** 以当前成员登记的公钥核对原始请求签名。 */
 function verifySignatureBase64(publicKeySpkiBase64: string, material: string, signatureBase64: string): boolean {
   try {
     const publicKey = createPublicKey({
@@ -412,10 +335,12 @@ function verifySignatureBase64(publicKeySpkiBase64: string, material: string, si
       Buffer.from(signatureBase64, 'base64')
     )
   } catch {
+    // 无法解析公钥或签名时不允许请求进入业务路由。
     return false
   }
 }
 
+/** 同时检查声明长度与实际长度，分块请求也遵守路由预算。 */
 async function readBody(request: IncomingMessage, maxBytes = MAX_DEFAULT_BODY_BYTES): Promise<Buffer> {
   const declaredLength = request.headers['content-length']
   if (typeof declaredLength === 'string') {
@@ -435,6 +360,7 @@ async function readBody(request: IncomingMessage, maxBytes = MAX_DEFAULT_BODY_BY
   return Buffer.concat(chunks)
 }
 
+/** 附件、快照与普通请求保持各自的协议上限。 */
 function requestBodyLimit(method: string, pathname: string): number {
   if ((method === 'PUT' || method === 'POST') && /^\/v1\/spaces\/[^/]+\/blobs\/[^/]+$/.test(pathname)) {
     return MAX_BLOB_CHUNK_BODY_BYTES
@@ -445,33 +371,7 @@ function requestBodyLimit(method: string, pathname: string): number {
   return MAX_DEFAULT_BODY_BYTES
 }
 
-function parseJson(bodyBuffer: Buffer): Record<string, unknown> {
-  if (bodyBuffer.length === 0) return {}
-  try {
-    const parsed = JSON.parse(bodyBuffer.toString('utf8')) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('JSON object expected')
-    return parsed as Record<string, unknown>
-  } catch (error) {
-    throw new SyncServerError(400, 'INVALID_JSON', error instanceof Error ? error.message : 'Invalid JSON')
-  }
-}
-
-function parseRanges(value: string | null): SyncRange[] {
-  if (!value) return []
-  try {
-    const ranges = JSON.parse(value) as unknown
-    if (!Array.isArray(ranges)) throw new Error('ranges must be an array')
-    return ranges as SyncRange[]
-  } catch (error) {
-    throw new SyncServerError(400, 'INVALID_RANGE', error instanceof Error ? error.message : 'Invalid ranges')
-  }
-}
-
-function parseCursor(value: string | null): SyncCursor | null {
-  if (!value) return null
-  try { return JSON.parse(value) as SyncCursor } catch { throw new SyncServerError(400, 'CURSOR_REWIND', 'Invalid cursor') }
-}
-
+/** 将闭区间 Range 转成附件存储层所需的偏移量与长度。 */
 function parseByteRange(value: string | undefined): { offset: number; length?: number } | null {
   if (!value) return null
   const match = /^bytes=(\d+)-(\d*)$/.exec(value)

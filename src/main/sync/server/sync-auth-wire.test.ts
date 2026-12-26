@@ -1,4 +1,4 @@
-import { makeAuth } from './server-auth-fixture'
+import { makeAuth, makeOperation } from './server-auth-fixture'
 import { describe, expect, it, vi } from 'vitest'
 import { MemorySecretStore } from '../../security/secret-store'
 import { DesktopSyncDeviceSigningKeyStore } from '../sync-device-signing-key-store'
@@ -7,16 +7,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { applyMigrations } from '../../database/migrations'
 import { SyncRuntimeRepository } from '../sync-runtime-repository'
 import { SyncApplyCoordinator } from '../sync-apply-coordinator'
-import { operationRecordFromWire, operationEnvelopeFromRecord } from '../sync-operation-wire'
+import { operationRecordFromWire } from '../sync-operation-wire'
 import { SyncStateRepository } from '../sync-state-repository'
 import { DesktopAuthLedgerService } from '../sync-auth-ledger'
-import { canonicalJson, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from '../sync-operation-canonicalizer'
+import { canonicalJson, sha256Hex } from '../sync-operation-canonicalizer'
 import { SyncServerStore, SYNC_SERVER_CAPABILITIES } from './sync-server-store'
 import { ServerAuthLedger } from './server-auth-ledger'
 import { SyncServerHttp } from './sync-server-http'
 import { SyncHttpEndpointSession } from '../sync-http-session'
-import type { SyncAuthProtocolObject, SyncOperationEnvelope } from '../../../shared/sync-protocol'
-import type { SyncOperationRecord } from '../../../shared/sync-runtime'
+import type { SyncAuthProtocolObject } from '../../../shared/sync-protocol'
 
 describe('signed single-owner AUTH history', () => {
   it('matches the Android sequence-bound canonical fixture', () => {
@@ -384,29 +383,3 @@ describe('durable operation batches', () => {
     } finally { await server.close() }
   })
 })
-
-/** 构造真实签名的增量，允许测试切换授权和 Dot。 */
-function makeOperation(
-  keys: DesktopSyncDeviceSigningKeyStore,
-  input: { deviceId: string; actor: string; sequence: number; authEpoch: number; authGrantId?: string | null; syncSpaceId?: string },
-): SyncOperationEnvelope {
-  const syncSpaceId = input.syncSpaceId ?? 'space-auth'
-  const payloadJson = canonicalJson(JSON.stringify({ field: 'isStarred', value: true, sequence: input.sequence }))
-  const unsigned: SyncOperationRecord = {
-    operationId: operationId(syncSpaceId, input.actor, 'ARTICLE_STATE', input.sequence),
-    syncSpaceId, authorDeviceId: input.deviceId, actorIncarnationId: input.actor,
-    replicationLaneId: 'ARTICLE_STATE', sequence: input.sequence, logicalClock: input.sequence,
-    causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',
-    entityType: 'article', entitySyncId: 'article-1', entityGeneration: 0, operationType: 'FIELD_SET',
-    payloadSchemaVersion: 1, payloadJson, schemaVersion: 1, authGrantId: input.authGrantId ?? null, authEpoch: input.authEpoch,
-    createdWallClock: input.sequence, payloadHash: sha256Hex(payloadJson), signingDigest: '', authorSignature: null,
-    buildStatus: 'AWAITING_SIGNATURE', createdAt: input.sequence, updatedAt: input.sequence,
-  }
-  const withDigest = { ...unsigned, signingDigest: operationSigningDigest(unsigned) }
-  return {
-    // 正式 wire 不携带本地数据库时间与构建状态，严格字段校验不能靠夹带元数据绕过。
-    ...operationEnvelopeFromRecord({ ...withDigest, buildStatus: 'SIGNED',
-      authorSignature: keys.signBase64(input.deviceId, operationSigningMaterial(withDigest)) }),
-    authorPublicKeySpkiBase64: keys.publicKeySpkiBase64(input.deviceId),
-  }
-}

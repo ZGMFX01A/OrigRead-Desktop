@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { serverTransaction } from './server-transaction'
 
 /** v1 标记旧无版本库的首次迁移，增加重放记录并补齐 AUTH 顺序号。 */
 export const SERVER_SCHEMA = 1
@@ -6,21 +7,15 @@ export const SERVER_SCHEMA = 1
 /** 使用同一 SQLite 文件持久化元数据与请求见证，提交成功后才允许对外应答。 */
 export function migrateServer(database: DatabaseSync): void {
   database.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000')
-  database.exec('BEGIN IMMEDIATE')
-  try {
+  serverTransaction(database, 'write', () => {
     const version = Number(database.prepare('PRAGMA user_version').get()!.user_version)
     if (version > SERVER_SCHEMA) throw new Error('Sync Server database requires a newer release')
     if (version === 0) initialize(database)
-    database.exec('COMMIT')
-  } catch (error) {
-    // 迁移失败不能留下部分新表或先行递增版本。
-    database.exec('ROLLBACK')
-    throw error
-  }
+  })
 }
 
-/** 旧 AUTH 表要先增加顺序号，再创建包含它的索引。 */
-function initialize(database: DatabaseSync): void {
+/** 元数据、设备与签名账本保持原始列顺序，以便无版本库原地升级。 */
+function initializeIdentity(database: DatabaseSync): void {
   database.exec(`
       CREATE TABLE IF NOT EXISTS sync_server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS sync_server_members (
@@ -39,6 +34,12 @@ function initialize(database: DatabaseSync): void {
 
       CREATE INDEX IF NOT EXISTS sync_server_auth_objects_space_epoch_idx
         ON sync_server_auth_objects(sync_space_id,auth_epoch,created_at);
+  `)
+}
+
+/** 日志、快照、收件证明与附件沿用同一份 v1 结构。 */
+function initializeReplication(database: DatabaseSync): void {
+  database.exec(`
       CREATE TABLE IF NOT EXISTS sync_server_operations (
         log_offset INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, sync_space_id TEXT NOT NULL,
         actor_incarnation_id TEXT NOT NULL, replication_lane_id TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -74,6 +75,12 @@ function initialize(database: DatabaseSync): void {
       CREATE INDEX IF NOT EXISTS sync_request_expiry ON sync_request_nonce(expires_at);
       CREATE INDEX IF NOT EXISTS sync_server_scope_offset ON sync_server_operations(sync_space_id,log_offset);
   `)
+}
+
+/** 旧 AUTH 表要先增加顺序号，再创建包含它的索引，最后才写版本。 */
+function initialize(database: DatabaseSync): void {
+  initializeIdentity(database)
+  initializeReplication(database)
   if (!database.prepare("SELECT 1 FROM pragma_table_info('sync_server_auth_objects') WHERE name='auth_sequence'").get()) {
     database.exec('ALTER TABLE sync_server_auth_objects ADD COLUMN auth_sequence INTEGER NOT NULL DEFAULT 0')
   }

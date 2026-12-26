@@ -1,4 +1,4 @@
-import { createPublicKey, randomUUID, verify as cryptoVerify } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,7 +8,6 @@ import type {
   SyncBlobPersistedAck,
   SyncBlobStatus,
   SyncCoverage,
-  SyncCoverageVector,
   SyncCursor,
   SyncOperationBatchResult,
   SyncOperationEnvelope,
@@ -21,13 +20,14 @@ import type {
   SyncRange,
   SyncReplicationPolicy
 } from '../../../shared/sync-protocol'
-import { SYNC_PROTOCOL_VERSION, emptySyncCoverageVector, coveragePrefix, normalizeSyncCoverage, coverageDominates, mergeSyncCoverage } from '../../../shared/sync-protocol'
+import { SYNC_PROTOCOL_VERSION, normalizeSyncCoverage } from '../../../shared/sync-protocol'
 import { canonicalJson, sha256Hex } from '../sync-operation-canonicalizer'
 import { ServerOperationBatch } from './server-operation-batch'
-import { validateSyncAuthProtocolObject, verifySyncAuthSignature } from '../sync-auth-wire'
-import { ServerAuthLedger, parseAuthPayload, parseCoverage, type SyncServerMember } from './server-auth-ledger'
+import { ServerAuthLedger, type SyncServerMember } from './server-auth-ledger'
+import { ServerLog, type CoverageReport } from './server-log'
+import { ServerSnapshotStore } from './server-snapshot-store'
+import { serverTransaction } from './server-transaction'
 export type { SyncServerMember } from './server-auth-ledger'
-import { assertSnapshotIntegrity, snapshotSigningMaterial } from '../sync-snapshot-wire'
 
 import { SyncServerError } from './server-error'
 import { BlobIntegrity, type BlobAccess, type BlobRange } from './server-blob-integrity'
@@ -40,6 +40,7 @@ export interface SyncServerStoreOptions {
   serverEpoch?: string
 }
 
+/** v1 服务器实际提供的泳道、快照种类和批量预算。 */
 export const SYNC_SERVER_CAPABILITIES: SyncPeerCapabilities = {
   protocolVersions: [SYNC_PROTOCOL_VERSION],
   replicationLanes: ['CORE_META', 'LIBRARY', 'ARTICLE_STATE', 'CONFIG', 'AI_HISTORY', 'AUTH'],
@@ -54,14 +55,22 @@ export class SyncServerStore {
   readonly database: DatabaseSync
   private readonly auth: ServerAuthLedger
   private readonly blobs: ServerBlobStore
+  private readonly log: ServerLog
+  private readonly snapshots: ServerSnapshotStore
   serverEpoch: string
   readonly serverReplicaId: string
 
+  /** 迁移后恢复持久身份，日志、快照和授权使用同一连接及协议策略。 */
   constructor(options: SyncServerStoreOptions) {
     if (options.databasePath !== ':memory:') mkdirSync(dirname(options.databasePath), { recursive: true })
     this.database = new DatabaseSync(options.databasePath)
     migrateServer(this.database)
     this.auth = new ServerAuthLedger(this.database)
+    const policy = defaultPolicies()
+    this.log = new ServerLog(this.database, policy, SYNC_SERVER_CAPABILITIES.maxOperationBatch)
+    this.snapshots = new ServerSnapshotStore(this.database, this.auth, {
+      policy, classes: SYNC_SERVER_CAPABILITIES.snapshotClasses, retained: space => this.log.coverage(space).retained
+    })
     const persistedEpoch = this.database.prepare('SELECT value FROM sync_server_meta WHERE key=\'server_epoch\'').get() as { value: string } | undefined
     this.serverEpoch = persistedEpoch?.value ?? options.serverEpoch ?? randomUUID()
     this.database.prepare(`INSERT INTO sync_server_meta(key,value) VALUES('server_epoch',?) ON CONFLICT(key) DO NOTHING`).run(this.serverEpoch)
@@ -83,19 +92,14 @@ export class SyncServerStore {
 
   close(): void { if (this.database.isOpen) this.database.close() }
 
-  /** Atomically starts a new transport history generation after a restore/rewind event. */
+  /** 提交新历史代次之后才更新内存状态，避免回滚后暴露错误游标。 */
   rewindHistory(syncSpaceId: string): SyncCursor {
     const nextEpoch = randomUUID()
-    this.database.exec('BEGIN IMMEDIATE')
-    try {
-      this.database.prepare('UPDATE sync_server_meta SET value=? WHERE key=\'server_epoch\'').run(nextEpoch)
-      this.database.exec('COMMIT')
-      this.serverEpoch = nextEpoch
-      return this.currentCursor(syncSpaceId)
-    } catch (error) {
-      try { this.database.exec('ROLLBACK') } catch { /* preserve original error */ }
-      throw error
-    }
+    serverTransaction(this.database, 'write', () => {
+      this.database.prepare("UPDATE sync_server_meta SET value=? WHERE key='server_epoch'").run(nextEpoch)
+    })
+    this.serverEpoch = nextEpoch
+    return this.currentCursor(syncSpaceId)
   }
 
   initializeSpace(root: SyncAuthProtocolObject): void { this.auth.initializeSpace(root) }
@@ -107,230 +111,57 @@ export class SyncServerStore {
     return this.auth.appendAuthObjects(space, objects)
   }
 
-  state(syncSpaceId: string): SyncStateVectorResponse {
-    return { coverage: this.coverage(syncSpaceId), policyByLane: defaultPolicies(), serverCursor: this.currentCursor(syncSpaceId) }
+  /** 覆盖和游标来自同一只读视图。 */
+  state(space: string): SyncStateVectorResponse {
+    return serverTransaction(this.database, 'read', () => ({
+      coverage: this.log.coverage(space), policyByLane: defaultPolicies(), serverCursor: this.currentCursor(space)
+    }))
   }
 
   /** 按一次请求提交一次日志，回执的前缀和游标必须与同一批落库事实一致。 */
-  putOperations(syncSpaceId: string, operations: SyncOperationEnvelope[]): SyncOperationBatchResult {
+  putOperations(space: string, operations: SyncOperationEnvelope[]): SyncOperationBatchResult {
     const batch = new ServerOperationBatch(this.database, this.auth, defaultPolicies())
-    this.database.exec('BEGIN IMMEDIATE')
-    try {
-      const receipts = batch.append(syncSpaceId, operations)
-      const coverage = this.coverage(syncSpaceId)
-      const serverCursor = this.currentCursor(syncSpaceId)
-      this.database.exec('COMMIT')
-      return { ...receipts, coverage, serverCursor }
-    } catch (error) {
-      // 只有 SQLite 明确已自动回滚才跳过；未暴露事务状态的旧版 Node 仍须执行回滚。
-      if (this.database.isTransaction !== false) this.database.exec('ROLLBACK')
-      throw error
-    }
+    return serverTransaction(this.database, 'write', () => {
+      const receipts = batch.append(space, operations)
+      return { ...receipts, coverage: this.log.coverage(space), serverCursor: this.currentCursor(space) }
+    })
   }
 
-  requestOperations(syncSpaceId: string, ranges: SyncRange[], cursor?: SyncCursor | null, limit = 500): SyncOperationsPage {
-    if (cursor && cursor.serverEpoch !== this.serverEpoch) throw new SyncServerError(409, 'SERVER_HISTORY_REWIND', 'Cursor belongs to a previous server history epoch')
-    if (cursor) {
-      if (!this.isCursorValid(syncSpaceId, cursor)) {
+  /** 先核对历史锚点，再读取同一视图下的可用基线、日志和新游标。 */
+  requestOperations(space: string, ranges: SyncRange[], cursor?: SyncCursor | null): SyncOperationsPage {
+    return serverTransaction(this.database, 'read', () => {
+      if (cursor && cursor.serverEpoch !== this.serverEpoch) {
+        throw new SyncServerError(409, 'SERVER_HISTORY_REWIND', 'Cursor belongs to a previous server history epoch')
+      }
+      if (cursor && !this.isCursorValid(space, cursor)) {
         throw new SyncServerError(409, 'CURSOR_REWIND', 'Cursor no longer matches the retained server history')
       }
-    }
-    const operations: SyncOperationEnvelope[] = []
-    const coverage = this.coverage(syncSpaceId)
-    const baseline = coverage.snapshot
-    for (const range of ranges) {
-      if (defaultPolicies()[range.replicationLaneId] !== 'ENABLED') continue
-      if (range.fromSequence <= 0 || range.toSequence < range.fromSequence) throw new SyncServerError(400, 'INVALID_RANGE', 'Invalid operation range')
-      const rows = this.database.prepare(`
-        SELECT operation_json FROM sync_server_operations
-        WHERE sync_space_id=? AND actor_incarnation_id=? AND replication_lane_id=?
-          AND state = 'ACCEPTED'
-          AND sequence BETWEEN ? AND ?
-        ORDER BY sequence LIMIT ?
-      `).all(syncSpaceId, range.actorIncarnationId, range.replicationLaneId, range.fromSequence, range.toSequence, Math.max(0, limit - operations.length)) as unknown as Array<{ operation_json: string }>
-      const first = rows[0] ? JSON.parse(rows[0].operation_json).sequence : undefined
-      if (range.fromSequence <= coveragePrefix(baseline, range.replicationLaneId, range.actorIncarnationId) &&
-          first !== range.fromSequence && operations.length === 0) {
-        throw new SyncServerError(409, 'BASELINE_REQUIRED', 'Install the accepted snapshot before requesting its tail')
-      }
-      for (const row of rows) {
-        if (operations.length >= limit) break
-        operations.push(JSON.parse(row.operation_json) as SyncOperationEnvelope)
-      }
-      if (operations.length >= limit) break
-    }
-    return { operations, nextCursor: null, coverage, serverCursor: this.currentCursor(syncSpaceId) }
+      const coverage = this.log.coverage(space)
+      const operations = this.log.readPage(space, ranges, coverage.snapshot)
+      return { operations, nextCursor: null, coverage, serverCursor: this.currentCursor(space) }
+    })
   }
 
-  /** Prunes server operations strictly dominated by the given coverage (e.g. after GC_BASELINE snapshot promotion). */
+  /** 调用方提供的前缀不能证明可恢复的基线或附件保留条件，禁止据此裁剪。 */
   pruneOperations(syncSpaceId: string, beforeCoverage: SyncCoverage): number {
     normalizeSyncCoverage(beforeCoverage)
-    // A caller-provided frontier is not evidence of a stable, recoverable baseline.
     throw new SyncServerError(409, 'GC_UNSAFE', `Verified recovery and Blob retention proofs are required before pruning ${syncSpaceId}`)
   }
 
   putSnapshot(snapshot: SyncSnapshotBundleWire): void {
-    if (!snapshot.snapshotBundleId.trim() || !snapshot.syncSpaceId.trim() || !snapshot.rootHash.trim() || !snapshot.policyHash.trim()) {
-      throw new SyncServerError(400, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot manifest is missing an identity or commitment')
-    }
-    if (!['WORKING', 'GC_BASELINE', 'BOOTSTRAP_RECOVERY'].includes(snapshot.snapshotClass)) {
-      throw new SyncServerError(400, 'SNAPSHOT_INCOMPATIBLE', 'Unknown Snapshot class')
-    }
-    const lanes = new Set<string>()
-    for (const shard of snapshot.shards) {
-      if (!shard.replicationLaneId || lanes.has(shard.replicationLaneId) || !shard.contentHash?.trim()) {
-        throw new SyncServerError(400, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot shards must have unique lanes and hashes')
-      }
-      lanes.add(shard.replicationLaneId)
-
-      if (defaultPolicies()[shard.replicationLaneId] !== 'ENABLED' ||
-        [shard.frontierJson, shard.entityStateJson, shard.fieldVersionStateJson,
-          shard.causalMetadataJson, shard.genesisCoverageJson, shard.deletionGenerationSummaryJson]
-          .some((value) => typeof value !== 'string')) {
-        throw new SyncServerError(400, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot requires complete enabled shard payloads')
-      }
-    }
-
-    try {
-      assertSnapshotIntegrity(snapshot)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      const code = message.includes('CORRUPTED') ? 'SNAPSHOT_CORRUPTED' : 'SNAPSHOT_INCOMPATIBLE'
-      throw new SyncServerError(400, code, message)
-    }
-
-    if (!snapshot.authorDeviceId || !snapshot.authorSignature) {
-      throw new SyncServerError(403, 'AUTH_FAILED', 'Snapshot requires an author signature')
-    }
-    const authorMember = this.findMember(snapshot.syncSpaceId, snapshot.authorDeviceId)
-    if (!authorMember || authorMember.status !== 'ACTIVE') {
-      throw new SyncServerError(403, 'AUTH_FAILED', 'Snapshot author is not an active member')
-    }
-    const authorSignature = snapshot.authorSignature
-    const signingMaterial = snapshotSigningMaterial(snapshot)
-    if (!cryptoVerify('sha256', Buffer.from(signingMaterial),
-      createPublicKey({ key: Buffer.from(authorMember.publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' }),
-      Buffer.from(authorSignature, 'base64'))) {
-      throw new SyncServerError(400, 'SNAPSHOT_CORRUPTED', 'Snapshot author signature verification failed')
-    }
-    const retained = this.coverage(snapshot.syncSpaceId).retained
-    const enabledCoverage = filterCoverageByPolicy(normalizeSyncCoverage(snapshot.coverage), defaultPolicies())
-    let state: 'CANDIDATE' | 'ACCEPTED' = 'ACCEPTED'
-    if (snapshot.snapshotClass === 'WORKING') {
-      if (!coverageDominates(retained, enabledCoverage)) {
-        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Normal Snapshot coverage exceeds the server retained history')
-      }
-    } else {
-      const ledger = this.authLedger(snapshot.syncSpaceId)
-      if (!snapshot.authStabilityCheckpoint ||
-        snapshot.authStabilityCheckpoint !== ledger.authStabilityCheckpointId) {
-        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Stable/Recovery Snapshot must reference the current AuthStabilityCheckpoint')
-      }
-      const checkpoint = ledger.objects.find((object) => object.authObjectId === snapshot.authStabilityCheckpoint)
-      if (!checkpoint || checkpoint.objectType !== 'AUTH_STABILITY_CHECKPOINT') {
-        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Referenced AuthStabilityCheckpoint is unavailable')
-      }
-      const checkpointCoverage = parseCoverage(parseAuthPayload(checkpoint.payloadJson).acceptedPrefixByActorLane)
-      if (!coverageDominates(checkpointCoverage, enabledCoverage)) {
-        throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Snapshot coverage exceeds stable authorized history')
-      }
-      if (snapshot.snapshotClass === 'GC_BASELINE') {
-        if (!coverageDominates(retained, enabledCoverage)) {
-          throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'GC baseline cannot claim history the server has never retained')
-        }
-      } else {
-        const expectedCommitment = sha256Hex(canonicalJson(JSON.stringify(enabledCoverage)))
-        if (!snapshot.coverageCommitment || snapshot.coverageCommitment !== expectedCommitment) {
-          throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Bootstrap recovery coverage commitment is missing or invalid')
-        }
-        state = 'CANDIDATE'
-      }
-    }
-    const canonical = canonicalJson(JSON.stringify(snapshot))
-
-    // Snapshot Identity 不可变性校验（R12-08）：严禁任何篡改或覆盖已有同 ID 快照
-    const existing = this.database.prepare('SELECT root_hash, snapshot_json FROM sync_server_snapshots WHERE snapshot_bundle_id=? LIMIT 1')
-      .get(snapshot.snapshotBundleId) as { root_hash: string; snapshot_json: string } | undefined
-    if (existing) {
-      if (existing.root_hash !== snapshot.rootHash || existing.snapshot_json !== canonical) {
-        throw new SyncServerError(409, 'SNAPSHOT_COLLISION', 'Snapshot identity is immutable and differs from stored snapshot')
-      }
-      return
-    }
-
-    // 候选及其接受状态必须同时可见，崩溃重试不能留下无状态的孤立清单。
-    this.database.exec('BEGIN IMMEDIATE')
-    try {
-      this.database.prepare(`
-        INSERT INTO sync_server_snapshots(snapshot_bundle_id,sync_space_id,snapshot_class,captured_at,root_hash,snapshot_json,created_at)
-        VALUES(?,?,?,?,?,?,?)
-      `).run(snapshot.snapshotBundleId, snapshot.syncSpaceId, snapshot.snapshotClass, snapshot.capturedAt, snapshot.rootHash, canonical, Date.now())
-      this.database.prepare(`
-        INSERT INTO sync_server_snapshot_state(snapshot_bundle_id,state,updated_at) VALUES(?,?,?)
-      `).run(snapshot.snapshotBundleId, state, Date.now())
-      this.database.exec('COMMIT')
-    } catch (error) {
-      // 两表任一写入失败均不返回已持久化。
-      this.database.exec('ROLLBACK')
-      throw error
-    }
+    this.snapshots.put(snapshot)
   }
 
   promoteRecoverySnapshot(syncSpaceId: string, snapshotBundleId: string, acceptance: SyncAuthProtocolObject): void {
-    const row = this.database.prepare('SELECT snapshot_class FROM sync_server_snapshots WHERE sync_space_id=? AND snapshot_bundle_id=? LIMIT 1').get(syncSpaceId, snapshotBundleId) as { snapshot_class: string } | undefined
-    if (!row || row.snapshot_class !== 'BOOTSTRAP_RECOVERY') throw new SyncServerError(404, 'SNAPSHOT_INCOMPATIBLE', 'Recovery Snapshot candidate was not found')
-    validateSyncAuthProtocolObject(acceptance)
-    if (acceptance.syncSpaceId !== syncSpaceId || acceptance.objectType !== 'AUTH_STABILITY_CHECKPOINT') throw new SyncServerError(400, 'SNAPSHOT_INCOMPATIBLE', 'Recovery acceptance must be an AUTH stability checkpoint')
-    const ledger = this.authLedger(syncSpaceId)
-    if (acceptance.authorDeviceId !== ledger.ownerDeviceId || acceptance.authObjectId !== ledger.authStabilityCheckpointId) throw new SyncServerError(403, 'AUTH_FAILED', 'Recovery acceptance is not signed by the current owner checkpoint')
-    const owner = this.findMember(syncSpaceId, acceptance.authorDeviceId)
-    if (!owner || owner.status !== 'ACTIVE' || !verifySyncAuthSignature(acceptance, owner.publicKeySpkiBase64)) throw new SyncServerError(403, 'AUTH_FAILED', 'Recovery acceptance signature is invalid')
-    const payload = parseAuthPayload(acceptance.payloadJson)
-    if (payload.acceptedSnapshotBundleId !== snapshotBundleId) throw new SyncServerError(409, 'SNAPSHOT_INCOMPATIBLE', 'Owner acceptance does not name this Snapshot candidate')
-    this.database.prepare('UPDATE sync_server_snapshot_state SET state=\'ACCEPTED\',updated_at=? WHERE snapshot_bundle_id=?').run(Date.now(), snapshotBundleId)
+    this.snapshots.promote(syncSpaceId, snapshotBundleId, acceptance)
   }
 
   latestSnapshot(syncSpaceId: string, snapshotClass?: SyncSnapshotBundleWire['snapshotClass'], lanes?: string[]): SyncSnapshotBundleWire | null {
-    const classFilter = snapshotClass ? ' AND snapshot_class=?' : ''
-    const params = snapshotClass ? [syncSpaceId, snapshotClass] : [syncSpaceId]
-    const rows = this.database.prepare(`
-      SELECT snapshot_json FROM sync_server_snapshots
-      WHERE sync_space_id=?${classFilter}
-        AND (snapshot_class<>'BOOTSTRAP_RECOVERY' OR EXISTS(SELECT 1 FROM sync_server_snapshot_state WHERE snapshot_bundle_id=sync_server_snapshots.snapshot_bundle_id AND state='ACCEPTED'))
-      ORDER BY captured_at DESC
-    `).all(...params) as unknown as Array<{ snapshot_json: string }>
-    if (rows.length === 0) return null
-    // Never filter a signed manifest: doing so invalidates its signature and root.
-    // A selective-sync request may only receive a pre-signed Snapshot with exactly the
-    // requested lane scope; a wider Snapshot would relay paused lane payloads.
-    const requestedLanes = new Set(lanes ?? [])
-    const snapshots = rows.map((row) => JSON.parse(row.snapshot_json) as SyncSnapshotBundleWire)
-      .filter((snapshot) => {
-        if (!snapshot.authorSignature) return false
-        if (requestedLanes.size === 0) return true
-        const snapshotLanes = new Set(snapshot.shards.map((shard) => shard.replicationLaneId))
-        return snapshotLanes.size === requestedLanes.size &&
-          [...requestedLanes].every((lane) => snapshotLanes.has(lane))
-      })
-    if (!snapshots.length) return null
-    const heads = snapshots.filter((candidate, index) => !snapshots.some((other, otherIndex) => otherIndex !== index && strictlyCoverageDominates(other.coverage, candidate.coverage)))
-    const distinctHeads = heads.filter((candidate, index) => !heads.slice(0, index).some((other) => other.rootHash === candidate.rootHash && other.policyHash === candidate.policyHash && canonicalJson(JSON.stringify(other.coverage)) === canonicalJson(JSON.stringify(candidate.coverage))))
-    if (distinctHeads.length > 1) throw new SyncServerError(409, 'SNAPSHOT_HEADS_INCOMPARABLE', 'Multiple Snapshot heads require a client merge')
-    return heads[0] ?? null
+    return this.snapshots.latest(syncSpaceId, snapshotClass, lanes)
   }
 
-  putCoverage(syncSpaceId: string, deviceId: string, kind: 'received' | 'applied' | 'retained', coverage: SyncCoverage): void {
-    if (!syncSpaceId.trim() || !deviceId.trim()) throw new SyncServerError(400, 'INVALID_COVERAGE', 'Coverage requires authenticated Space and device identity')
-    const incoming = normalizeSyncCoverage(coverage)
-    const existing = this.database.prepare(
-      'SELECT coverage_json FROM sync_server_peer_coverage WHERE sync_space_id=? AND device_id=? AND coverage_kind=? LIMIT 1'
-    ).get(syncSpaceId, deviceId, kind) as { coverage_json: string } | undefined
-    const previous = existing ? normalizeSyncCoverage(JSON.parse(existing.coverage_json) as SyncCoverage) : {}
-    const merged = mergeSyncCoverage(previous, incoming)
-    this.database.prepare(`
-      INSERT INTO sync_server_peer_coverage(sync_space_id,device_id,coverage_kind,coverage_json,updated_at)
-      VALUES(?,?,?,?,?) ON CONFLICT(sync_space_id,device_id,coverage_kind) DO UPDATE SET coverage_json=excluded.coverage_json,updated_at=excluded.updated_at
-    `).run(syncSpaceId, deviceId, kind, canonicalJson(JSON.stringify(merged)), Date.now())
+  putCoverage(space: string, device: string, report: CoverageReport): void {
+    this.log.putCoverage(space, device, report)
   }
 
   putBlob(space: string, chunk: SyncBlobChunk, access?: BlobAccess): Promise<SyncBlobPersistedAck | null> {
@@ -366,48 +197,9 @@ export class SyncServerStore {
     ).get(space, cursor.logOffset)
     return !!row && cursor.checkpointHash === this.cursorAt(space, cursor.logOffset, String(row.operation_id)).checkpointHash
   }
-
-  private coverage(syncSpaceId: string): SyncCoverageVector {
-    const result = emptySyncCoverageVector()
-    // 只有接受后的不可变快照可作为补齐缺口的证据，不能用来伪装日志已接收。
-    const snapshots = this.database.prepare(`SELECT s.snapshot_class,json_extract(s.snapshot_json,'$.coverage') AS coverage
-      FROM sync_server_snapshots s JOIN sync_server_snapshot_state st USING(snapshot_bundle_id)
-      WHERE s.sync_space_id=? AND st.state='ACCEPTED'`).iterate(syncSpaceId)
-    for (const row of snapshots) {
-      const prefix = parseCoverage(JSON.parse(String(row.coverage)))
-      result.snapshot = mergeSyncCoverage(result.snapshot, prefix)
-      // 只有 OWNER 接受的恢复基线能锚定缺失日志之后的连续 tail。Received 仍从零计算。
-      if (row.snapshot_class === 'BOOTSTRAP_RECOVERY') result.retained = mergeSyncCoverage(result.retained, prefix)
-    }
-    const rows = this.database.prepare(`
-      SELECT replication_lane_id,actor_incarnation_id,sequence,state FROM sync_server_operations
-      WHERE sync_space_id=? ORDER BY replication_lane_id,actor_incarnation_id,sequence
-    `).iterate(syncSpaceId) as unknown as Iterable<{ replication_lane_id: string; actor_incarnation_id: string; sequence: number; state: string }>
-    for (const row of rows) {
-      result.received[row.replication_lane_id] ??= {}
-      const currentReceived = coveragePrefix(result.received, row.replication_lane_id, row.actor_incarnation_id)
-      if (row.sequence === currentReceived + 1) {
-        result.received[row.replication_lane_id]![row.actor_incarnation_id] = row.sequence
-      }
-
-      result.retained[row.replication_lane_id] ??= {}
-      const currentRetained = coveragePrefix(result.retained, row.replication_lane_id, row.actor_incarnation_id)
-      if (row.sequence === currentRetained + 1 && row.state === 'ACCEPTED') {
-        result.retained[row.replication_lane_id]![row.actor_incarnation_id] = row.sequence
-      }
-    }
-    return result
-  }
 }
 
-function filterCoverageByPolicy(coverage: SyncCoverage, policy: Record<string, SyncReplicationPolicy>): SyncCoverage {
-  return Object.fromEntries(Object.entries(coverage).filter(([lane]) => policy[lane] === 'ENABLED').map(([lane, actors]) => [lane, { ...actors }]))
-}
-
-function strictlyCoverageDominates(left: SyncCoverage, right: SyncCoverage): boolean {
-  return coverageDominates(left, right) && !coverageDominates(right, left)
-}
-
+/** 每次生成独立策略，避免调用方修改状态响应影响下次协商。 */
 function defaultPolicies(): Record<string, SyncReplicationPolicy> {
   return Object.fromEntries(SYNC_SERVER_CAPABILITIES.replicationLanes.map((lane) => [lane, 'ENABLED']))
 }
