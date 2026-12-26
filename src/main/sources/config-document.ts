@@ -9,6 +9,7 @@ import { readUtf8FileOrNull, writeUtf8FileAtomic } from '../utils/atomic-utf8-fi
 export interface ConfigDocument {
   read(): string | null
   write(value: string | null): void
+  captureFileRollback?(): () => void
 }
 
 /** 旧文件只在首次读取时迁入权威库；之后文件不参与配置状态裁决。 */
@@ -35,6 +36,15 @@ export class SqliteConfigDocument implements ConfigDocument {
 /** 显式文件模式供独立规则文件工具使用；生产组装必须传入 SqliteConfigDocument。 */
 export class FileConfigDocument implements ConfigDocument {
   constructor(readonly file: string) {}
+
+  /** 只有独立文件不参与 SQLite 回滚，按原始字节内容而非重新编码的投影恢复。 */
+  captureFileRollback(): () => void {
+    const raw = this.read()
+    return () => {
+      if (this.read() !== raw) this.write(raw)
+    }
+  }
+
   read(): string | null { return readUtf8FileOrNull(this.file) }
   write(value: string | null): void {
     if (value === null) rmSync(this.file, { force: true })

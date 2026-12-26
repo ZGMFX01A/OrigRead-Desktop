@@ -1,81 +1,48 @@
-import type { DatabaseSync } from 'node:sqlite'
-import { ArticleFilterRepository } from '../filter/article-filter-repository'
-import { WebsiteParsePreferenceRepository } from '../sources/website/website-parse-preference-repository'
-import { DesktopLibrarySyncMutationCapture } from './library-sync-mutation-capture'
-import { SyncIdentityRepository } from './sync-identity-repository'
-import { SyncRuntimeRepository } from './sync-runtime-repository'
+import type { ArticleFilterRepository } from '../filter/article-filter-repository'
+import type { WebsiteParsePreferenceRepository } from '../sources/website/website-parse-preference-repository'
+import type { ConfigCapture, DesktopConfigMutations } from './sync-config-mutations'
+import type { SyncRuntimeRepository } from './sync-runtime-repository'
 
-/**
- * Repairs the crash window between a durable Feed GLOBAL_DELETE and follow-up CONFIG cleanup.
- *
- * A Feed Tombstone is the durable fact. If that same-or-newer generation is deleted but
- * feed-scoped CONFIG projection state survived locally, remove it and emit the missing CONFIG
- * Tombstone before the next anti-entropy session.
- */
+interface FeedConfigStores {
+  filters: ArticleFilterRepository
+  preferences: WebsiteParsePreferenceRepository
+}
+
+/** 直接删除和进程重启后的补清共用同一入口。只有缺失业务行且有同代或更高代墓碑时才补清。 */
 export class DesktopFeedScopedConfigReconciler {
-  private readonly identities: SyncIdentityRepository
-
   constructor(
-    private readonly database: DatabaseSync,
     private readonly runtime: SyncRuntimeRepository,
-    private readonly syncMutations: DesktopLibrarySyncMutationCapture,
-    private readonly articleFilters: ArticleFilterRepository,
-    private readonly websitePreferences: WebsiteParsePreferenceRepository
-  ) {
-    this.identities = new SyncIdentityRepository(database)
+    private readonly config: DesktopConfigMutations,
+    private readonly stores: FeedConfigStores
+  ) {}
+
+  /** 启动回填先于会话，绑定和墓碑与被清理的本地配置使用相同写视图。 */
+  reconcile(syncSpaceId: string): void {
+    this.config.transaction(capture => {
+      const binding = this.runtime.findBindingBySpace(syncSpaceId)
+      if (!binding || binding.lifecycleState !== 'ACTIVE' || !this.runtime.findActiveActor(syncSpaceId)) return
+      const rows = this.runtime.databaseHandle().prepare(`SELECT m.local_id FROM sync_identity_mapping m
+        JOIN sync_entity_tombstone t ON t.sync_space_id=m.sync_space_id AND t.entity_type=m.entity_type
+          AND t.entity_sync_id=m.sync_id AND t.generation>=m.generation
+        WHERE m.sync_space_id=? AND m.entity_type='feed'
+          AND NOT EXISTS(SELECT 1 FROM feeds f WHERE f.id=m.local_id AND f.account_id=?)
+        ORDER BY m.local_id`).all(syncSpaceId, binding.localAccountId)
+      this.remove(capture, binding.localAccountId, new Set(rows.map(row => String(row.local_id))))
+    })
   }
 
-  reconcile(syncSpaceId: string): number {
-    const binding = this.runtime.findBindingBySpace(syncSpaceId)
-    if (!binding || binding.lifecycleState !== 'ACTIVE') return 0
-    if (!this.runtime.findActiveActor(syncSpaceId)) return 0
+  /** 直接删除也由配置事务持有全部外部文件前像。 */
+  cleanup(accountId: number, feedIds: Set<string>): void {
+    this.config.transaction(capture => this.remove(capture, accountId, feedIds))
+  }
 
-    const orphanFeedIds = new Set(
-      this.identities.listByType(syncSpaceId, 'feed')
-        .filter((mapping) => {
-          const feed = this.database.prepare('SELECT 1 FROM feeds WHERE id=? LIMIT 1').get(mapping.localId)
-          if (feed) return false
-          const tombstone = this.database.prepare(
-            "SELECT generation FROM sync_entity_tombstone WHERE sync_space_id=? AND entity_type='feed' AND entity_sync_id=? LIMIT 1"
-          ).get(syncSpaceId, mapping.syncId) as { generation: number } | undefined
-          return Boolean(tombstone && tombstone.generation >= mapping.generation)
-        })
-        .map((mapping) => mapping.localId)
-    )
-    if (!orphanFeedIds.size) return 0
-
-    this.syncMutations.captureFilterRulesMutation(
-      binding.localAccountId,
-      () => this.articleFilters.getAll(),
-      (rules) => this.articleFilters.replaceRules(rules),
-      () => {
-        for (const feedId of orphanFeedIds) this.articleFilters.deleteByFeed(feedId)
-      }
-    )
-
-    this.syncMutations.captureWebsiteParsePreferencesMutation(
-      binding.localAccountId,
-      orphanFeedIds,
-      () => new Map(
-        [...orphanFeedIds].map((feedId) => [
-          feedId,
-          this.websitePreferences.getUserSyncState(feedId)
-        ])
-      ),
-      (states) => {
-        for (const [feedId, state] of states) {
-          this.websitePreferences.applyUserSyncState(feedId, state)
-        }
-      },
-      () => {
-        for (const feedId of orphanFeedIds) {
-          this.websitePreferences.applyUserSyncState(feedId, null)
-        }
-      }
-    )
-
-    // User-synchronized fields are cleared above. Automatic detector/cache state is device-local.
-    for (const feedId of orphanFeedIds) this.websitePreferences.delete(feedId)
-    return orphanFeedIds.size
+  /** 过滤规则及网站偏好各写一次文档；设备检测缓存随本机记录清除。 */
+  private remove(capture: ConfigCapture, accountId: number, feedIds: Set<string>): void {
+    if (!feedIds.size) return
+    const { filters, preferences } = this.stores
+    const keys = this.config.filterKeys(accountId, feedIds, filters)
+    if (keys.size) capture(accountId, { type: 'filter_rule', store: filters }, () => filters.deleteByFeeds(keys))
+    capture(accountId, { type: 'website_parse_preference', store: preferences, feedIds },
+      () => preferences.deleteByFeeds(feedIds))
   }
 }

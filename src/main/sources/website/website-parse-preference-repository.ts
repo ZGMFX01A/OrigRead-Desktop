@@ -48,6 +48,9 @@ export class WebsiteParsePreferenceRepository {
     this.document = configDocument(input)
   }
 
+  /** 旧文件工具可显式恢复原文；生产配置由当前 SQLite 事务回滚。 */
+  captureFileRollback(): (() => void) | undefined { return this.document.captureFileRollback?.() }
+
   exportRawState(): string | null { return this.document.read() }
 
   // 备份失败时恢复原始文档，不生成新一轮变更通知。
@@ -116,8 +119,13 @@ export class WebsiteParsePreferenceRepository {
     this.save({ ...this.getOrCreate(feedId), dynamicRenderingEnabled: enabled })
   }
 
-  delete(feedId: string): void {
-    this.write(this.load().filter((item) => item.feedId !== feedId))
+  delete(feedId: string): void { this.deleteByFeeds(new Set([feedId])) }
+
+  /** 一次移除已删除订阅的用户偏好和设备缓存，历史墓碑没有残留时不重写文档。 */
+  deleteByFeeds(ids: ReadonlySet<string>): void {
+    const current = this.load()
+    const remaining = current.filter(item => !ids.has(item.feedId))
+    if (remaining.length !== current.length) this.write(remaining)
   }
 
   saveAutomaticRule(feedId: string, rule: WebsiteRule, updatedAt = Date.now()): void {
@@ -280,6 +288,6 @@ function historyEntry(ruleId: string, fullScanAppearances = 0, lastSeenAt: numbe
 
 function increment(value: number): number { return Math.min(MAX_HISTORY_COUNTER, value + 1) }
 
-function isDefaultUserSyncState(state: WebsiteParsePreferenceUserSyncState): boolean {
+export function isDefaultUserSyncState(state: WebsiteParsePreferenceUserSyncState): boolean {
   return !state.dynamicRenderingEnabled && state.preferredRuleId == null && state.preferredRuleName == null
 }

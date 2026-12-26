@@ -4,79 +4,97 @@ import type {
   SyncReplicationLane,
   SyncWritableActorContext
 } from '../../shared/sync-runtime'
+import { recoverableWriterPrefixes } from './sync-default-group-recovery'
 import { SyncActorRollbackDetectedError } from './sync-runtime-coordinator'
 import { SyncRuntimeRepository, type SyncAppliedFrontierRecord } from './sync-runtime-repository'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 
+
+/** 配对基线之外的显式观察也要进入冻结上下文，不能等构建器补写。 */
+interface AllocationOptions {
+  now?: number
+  additionalObservedFrontiers?: readonly SyncAppliedFrontierRecord[]
+}
+
+interface AllocationBatch<T> extends AllocationOptions {
+  entries: readonly T[]
+  draft: (entry: T) => SyncOutboxDraft
+  record?: (entry: T, outbox: SyncOutboxRecord) => void
+}
+
+/** 一次见证写只覆盖同一事务、同一通道的连续 Dot，不合并业务操作。 */
 export class DesktopSyncOutboxAllocator {
   constructor(
     private readonly runtime: SyncRuntimeRepository,
     private readonly witness: DesktopSyncRollbackWitnessStore
   ) {}
 
-  allocate(
-    context: SyncWritableActorContext,
-    lane: SyncReplicationLane,
-    draft: SyncOutboxDraft,
-    additionalObservedFrontiers: SyncAppliedFrontierRecord[] = [],
-    now = Date.now()
-  ): SyncOutboxRecord {
+  /** 单条和批量共用同一套见证、序号及因果冻结规则。 */
+  allocate(context: SyncWritableActorContext, lane: SyncReplicationLane, draft: SyncOutboxDraft & AllocationOptions): SyncOutboxRecord {
+    const { now, additionalObservedFrontiers } = draft
+    return this.allocateBatch(context, lane, { entries: [draft], draft: entry => entry, now, additionalObservedFrontiers })!
+  }
+
+  /** 先锁定数据库再预留外部见证；事务失败保留见证，下一写入由协调器切换 Actor。 */
+  allocateBatch<T>(context: SyncWritableActorContext, lane: SyncReplicationLane, batch: AllocationBatch<T>): SyncOutboxRecord | undefined {
+    if (!batch.entries.length) return
     if (!['GENESIS_CAPTURING', 'REBASE_PREPARE', 'STAGING', 'ACTIVE'].includes(context.lifecycleState)) {
       throw new Error(`Outbox allocation is not allowed in ${context.lifecycleState}`)
     }
+    return this.runtime.writeTransaction(() => this.writeBatch(context, lane, batch))
+  }
 
-    const writerStates = this.runtime.listWriterStates(context.syncSpaceId, context.actorIncarnationId)
-    const laneState = writerStates.find((state) => state.replicationLaneId === lane)
-    const databaseHighWater = laneState?.lastSequence ?? 0
-    const witnessHighWater = this.witness.highWater(context.actorIncarnationId, lane)
-    if (databaseHighWater === 0 && witnessHighWater != null) {
-      throw new SyncActorRollbackDetectedError(`Rollback witness is ahead for ${context.actorIncarnationId}/${lane}`)
+  /** 同一事务内外部前缀不变；逐条推进本通道，当前 Dot 只能观察到自己的直接前驱。 */
+  private writeBatch<T>(context: SyncWritableActorContext, lane: SyncReplicationLane, batch: AllocationBatch<T>) {
+    const { syncSpaceId, actorIncarnationId } = context
+    // 旧 Actor 尚未签出的本地操作也已被这次写入观察；外部见证的未提交预留绝不能当成已提交前缀。
+    const writers = recoverableWriterPrefixes(this.runtime.databaseHandle(),
+      this.runtime.listWriterStates(syncSpaceId), context)
+    const ownLane = (row: typeof writers[number]) =>
+      row.actorIncarnationId === actorIncarnationId && row.replicationLaneId === lane
+    const previous = writers.find(ownLane)?.lastSequence ?? 0
+    const last = previous + batch.entries.length
+    const applied = [...this.runtime.listAppliedFrontiers(syncSpaceId), ...(batch.additionalObservedFrontiers ?? [])]
+    if (!this.witness.reserveRange(actorIncarnationId, lane, { previous, last })) {
+      throw new SyncActorRollbackDetectedError(`Actor/lane high-water mismatch for ${actorIncarnationId}/${lane}: db=${previous}`)
     }
-    if (databaseHighWater > 0 && witnessHighWater !== databaseHighWater) {
-      throw new SyncActorRollbackDetectedError(
-        `Actor/lane high-water mismatch for ${context.actorIncarnationId}/${lane}: db=${databaseHighWater} witness=${witnessHighWater}`
-      )
+    const otherWriters = writers.filter(row => !ownLane(row))
+    const writer = { syncSpaceId, actorIncarnationId, replicationLaneId: lane, lastSequence: previous, updatedAt: 0 }
+    const frontier = [...otherWriters, writer]
+    let outbox: SyncOutboxRecord | undefined
+    for (const entry of batch.entries) {
+      const causalContextJson = freezeCausalContext(frontier, applied, context.observedGenesisBaselinesByLane ?? {})
+      writer.updatedAt = batch.now ?? Date.now()
+      writer.lastSequence++
+      outbox = outboxRecord(writer, batch.draft(entry), causalContextJson)
+      this.runtime.insertOutbox(outbox)
+      batch.record?.(entry, outbox)
     }
-
-    const nextSequence = databaseHighWater + 1
-    const causalContextJson = freezeCausalContext(
-      writerStates,
-      [...this.runtime.listAppliedFrontiers(context.syncSpaceId), ...additionalObservedFrontiers],
-      context.observedGenesisBaselinesByLane ?? {}
-    )
-    this.witness.reserveSequence(context.actorIncarnationId, lane, nextSequence)
-    this.runtime.upsertWriterState({
-      syncSpaceId: context.syncSpaceId,
-      actorIncarnationId: context.actorIncarnationId,
-      replicationLaneId: lane,
-      lastSequence: nextSequence,
-      updatedAt: now
-    })
-
-    const outbox: SyncOutboxRecord = {
-      outboxId: `${context.actorIncarnationId}:${lane}:${nextSequence}`,
-      syncSpaceId: context.syncSpaceId,
-      actorIncarnationId: context.actorIncarnationId,
-      replicationLaneId: lane,
-      sequence: nextSequence,
-      entityType: draft.entityType,
-      entitySyncId: draft.entitySyncId,
-      entityGeneration: draft.entityGeneration ?? 0,
-      mutationType: draft.mutationType,
-      payloadSchemaVersion: draft.payloadSchemaVersion ?? 1,
-      payloadJson: draft.payloadJson,
-      causalContextJson,
-      observedEntityVersionJson: draft.observedEntityVersionJson ?? null,
-      status: 'PENDING_BUILD',
-      createdAt: now,
-      updatedAt: now,
-      genesisIncludedAt: null
-    }
-    this.runtime.insertOutbox(outbox)
+    this.runtime.upsertWriterState(writer)
     return outbox
   }
 }
 
+/** Dot 标识、逻辑时钟和落库时间均来自当前写入，新增的分配选项不进入协议。 */
+function outboxRecord(
+  writer: ReturnType<SyncRuntimeRepository['listWriterStates']>[number],
+  draft: SyncOutboxDraft,
+  causalContextJson: string
+): SyncOutboxRecord {
+  const { syncSpaceId, actorIncarnationId, replicationLaneId, lastSequence: sequence, updatedAt } = writer
+  return {
+    outboxId: `${actorIncarnationId}:${replicationLaneId}:${sequence}`,
+    syncSpaceId, actorIncarnationId, replicationLaneId, sequence,
+    entityType: draft.entityType, entitySyncId: draft.entitySyncId,
+    entityGeneration: draft.entityGeneration ?? 0,
+    mutationType: draft.mutationType, payloadSchemaVersion: draft.payloadSchemaVersion ?? 1,
+    payloadJson: draft.payloadJson, causalContextJson,
+    observedEntityVersionJson: draft.observedEntityVersionJson ?? null,
+    status: 'PENDING_BUILD', createdAt: updatedAt, updatedAt, genesisIncludedAt: null
+  }
+}
+
+/** 同名作者和通道合并取最大前缀，按协议稳定排序。 */
 function freezeCausalContext(
   writerStates: ReturnType<SyncRuntimeRepository['listWriterStates']>,
   applied: SyncAppliedFrontierRecord[],

@@ -44,8 +44,8 @@ describe('DesktopSyncAliasResolver', () => {
     const { database, state } = fixture()
     try {
       const resolver = new DesktopSyncAliasResolver(database, state)
-      resolver.applyEdge('space-alias', edge('b', 'c'), 'op-bc', 10)
-      resolver.applyEdge('space-alias', edge('a', 'b'), 'op-ab', 11)
+      resolver.applyEdge('space-alias', edge('b', 'c'), { sourceOperationId: 'op-bc', now: 10 })
+      resolver.applyEdge('space-alias', edge('a', 'b'), { sourceOperationId: 'op-ab', now: 11 })
 
       const generation0 = database.prepare(`
         SELECT alias_sync_id,canonical_sync_id,generation FROM sync_entity_alias
@@ -57,7 +57,7 @@ describe('DesktopSyncAliasResolver', () => {
         { alias_sync_id: 'c', canonical_sync_id: 'a', generation: 0 }
       ])
 
-      resolver.applyEdge('space-alias', edge('b', 'z', 1), 'op-bz-g1', 12)
+      resolver.applyEdge('space-alias', edge('b', 'z', 1), { sourceOperationId: 'op-bz-g1', now: 12 })
       const generation1 = database.prepare(`
         SELECT alias_sync_id,canonical_sync_id,generation FROM sync_entity_alias
         WHERE sync_space_id=? AND entity_type='group' AND generation=1 ORDER BY alias_sync_id
@@ -81,7 +81,7 @@ describe('DesktopSyncAliasResolver', () => {
         generation: 0, createdAt: 1, updatedAt: 1
       })
       const resolver = new DesktopSyncAliasResolver(database, state)
-      resolver.applyEdge('space-alias', edge('a', 'b'), 'edge-op', 10)
+      resolver.applyEdge('space-alias', edge('a', 'b'), { sourceOperationId: 'edge-op', now: 10 })
 
       const applier = new DesktopSyncBusinessApplier(database, state)
       const base: SyncOperationRecord = {

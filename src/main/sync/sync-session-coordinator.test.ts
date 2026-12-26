@@ -182,7 +182,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const context = control.beginGenesisCapture(1, 'paused-genesis', 2)
       const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
       for (const lane of ['AI_HISTORY', 'ARTICLE_STATE'] as const) {
-        runtime.transaction(() => allocator.allocate(context, lane, { entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}' }, [], 3))
+        runtime.transaction(() => allocator.allocate(context, lane, { now: 3, entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}' }))
       }
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const device = runtime.findDeviceIdentity()!.deviceId
@@ -219,10 +219,10 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const sourceAllocator = new DesktopSyncOutboxAllocator(sourceRuntime, sourceWitness)
       sourceCoordinator.prepareSpace(1, 'space-relay', 1)
       const sourceContext = sourceCoordinator.beginGenesisCapture(1, 'genesis-relay', 2)
-      sourceRuntime.transaction(() => sourceAllocator.allocate(sourceContext, 'ARTICLE_STATE', {
+      sourceRuntime.transaction(() => sourceAllocator.allocate(sourceContext, 'ARTICLE_STATE', { now: 3,
         entityType: 'article', entitySyncId: 'article-1', mutationType: 'FIELD_SET',
         payloadJson: JSON.stringify({ field: 'isStarred', value: true })
-      }, [], 3))
+      }))
       const sourceKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const sourceState = new SyncStateRepository(sourceDb)
       bootstrapOwnerAuth({ runtime: sourceRuntime, state: sourceState, keys: sourceKeys }, 'space-relay', 3)
@@ -301,10 +301,10 @@ describe('R10/R11/R12 anti-entropy session', () => {
       // 连续生成 25 条操作
       const totalOps = 25
       for (let i = 1; i <= totalOps; i++) {
-        sourceRuntime.transaction(() => sourceAllocator.allocate(sourceContext, 'ARTICLE_STATE', {
+        sourceRuntime.transaction(() => sourceAllocator.allocate(sourceContext, 'ARTICLE_STATE', { now: 10 + i,
           entityType: 'article', entitySyncId: `article-${i}`, mutationType: 'FIELD_SET',
           payloadJson: JSON.stringify({ field: 'isStarred', value: i % 2 === 0 })
-        }, [], 10 + i))
+        }))
       }
 
       const sourceKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
@@ -399,10 +399,10 @@ describe('R10/R11/R12 anti-entropy session', () => {
 
       // Seven operations require four batches at the negotiated test limit.
       for (let i = 1; i <= 7; i++) {
-        runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+        runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { now: 10 + i,
           entityType: 'article', entitySyncId: `article-${i}`, mutationType: 'FIELD_SET',
           payloadJson: JSON.stringify({ field: 'isStarred', value: true })
-        }, [], 10 + i))
+        }))
       }
 
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
@@ -447,10 +447,10 @@ describe('R10/R11/R12 anti-entropy session', () => {
         trustAuthHistory({ runtime: peerRuntime, state: peerState }, { runtime, keys },
           { syncSpaceId: 'space-rewind', now: 2 })
         const peerContext = peerCoordinator.beginGenesisCapture(1, 'genesis-peer', 2)
-        peerRuntime.transaction(() => peerAllocator.allocate(peerContext, 'ARTICLE_STATE', {
+        peerRuntime.transaction(() => peerAllocator.allocate(peerContext, 'ARTICLE_STATE', { now: 11,
           entityType: 'article', entitySyncId: 'article-peer-1', mutationType: 'FIELD_SET',
           payloadJson: JSON.stringify({ field: 'isStarred', value: true })
-        }, [], 11))
+        }))
         const peerBuilder = new DesktopOperationBuilder(peerRuntime)
         peerBuilder.buildPending('space-rewind', 10, 12)
         const peerSigner = new DesktopSyncOperationSigner(peerRuntime, peerKeys)
@@ -703,10 +703,10 @@ describe('R10/R11/R12 anti-entropy session', () => {
 
       // 本地生成 25 条待构建 Outbox（批次大小限制为 10，需 3 批完全排空）
       for (let i = 1; i <= 25; i++) {
-        runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+        runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { now: 100 + i,
           entityType: 'article', entitySyncId: `art-${i}`, mutationType: 'FIELD_SET',
           payloadJson: JSON.stringify({ field: 'isStarred', value: true })
-        }, [], 100 + i))
+        }))
       }
 
       const builder = new DesktopOperationBuilder(runtime)

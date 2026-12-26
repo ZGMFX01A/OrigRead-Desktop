@@ -1,8 +1,10 @@
+import { forgetParentStatement } from './sync-evicted-article-parent'
 import type { DatabaseSync } from 'node:sqlite'
 
 /** 原生字段语句属于具体连接，固定来源与活库不会共享同一语句。 */
 export function fieldVersionStatements(database: DatabaseSync) {
   return {
+    forgetParent: forgetParentStatement(database),
     current: database.prepare(`SELECT v.*,o.causal_context_json AS source_context,o.logical_clock AS source_clock
       FROM sync_field_version v LEFT JOIN sync_operation_log o ON o.operation_id=v.source_operation_id
       LEFT JOIN sync_inbox_operation i ON i.operation_id=v.source_operation_id

@@ -46,6 +46,7 @@ export class SqliteLibraryMetadata {
     `).run(cache.feedId, cache.feedUrl, cache.etag, cache.lastModified, cache.updatedAt)
   }
 
+  /** 空来源表示删除已保存的用户输入。 */
   setRssHubSourceUrl(feedId: string, sourceUrl: string): void {
     const feed = this.library.getFeedById(feedId)
     if (!feed) throw new Error('RSSHub source Feed does not exist: ' + feedId)
@@ -54,17 +55,15 @@ export class SqliteLibraryMetadata {
       feedId,
       normalized || null
     )
-    if (this.syncMutations?.captureRssHubSubscriptionSourceMutation) {
-      this.syncMutations.captureRssHubSubscriptionSourceMutation(
-        feed.accountId ?? this.library.getCurrentAccountId(),
-        feedId,
-        () => this.getRssHubSourceUrl(feedId),
-        (state) => this.replaceRssHubSourceUrlFromSync(feedId, state),
-        mutate
-      )
-    } else {
-      mutate()
-    }
+    this.captureSource(feed, mutate)
+  }
+
+  /** 只同步用户输入；实例选择、路由和上次解析结果由本机事务维护。 */
+  private captureSource(feed: FeedRecord, mutate: () => void): void {
+    if (!this.syncMutations) return mutate()
+    this.syncMutations.config.capture(feed.accountId ?? this.library.getCurrentAccountId(), {
+      type: 'rsshub_subscription_source', feedId: feed.id, read: () => this.getRssHubSourceUrl(feed.id)
+    }, mutate)
   }
 
   /** Remote Sync / rollback materialization path. Bypasses Outbox capture to prevent echo. */
@@ -86,27 +85,13 @@ export class SqliteLibraryMetadata {
     `).run(feedId, normalized)
   }
 
+  /** 描述符完整入库，Outbox 只比较来源字段。 */
   setRssHubDescriptor(feedId: string, descriptor: RssHubSubscriptionDescriptor): void {
     const originalInput = descriptor.originalInput.trim()
     if (!feedId || !originalInput) return
     const feed = this.library.getFeedById(feedId)
     if (!feed) throw new Error('RSSHub source Feed does not exist: ' + feedId)
-    const before = this.getRssHubDescriptor(feedId)
-    const mutate = (): void => this.persistRssHubDescriptor(feedId, descriptor)
-    if (this.syncMutations?.captureRssHubSubscriptionSourceMutation) {
-      this.syncMutations.captureRssHubSubscriptionSourceMutation(
-        feed.accountId ?? this.library.getCurrentAccountId(),
-        feedId,
-        () => this.getRssHubSourceUrl(feedId),
-        (state) => {
-          if (before && state === before.originalInput) this.persistRssHubDescriptor(feedId, before)
-          else this.replaceRssHubSourceUrlFromSync(feedId, state)
-        },
-        mutate
-      )
-    } else {
-      mutate()
-    }
+    this.captureSource(feed, () => this.persistRssHubDescriptor(feedId, descriptor))
   }
 
   private persistRssHubDescriptor(feedId: string, descriptor: RssHubSubscriptionDescriptor): void {

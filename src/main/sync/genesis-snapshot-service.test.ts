@@ -59,12 +59,12 @@ describe('DesktopGenesisSnapshotService', () => {
 
       coordinator.prepareSpace(1, 'space-genesis', 100)
       const context = coordinator.beginGenesisCapture(1, 'genesis-session-1', 101)
-      runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+      runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { now: 102,
         entityType: 'article',
         entitySyncId: 'article-genesis',
         mutationType: 'FIELD_SET',
         payloadJson: JSON.stringify({ field: 'isUnread', value: false })
-      }, [], 102))
+      }))
       expect(new DesktopOperationBuilder(runtime, { strictAuth: false }).buildPending('space-genesis', 100, 102)).toBe(1)
       coordinator.rotateActor(1, 'pre-genesis rollback-safe actor rotation', 103)
 
@@ -88,12 +88,12 @@ describe('DesktopGenesisSnapshotService', () => {
         .get('space-genesis')).toMatchObject({ count: 4 })
 
       const activeContext = coordinator.currentWritableContext(1, 201)!
-      const tail = runtime.transaction(() => allocator.allocate(activeContext, 'ARTICLE_STATE', {
+      const tail = runtime.transaction(() => allocator.allocate(activeContext, 'ARTICLE_STATE', { now: 201,
         entityType: 'article',
         entitySyncId: 'article-genesis',
         mutationType: 'FIELD_SET',
         payloadJson: JSON.stringify({ field: 'isStarred', value: true })
-      }, [], 201))
+      }))
       const observed = JSON.parse(tail.causalContextJson).observedGenesisBaselinesByLane.ARTICLE_STATE
       expect(observed).toHaveLength(1)
       expect(observed[0]).toBe(result.genesisBaselineId)

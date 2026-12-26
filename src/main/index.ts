@@ -66,7 +66,10 @@ import { DesktopSyncRollbackWitnessStore } from './sync/sync-rollback-witness'
 import { createProfileWitnessStore } from './sync/sync-profile-witness-path'
 import { DesktopSyncRuntimeCoordinator } from './sync/sync-runtime-coordinator'
 import { DesktopSyncOutboxAllocator } from './sync/sync-outbox-allocator'
-import { DesktopLibrarySyncMutationCapture } from './sync/library-sync-mutation-capture'
+import { createLibraryMutations, type LibrarySyncMutationCapture } from './sync/library-sync-mutation-capture'
+import { DesktopFeedScopedConfigReconciler } from './sync/desktop-feed-scoped-config-reconciler'
+import { BusinessHistory } from './sync/sync-business-history'
+import { DesktopSyncAliasResolver, DesktopSyncLocalEvictionService } from './sync/sync-alias-protocol'
 import { DesktopLlmSyncMutationCapture } from './sync/llm-sync-mutation-capture'
 import { DesktopSyncLocalBlobStore } from './sync/sync-local-blob-store'
 import { DesktopSyncStableGcCoordinator } from './sync/sync-stable-gc-coordinator'
@@ -235,7 +238,8 @@ let translationService: TranslationService | null = null
 let activeTranslationRequest: { articleId: string; requestId?: string; senderId: number; controller: AbortController } | null = null
 let stopListTranslationRequests = (): void => {}
 let articleFilterRepository: ArticleFilterRepository | null = null
-let librarySyncMutations: DesktopLibrarySyncMutationCapture | null = null
+let librarySyncMutations: LibrarySyncMutationCapture | null = null
+let feedScopedConfig: DesktopFeedScopedConfigReconciler | null = null
 let webdavService: WebDavService | null = null
 let webdavStartupError = 'WebDAV service is not ready'
 let configurationBackupService: ConfigurationBackupService | null = null
@@ -255,103 +259,54 @@ let llmRuntime: LlmRuntime | null = null
 let llmExecutionService: LlmChatExecutionService | null = null
 const llmExecutionRegistry = new LlmExecutionRegistry()
 
+/** 单条编辑与备份导入均使用过滤规则的逐字段捕获。 */
 function captureArticleFilterMutation<T>(mutate: () => T): T {
-  if (!articleFilterRepository || !libraryRepository) {
-    throw new Error('Article filters are not ready')
-  }
+  if (!articleFilterRepository || !libraryRepository) throw new Error('Article filters are not ready')
   if (!librarySyncMutations) return mutate()
-  return librarySyncMutations.captureFilterRulesMutation(
-    libraryRepository.getCurrentAccountId(),
-    () => articleFilterRepository!.getAll(),
-    (rules) => articleFilterRepository!.replaceRules(rules),
-    mutate
-  )
+  return librarySyncMutations.config.capture(libraryRepository.getCurrentAccountId(),
+    { type: 'filter_rule', store: articleFilterRepository }, mutate)
 }
 
+/** 网站规则只比较用户配置，不将内置规则发布为用户数据。 */
 function captureWebsiteRuleMutation<T>(mutate: () => T): T {
   if (!websiteRuleRepository || !libraryRepository) throw new Error('Website rules are not ready')
   if (!librarySyncMutations) return mutate()
-  return librarySyncMutations.captureWebsiteRulesMutation(
-    libraryRepository.getCurrentAccountId(),
-    () => websiteRuleRepository!.listSyncRules(),
-    (rules) => websiteRuleRepository!.replaceSyncRules(rules),
-    mutate
-  )
+  return librarySyncMutations.config.capture(libraryRepository.getCurrentAccountId(),
+    { type: 'website_rule', store: websiteRuleRepository }, mutate)
 }
 
+/** JSON 规则按当前账户的同步空间记录。 */
 function captureJsonRuleMutation<T>(mutate: () => T): T {
   if (!jsonRuleRepository || !libraryRepository) throw new Error('JSON rules are not ready')
   if (!librarySyncMutations) return mutate()
-  return librarySyncMutations.captureJsonRulesMutation(
-    libraryRepository.getCurrentAccountId(),
-    () => jsonRuleRepository!.listSyncRules(),
-    (rules) => jsonRuleRepository!.replaceSyncRules(rules),
-    mutate
-  )
+  return librarySyncMutations.config.capture(libraryRepository.getCurrentAccountId(),
+    { type: 'json_rule', store: jsonRuleRepository }, mutate)
 }
 
+/** 用户实例列表和启用状态整体更新，运行时健康状态不参与。 */
 function captureRssHubSettingsMutation<T>(mutate: () => T): T {
   if (!rssHubSettingsRepository || !libraryRepository) throw new Error('RSSHub settings are not ready')
   if (!librarySyncMutations) return mutate()
-  return librarySyncMutations.captureRssHubSettingsMutation(
-    libraryRepository.getCurrentAccountId(),
-    () => rssHubSettingsRepository!.current(),
-    (settings) => rssHubSettingsRepository!.replaceSyncSettings(settings),
-    mutate
-  )
+  return librarySyncMutations.config.capture(libraryRepository.getCurrentAccountId(),
+    { type: 'rsshub_settings', store: rssHubSettingsRepository }, mutate)
 }
 
+/** 只比较指定订阅的用户偏好。 */
 function captureWebsiteParsePreferenceMutation<T>(feedId: string, mutate: () => T): T {
-  if (!websitePreferenceRepository || !libraryRepository) {
-    throw new Error('Website preferences are not ready')
-  }
-  if (!librarySyncMutations?.captureWebsiteParsePreferenceMutation) return mutate()
-  return librarySyncMutations.captureWebsiteParsePreferenceMutation(
-    libraryRepository.getCurrentAccountId(),
-    feedId,
-    () => websitePreferenceRepository!.getUserSyncState(feedId),
-    (state) => websitePreferenceRepository!.applyUserSyncState(feedId, state),
-    mutate
-  )
+  if (!websitePreferenceRepository || !libraryRepository) throw new Error('Website preferences are not ready')
+  if (!librarySyncMutations) return mutate()
+  return librarySyncMutations.config.capture(libraryRepository.getCurrentAccountId(),
+    { type: 'website_parse_preference', store: websitePreferenceRepository, feedIds: new Set([feedId]) }, mutate)
 }
 
+/** 删除回调也用于未装配同步的本地入口；清理时使用删除前固定的账户。 */
 function cleanupDeletedFeedSidecars(feedIds: Set<string>, accountId: number): void {
-  if (feedIds.size === 0) return
-  if (!articleFilterRepository || !websitePreferenceRepository) {
-    throw new Error('Feed sidecar repositories are not ready')
-  }
-  if (librarySyncMutations) {
-    librarySyncMutations.captureFilterRulesMutation(
-      accountId,
-      () => articleFilterRepository!.getAll(),
-      (rules) => articleFilterRepository!.replaceRules(rules),
-      () => {
-        for (const feedId of feedIds) articleFilterRepository!.deleteByFeed(feedId)
-      }
-    )
-    librarySyncMutations.captureWebsiteParsePreferencesMutation(
-      accountId,
-      feedIds,
-      () => new Map([...feedIds].map((feedId) => [feedId, websitePreferenceRepository!.getUserSyncState(feedId)])),
-      (states) => {
-        for (const [feedId, state] of states) {
-          websitePreferenceRepository!.applyUserSyncState(feedId, state)
-        }
-      },
-      () => {
-        for (const feedId of feedIds) {
-          websitePreferenceRepository!.applyUserSyncState(feedId, null)
-        }
-      }
-    )
-  } else {
-    for (const feedId of feedIds) {
-      articleFilterRepository.deleteByFeed(feedId)
-      websitePreferenceRepository.applyUserSyncState(feedId, null)
-    }
-  }
-  for (const feedId of feedIds) websitePreferenceRepository.delete(feedId)
+  if (feedScopedConfig) return feedScopedConfig.cleanup(accountId, feedIds)
+  if (!articleFilterRepository || !websitePreferenceRepository) throw new Error('Feed sidecar repositories are not ready')
+  articleFilterRepository.deleteByFeeds(feedIds)
+  websitePreferenceRepository.deleteByFeeds(feedIds)
 }
+
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'origread-font',
@@ -2942,13 +2897,17 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   )
   const syncOutboxAllocator = new DesktopSyncOutboxAllocator(syncRuntimeRepository, syncRollbackWitness)
   const syncLocalBlobStore = new DesktopSyncLocalBlobStore(join(userDataPath, 'sync-blobs-v1'))
-  librarySyncMutations = new DesktopLibrarySyncMutationCapture(
-    desktopDatabase.connection,
-    syncRuntimeRepository,
-    syncRuntimeCoordinator,
-    syncOutboxAllocator,
-    syncLocalBlobStore
-  )
+  const syncStateRepository = new SyncStateRepository(desktopDatabase.connection)
+  const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
+  // 本地业务、增量投影和正文共享同一连接；凭据见证独立于 SQLite 回滚。
+  librarySyncMutations = createLibraryMutations({
+    database: desktopDatabase.connection, runtime: syncRuntimeRepository, coordinator: syncRuntimeCoordinator,
+    allocator: syncOutboxAllocator, identities: syncIdentityRepository, state: syncStateRepository,
+    blobs: syncBlobState, localBlobStore: syncLocalBlobStore,
+    aliases: new DesktopSyncAliasResolver(desktopDatabase.connection, syncStateRepository),
+    history: new BusinessHistory(desktopDatabase.connection, syncStateRepository),
+    localEviction: new DesktopSyncLocalEvictionService(desktopDatabase.connection)
+  })
   const llmSyncMutations = new DesktopLlmSyncMutationCapture(
     desktopDatabase.connection,
     syncRuntimeRepository,
@@ -3065,7 +3024,6 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   jsonRuleRepository = new JsonRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'json-source-rules.json') }), configurationChanged)
   websiteRuleRepository = new WebsiteRuleRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-rules.json') }), configurationChanged)
   websitePreferenceRepository = new WebsiteParsePreferenceRepository(new SqliteConfigDocument({ database: desktopDatabase.connection, legacyFile: join(userDataPath, 'website-parse-preferences.json') }), configurationChanged)
-  const syncStateRepository = new SyncStateRepository(desktopDatabase.connection)
   const syncOperationBuilder = new DesktopOperationBuilder(syncRuntimeRepository)
   const syncSigningKeys = new DesktopSyncDeviceSigningKeyStore(
     new ElectronSecretStore(join(userDataPath, 'secrets.json'), true),
@@ -3096,7 +3054,6 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     preferences: websitePreferenceRepository, library: libraryRepository
   })
   const syncApplyCoordinator = new SyncApplyCoordinator(syncRuntimeRepository, syncStateRepository, syncBusinessApplier)
-  const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
   const syncBlobTransfer = new DesktopSyncBlobTransferCoordinator(syncBlobState)
   const syncSnapshotInstaller = createSnapshotInstaller({
     database: desktopDatabase.connection, runtime: syncRuntimeRepository, state: syncStateRepository,
@@ -3163,14 +3120,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     runtime: syncRuntimeRepository, state: syncStateRepository, blobs: syncLocalBlobStore, blobState: syncBlobState,
     genesis: syncGenesisService, installer: syncSnapshotInstaller
   })
-  const syncExternalConfigReconciler = new DesktopExternalConfigReconciler(
-    desktopDatabase.connection,
-    syncRuntimeRepository,
-    librarySyncMutations,
-    websiteRuleRepository,
-    jsonRuleRepository,
-    websitePreferenceRepository
-  )
+  feedScopedConfig = new DesktopFeedScopedConfigReconciler(syncRuntimeRepository, librarySyncMutations.config, {
+    filters: articleFilterRepository, preferences: websitePreferenceRepository
+  })
+  const syncExternalConfigReconciler = new DesktopExternalConfigReconciler(syncRuntimeRepository, librarySyncMutations.config, {
+    website: websiteRuleRepository, json: jsonRuleRepository, preferences: websitePreferenceRepository
+  })
   const syncSessionCoordinator = new SyncSessionCoordinator({
     runtime: syncRuntimeRepository,
     state: syncStateRepository,
@@ -3199,7 +3154,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     () => syncAccounts.currentId(),
     syncGenesisService,
     (syncSpaceId) => {
-      if (!libraryRepository || !articleFilterRepository || !websitePreferenceRepository || !librarySyncMutations) {
+      if (!librarySyncMutations || !feedScopedConfig) {
         throw new Error('Feed sidecar reconciliation is not ready')
       }
       const binding = syncRuntimeRepository.findBindingBySpace(syncSpaceId)
@@ -3213,23 +3168,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       if (identityReport.conflicts.length > 0) {
         throw new Error(`Sync identity reconciliation found ${identityReport.conflicts.length} canonical identity conflict(s)`)
       }
-      librarySyncMutations.bootstrapCurrentLibraryState(binding.localAccountId)
-      const orphanFeedIds = new Set(
-        syncIdentityRepository
-          .listByType(syncSpaceId, 'feed')
-          .filter((mapping) => {
-            if (libraryRepository!.getFeedByIdForAccount(binding.localAccountId, mapping.localId)) return false
-            const tombstone = desktopDatabase!.connection.prepare(`
-              SELECT generation
-              FROM sync_entity_tombstone
-              WHERE sync_space_id=? AND entity_type='feed' AND entity_sync_id=?
-              LIMIT 1
-            `).get(syncSpaceId, mapping.syncId) as { generation: number } | undefined
-            return tombstone != null && Number(tombstone.generation) >= mapping.generation
-          })
-          .map((mapping) => mapping.localId)
-      )
-      cleanupDeletedFeedSidecars(orphanFeedIds, binding.localAccountId)
+      librarySyncMutations.library.bootstrapCurrentLibraryState(binding.localAccountId)
+      feedScopedConfig.reconcile(syncSpaceId)
     },
     (localAccountId) => accountRepository?.get(localAccountId)?.type === 'local',
     { apply: syncApplyCoordinator, signer: syncOperationSigner },

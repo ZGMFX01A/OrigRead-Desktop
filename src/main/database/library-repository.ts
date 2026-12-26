@@ -85,13 +85,13 @@ export class LibraryRepository {
   listArticleSummariesByFeedForAccount(accountId: number, feedId: string): ArticleRecord[] { return this.reader.listArticleSummariesByFeedForAccount(accountId, feedId) }
   listArticlesByGroup(groupId: string, accountId?: number): ArticleRecord[] { return this.reader.listArticlesByGroup(groupId, accountId) }
   listFeedArticleStats(): FeedArticleStats[] { return this.reader.listFeedArticleStats() }
+  /** 抓取结果和旧缓存驱逐共用订阅事务，保留收藏及旧文章的关联见证。 */
   upsertWebsiteFeedWithArticles(feed: FeedRecord, articles: ArticleRecord[], obsoleteArticleIds: string[]): void {
     const accountId = feed.accountId ?? this.getCurrentAccountId()
     this.transaction(() => {
       this.upsertFeed(feed)
       this.writer.upsertArticlesPrepared(articles)
-      const deleteStatement = this.database.prepare('DELETE FROM articles WHERE id = ? AND account_id = ? AND is_starred = 0')
-      for (const articleId of obsoleteArticleIds) deleteStatement.run(articleId, accountId)
+      this.archive.removeObsolete(accountId, obsoleteArticleIds)
     })
   }
 
@@ -134,42 +134,31 @@ export class LibraryRepository {
   listGroupsForAccount(accountId: number): GroupRecord[] { return this.catalog.listGroupsForAccount(accountId) }
   getDefaultGroupForAccount(accountId: number): GroupRecord | null { return this.catalog.getDefaultGroupForAccount(accountId) }
   getCurrentDefaultGroup(): GroupRecord { return this.catalog.getCurrentDefaultGroup() }
+  /** 新增或重命名分组只需比较本组。 */
   upsertGroup(group: GroupRecord): void {
     const mutate = () => this.catalog.upsertGroup(group)
-    if (!this.syncMutations?.captureLibraryMutation) return mutate()
-    this.syncMutations.captureLibraryMutation(group.accountId ?? this.getCurrentAccountId(), mutate, { groupIds: [group.id] })
+    if (!this.syncMutations) return mutate()
+    this.syncMutations.library.capture(group.accountId ?? this.getCurrentAccountId(), mutate, { groupIds: [group.id] })
   }
-  deleteArticlesByFeed(feedId: string, includeStarred = false, accountId = this.getCurrentAccountId()): void { return this.writer.deleteArticlesByFeed(feedId, includeStarred, accountId) }
+  deleteArticlesByFeed(feedId: string, includeStarred = false, accountId = this.getCurrentAccountId()): void { return this.archive.deleteArticlesByFeed(feedId, includeStarred, accountId) }
+  /** RSSHub 来源由外键级联清除；外层捕获来源，内层按文章、订阅顺序记录删除。 */
   deleteFeed(feedId: string): void {
     const accountId = this.getCurrentAccountId()
-    const deleteFeedRow = (): void => {
-      this.catalog.deleteFeed(feedId)
-    }
-    const captureLibraryDelete = (): void => {
-      if (this.syncMutations?.captureLibraryMutation) {
-        this.syncMutations.captureLibraryMutation(accountId, deleteFeedRow, { feedIds: [feedId], cascade: true })
-      } else {
-        deleteFeedRow()
-      }
-    }
-    if (this.syncMutations?.captureRssHubSubscriptionSourceMutation) {
-      this.syncMutations.captureRssHubSubscriptionSourceMutation(
-        accountId,
-        feedId,
-        () => this.getRssHubSourceUrl(feedId),
-        (state) => this.replaceRssHubSourceUrlFromSync(feedId, state),
-        captureLibraryDelete
-      )
-    } else {
-      captureLibraryDelete()
-    }
+    const remove = () => this.catalog.deleteFeed(feedId)
+    if (!this.syncMutations) return remove()
+    const { library, config } = this.syncMutations
+    config.capture(accountId, {
+      type: 'rsshub_subscription_source', feedId, read: () => this.getRssHubSourceUrl(feedId)
+    }, () => library.capture(accountId, remove, { feedIds: [feedId], cascade: true }))
   }
+
   listFeeds(): FeedRecord[] { return this.catalog.listFeeds() }
   listFeedsForAccount(accountId: number): FeedRecord[] { return this.catalog.listFeedsForAccount(accountId) }
+  /** 移动订阅时捕获变动前后的父级。 */
   upsertFeed(feed: FeedRecord): void {
     const mutate = () => this.catalog.upsertFeed(feed)
-    if (!this.syncMutations?.captureLibraryMutation) return mutate()
-    this.syncMutations.captureLibraryMutation(feed.accountId ?? this.getCurrentAccountId(), mutate, { feedIds: [feed.id] })
+    if (!this.syncMutations) return mutate()
+    this.syncMutations.library.capture(feed.accountId ?? this.getCurrentAccountId(), mutate, { feedIds: [feed.id], groupIds: [feed.groupId] })
   }
   upsertArticle(article: ArticleRecord): void { return this.writer.upsertArticle(article) }
   listArticles(limit = 200, options?: ArticleListFilterOptions): ArticleRecord[] { return this.reader.listArticles(limit, options) }

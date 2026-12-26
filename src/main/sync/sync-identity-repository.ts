@@ -124,6 +124,33 @@ export class SyncIdentityRepository {
     return rows.map(toMappingRecord)
   }
 
+  /** 单个变更批次只查实际波及的本地主键，不读取整个账户的文章身份。 */
+  findByLocalIds(space: string, type: SyncEntityType, ids: readonly string[]): Map<string, SyncIdentityMappingRecord> {
+    const rows = this.database.prepare(`
+      SELECT m.sync_space_id,m.entity_type,m.local_id,m.sync_id,m.canonical_key,m.generation,m.created_at,m.updated_at
+      FROM json_each(?) requested CROSS JOIN sync_identity_mapping m
+      WHERE m.sync_space_id=? AND m.entity_type=? AND m.local_id=requested.value
+    `).iterate(JSON.stringify(ids), space, type)
+    const result = new Map<string, SyncIdentityMappingRecord>()
+    for (const row of rows) {
+      const mapping = toMappingRecord(row as unknown as SyncIdentityMappingRow)
+      result.set(mapping.localId, mapping)
+    }
+    return result
+  }
+
+  /** 早期规则可能持有同步 ID；相同字面值命中本地键时必须以本地订阅为准。 */
+  filterFeeds(space: string, references: readonly string[]): Map<string, SyncIdentityMappingRecord> {
+    const keys = [...new Set(references)]
+    if (!keys.length) return new Map()
+    const result = this.findByLocalIds(space, 'feed', keys)
+    const missing = keys.filter(key => !result.has(key))
+    if (missing.length) {
+      for (const [id, feed] of this.findBySyncIds(space, 'feed', missing)) result.set(id, feed)
+    }
+    return result
+  }
+
   findByLocalId(syncSpaceId: string, entityType: SyncEntityType, localId: string): SyncIdentityMappingRecord | null {
     const row = this.database.prepare(`
       SELECT sync_space_id,entity_type,local_id,sync_id,canonical_key,generation,created_at,updated_at

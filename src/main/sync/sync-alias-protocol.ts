@@ -21,6 +21,18 @@ export interface SyncAliasEdgePayloadV1 {
   rightGeneration: number
 }
 
+type LibraryDeleteOperation = Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' |
+  'entityGeneration' | 'actorIncarnationId' | 'replicationLaneId' | 'sequence' | 'operationId'>
+
+interface AliasDelete {
+  space: string
+  type: SyncEntityType
+  generation: number
+  token: string
+  source: string | null
+  now: number
+}
+
 interface AliasEdgeRow {
   left_sync_id: string
   left_generation: number
@@ -47,9 +59,12 @@ export class DesktopSyncAliasResolver {
     this.blobs = new DesktopSyncBlobStateService(database)
   }
 
-  applyEdge(syncSpaceId: string, payload: SyncAliasEdgePayloadV1, sourceOperationId: string | null = null, now = Date.now()): void {
+  /** 边与墓碑传播共享同一写入时刻，导入旧边不伪造来源操作。 */
+  applyEdge(syncSpaceId: string, payload: SyncAliasEdgePayloadV1,
+    { sourceOperationId = null, now = Date.now() }: { sourceOperationId?: string | null; now?: number } = {}): void {
     this.recordSnapshotEdge({ syncSpaceId, payload, sourceOperationId, now })
-    this.reconcileDeleteWins(syncSpaceId, payload.targetEntityType, payload.leftSyncId, payload.leftGeneration, now)
+    this.reconcileDeleteWins(syncSpaceId, { entityType: payload.targetEntityType, syncId: payload.leftSyncId,
+      generation: payload.leftGeneration }, now)
   }
 
   /** 快照建图不提前删除父实体，业务删除等待所有子实体的逆序清理。 */
@@ -148,54 +163,43 @@ export class DesktopSyncAliasResolver {
     return `alias:v1:${createHash('sha256').update(material, 'utf8').digest('hex')}`
   }
 
-  applyGlobalDelete(operation: SyncOperationRecord, now = Date.now()): void {
-    const entityType = operation.entityType as SyncEntityType
-    const members = this.componentMembers(
-      operation.syncSpaceId,
-      entityType,
-      operation.entitySyncId,
-      operation.entityGeneration
-    )
-    const token = SyncVersionToken.operation(
-      operation.actorIncarnationId,
-      operation.replicationLaneId,
-      operation.sequence
-    )
+  /** 本地删除和远端操作共享一条 Dot，墓碑和正文引用按完整同代组件投影。 */
+  applyGlobalDelete(operation: LibraryDeleteOperation, now = Date.now(), capturedMembers?: ReadonlySet<string>): void {
+    const { syncSpaceId: space, entityGeneration: generation } = operation
+    const type = operation.entityType as SyncEntityType
+    // 本地批量删除已在本次写事务固定组件；入站单条删除按当前边查找。
+    const members = capturedMembers ?? this.componentMembers(space, type, operation.entitySyncId, generation)
+    const token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
+    this.projectDelete({ space, type, generation, token, now, source: operation.operationId }, members)
+  }
+
+  /** 无本机映射的成员也必须保留删除证据；已复活的较新代次不参与业务清理。 */
+  private projectDelete(input: AliasDelete, members: ReadonlySet<string>): void {
+    const { space, type, generation, token, now, source } = input
     const binding = this.database.prepare(
-      'SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=? LIMIT 1'
-    ).get(operation.syncSpaceId) as { local_account_id: number } | undefined
+      'SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=?'
+    ).get(space)
     for (const member of members) {
-      this.state.recordTombstone(
-        operation.syncSpaceId,
-        entityType,
-        member,
-        operation.entityGeneration,
-        token,
-        now,
-        operation.operationId
-      )
-      if (entityType === 'article') {
-        this.blobs.removeOwnerReferences(
-          operation.syncSpaceId,
-          'ARTICLE_STATE',
-          'article',
-          member,
-          operation.entityGeneration
-        )
+      this.state.recordTombstone(space, type, member, generation, token, now, source)
+      if (type === 'article') {
+        this.state.forgetArticleParent(space, member, generation)
+        this.blobs.removeOwnerReferences(space, 'ARTICLE_STATE', type, member, generation)
       }
-      const mapping = this.identities.findBySyncId(operation.syncSpaceId, entityType, member)
-      if (!mapping || mapping.generation !== operation.entityGeneration || !binding) continue
-      this.ensureDeleteDependenciesCleared(binding.local_account_id, entityType, mapping.localId)
-      if (entityType === 'article') {
-        this.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-      } else if (entityType === 'feed') {
-        const result = this.database.prepare('DELETE FROM feeds WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-        const remaining = this.database.prepare('SELECT 1 FROM feeds WHERE id=? LIMIT 1').get(mapping.localId)
-        if (Number(result.changes) > 0 || !remaining) this.onFeedDeleted(mapping.localId)
-      } else if (entityType === 'group') {
-        this.database.prepare('DELETE FROM groups WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-      }
+      const mapping = this.identities.findBySyncId(space, type, member)
+      if (!binding || mapping?.generation !== generation) continue
+      this.removeMember(Number(binding.local_account_id), type, mapping.localId)
     }
+  }
+
+  /** 检查子实体先行删除，防止 SQLite 外键静默级联绕过子记录的同步证据。 */
+  private removeMember(account: number, type: SyncEntityType, id: string): void {
+    this.ensureDeleteDependenciesCleared(account, type, id)
+    if (type === 'article') this.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(id, account)
+    if (type === 'group') this.database.prepare('DELETE FROM groups WHERE id=? AND account_id=?').run(id, account)
+    if (type !== 'feed') return
+    const result = this.database.prepare('DELETE FROM feeds WHERE id=? AND account_id=?').run(id, account)
+    const remaining = this.database.prepare('SELECT 1 FROM feeds WHERE id=? LIMIT 1').get(id)
+    if (Number(result.changes) > 0 || !remaining) this.onFeedDeleted(id)
   }
 
   private validate(payload: SyncAliasEdgePayloadV1): void {
@@ -208,7 +212,10 @@ export class DesktopSyncAliasResolver {
     }
   }
 
-  reconcileDeleteWins(syncSpaceId: string, entityType: SyncEntityType, syncId: string, generation: number, now = Date.now()): void {
+  /** 边晚于删除抵达时，选取同代既有墓碑传播，不能再分配新的删除操作。 */
+  reconcileDeleteWins(syncSpaceId: string,
+    { entityType, syncId, generation }: Pick<SyncIdentityMappingRecord, 'entityType' | 'syncId' | 'generation'>,
+    now = Date.now()): void {
     const members = this.componentMembers(syncSpaceId, entityType, syncId, generation)
     const tombstones = [...members].map((member) => this.database.prepare(`
       SELECT entity_sync_id,generation,version_token,deleted_at,source_operation_id
@@ -220,38 +227,8 @@ export class DesktopSyncAliasResolver {
       .sort((a, b) => a.version_token.localeCompare(b.version_token))
     const witness = tombstones.at(-1)
     if (!witness) return
-    const binding = this.database.prepare('SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=? LIMIT 1')
-      .get(syncSpaceId) as { local_account_id: number } | undefined
-    for (const member of members) {
-      this.state.recordTombstone(
-        syncSpaceId,
-        entityType,
-        member,
-        generation,
-        witness.version_token,
-        now,
-        witness.source_operation_id
-      )
-      if (entityType === 'article') {
-        this.blobs.removeOwnerReferences(
-          syncSpaceId,
-          'ARTICLE_STATE',
-          'article',
-          member,
-          generation
-        )
-      }
-      const mapping = this.identities.findBySyncId(syncSpaceId, entityType, member)
-      if (!mapping || mapping.generation !== generation || !binding) continue
-      this.ensureDeleteDependenciesCleared(binding.local_account_id, entityType, mapping.localId)
-      if (entityType === 'article') this.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-      else if (entityType === 'feed') {
-        const result = this.database.prepare('DELETE FROM feeds WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-        const remaining = this.database.prepare('SELECT 1 FROM feeds WHERE id=? LIMIT 1').get(mapping.localId)
-        if (Number(result.changes) > 0 || !remaining) this.onFeedDeleted(mapping.localId)
-      }
-      else if (entityType === 'group') this.database.prepare('DELETE FROM groups WHERE id=? AND account_id=?').run(mapping.localId, binding.local_account_id)
-    }
+    this.projectDelete({ space: syncSpaceId, type: entityType, generation, now,
+      token: witness.version_token, source: witness.source_operation_id }, members)
   }
 
   private ensureDeleteDependenciesCleared(localAccountId: number, entityType: SyncEntityType, localId: string): void {
@@ -318,14 +295,14 @@ export class DesktopSyncAliasMutationCapture {
     if (!context) return null
 
     const attempt = () => this.runtime.transaction(() => {
-      this.resolver.applyEdge(context!.syncSpaceId, payload, null, now)
-      return this.allocator.allocate(context!, 'CORE_META', {
+      this.resolver.applyEdge(context!.syncSpaceId, payload, { now })
+      return this.allocator.allocate(context!, 'CORE_META', { now,
         entityType: 'alias_edge',
         entitySyncId: edgeSyncId,
         entityGeneration: payload.leftGeneration,
         mutationType: 'UPSERT',
         payloadJson: this.resolver.payloadJson(payload)
-      }, [], now)
+      })
     })
 
     try {

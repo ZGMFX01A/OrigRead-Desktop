@@ -93,9 +93,9 @@ function signedTail(local: Local) {
   genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'initial', now: 1 })
   const context = control.currentWritableContext(1, 2)!
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
-  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { now: 3,
     entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}'
-  }, [], 3))
+  }))
   builder.buildPending('space', 1, 4)
   signer.signPending('space', 1, 5)
   return runtime.listSignedOperations('space')[0]!
@@ -581,10 +581,10 @@ function ownerRevival(source: Local) {
   }
   const context = control.currentWritableContext(1, 4)!
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
-  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { now: 5,
     entityType: 'article', entitySyncId: article.syncId, entityGeneration: article.generation + 1,
     mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}'
-  }, [], 5))
+  }))
   builder.buildPending('space', 1, 6)
   signer.signPending('space', 1, 7)
   const op = runtime.listSignedOperations('space')[0]!

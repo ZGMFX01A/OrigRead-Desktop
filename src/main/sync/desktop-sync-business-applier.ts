@@ -105,7 +105,7 @@ export class DesktopSyncBusinessApplier implements SyncApplyHandler {
   private alias(op: SyncOperationRecord): void {
     if (op.operationType !== 'UPSERT') throw new SyncApplyDeferredError('alias_edge only supports UPSERT')
     const edge = payloadObject(JSON.parse(op.payloadJson), 'alias_edge') as unknown as SyncAliasEdgePayloadV1
-    this.aliases.applyEdge(op.syncSpaceId, edge, op.operationId)
+    this.aliases.applyEdge(op.syncSpaceId, edge, { sourceOperationId: op.operationId })
   }
 
   /** 同一撤销批次只使用事务内固定的实际来源，不按接收顺序逐条复活其他撤销效果。 */

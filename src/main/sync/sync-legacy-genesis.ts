@@ -14,7 +14,7 @@ export function legacyBaselines(encoded: string): string[] {
 
 /** 远端签名分片需要完整保留，但只有本机真实捕获或同根回执中的域才能作为已观察知识。 */
 export function* legacyGenesisObservations(database: DatabaseSync, space: string) {
-  const rows = database.prepare(`SELECT s.replication_lane_id,s.genesis_coverage_json
+  const rows = database.prepare(`SELECT s.snapshot_bundle_id,s.replication_lane_id,s.genesis_coverage_json
     FROM sync_snapshot_shard s JOIN sync_snapshot_bundle b
       ON b.sync_space_id=s.sync_space_id AND b.snapshot_bundle_id=s.snapshot_bundle_id
     WHERE b.sync_space_id=? AND (
@@ -28,7 +28,7 @@ export function* legacyGenesisObservations(database: DatabaseSync, space: string
           AND s.replication_lane_id IN (SELECT value FROM json_each(c.recovery_state_json,'$.installedLanes'))))`).iterate(space)
   for (const row of rows) {
     for (const baseline of legacyBaselines(String(row.genesis_coverage_json))) {
-      yield { replication_lane_id: row.replication_lane_id, baseline }
+      yield { snapshot_bundle_id: row.snapshot_bundle_id, replication_lane_id: row.replication_lane_id, baseline }
     }
   }
 }

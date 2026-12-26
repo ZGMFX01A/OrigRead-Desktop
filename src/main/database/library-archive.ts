@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import { rememberEvictedParents, type EvictedArticle } from '../sync/sync-evicted-article-parent'
 
 import type { LibraryRepository } from './library-repository'
 import { ARTICLE_ID_QUERY_CHUNK_SIZE } from './library-rows'
@@ -7,8 +8,37 @@ import { ARTICLE_ID_QUERY_CHUNK_SIZE } from './library-rows'
 export class SqliteLibraryArchive {
   constructor(private readonly database: DatabaseSync, private readonly library: LibraryRepository) {}
 
+  /** 仅本地清理，不为非收藏文章生成全局删除。 */
   deleteNonStarredArticlesForAccount(accountId: number): void {
-    this.database.prepare('DELETE FROM articles WHERE account_id = ? AND is_starred = 0').run(accountId)
+    this.evict(accountId, { condition: 'is_starred=0', args: [] })
+  }
+
+  /** 清空来源缓存保留原有收藏开关，并在同一事务内保存驱逐见证。 */
+  deleteArticlesByFeed(feedId: string, includeStarred: boolean, accountId: number): void {
+    const condition = includeStarred ? 'feed_id=?' : 'feed_id=? AND is_starred=0'
+    this.evict(accountId, { condition, args: [feedId] })
+  }
+
+  /** 抓取淘汰的文章只处理本次实际删除的行，避免按旧 ID 一条条扫描。 */
+  removeObsolete(accountId: number, ids: readonly string[]): void {
+    if (!ids.length) return
+    this.evict(accountId, { condition: 'id IN (SELECT value FROM json_each(?)) AND is_starred=0', args: [JSON.stringify(ids)] })
+  }
+
+  /** DELETE RETURNING 只取本机已删除的身份；归档另外需要链接，普通清理不读正文和链接。 */
+  private evict(accountId: number, scope: { condition: string; args: SQLInputValue[] }, archiveAt?: number): number {
+    return this.library.transaction(() => {
+      const binding = this.database.prepare('SELECT sync_space_id FROM sync_local_space_binding WHERE local_account_id=?')
+        .get(accountId)
+      const sql = `DELETE FROM articles WHERE account_id=? AND ${scope.condition}`
+      if (!binding && archiveAt == null) return Number(this.database.prepare(sql).run(accountId, ...scope.args).changes)
+      const url = archiveAt == null ? 'NULL AS url' : 'url'
+      const rows = this.database.prepare(`${sql} RETURNING id,feed_id,${url}`)
+        .all(accountId, ...scope.args) as unknown as EvictedArticle[]
+      if (binding) rememberEvictedParents(this.database, String(binding.sync_space_id), rows)
+      if (archiveAt != null && rows.length) this.retainArchive(rows, archiveAt)
+      return rows.length
+    })
   }
 
   isArchivedLink(feedId:string,link:string|null|undefined):boolean {
@@ -32,31 +62,29 @@ export class SqliteLibraryArchive {
     return archived
   }
 
-  archiveExpiredArticlesForAccount(accountId:number,keepArchivedMillis:number,now=Date.now()):number {
-    if(keepArchivedMillis<=0)return 0
-    const cutoff=now-keepArchivedMillis
-    const rows=this.database.prepare(`
-      SELECT id,feed_id,url FROM articles
-      WHERE account_id=? AND COALESCE(published_at,created_at)<? AND is_unread=0 AND is_starred=0
-    `).all(accountId,cutoff) as unknown as Array<{id:string;feed_id:string;url:string|null}>
-    if(rows.length===0)return 0
-    const insert=this.database.prepare(`
+  /** 过期已读文章移入本机归档；仍未读或已收藏的行不参与清理。 */
+  archiveExpiredArticlesForAccount(accountId: number, keepArchivedMillis: number, now = Date.now()): number {
+    if (keepArchivedMillis <= 0) return 0
+    return this.evict(accountId, {
+      condition: 'COALESCE(published_at,created_at)<? AND is_unread=0 AND is_starred=0',
+      args: [now - keepArchivedMillis]
+    }, now)
+  }
+
+  /** 同时记住稳定主键和可选链接，防止已归档内容随后又被抓取。 */
+  private retainArchive(rows: readonly EvictedArticle[], now: number): void {
+    const insert = this.database.prepare(`
       INSERT INTO archived_articles(feed_id,link,archived_at) VALUES(?,?,?)
       ON CONFLICT(feed_id,link) DO UPDATE SET archived_at=excluded.archived_at
     `)
-    const remove=this.database.prepare('DELETE FROM articles WHERE account_id=? AND id=?')
-    const insertIdentity=this.database.prepare(`
+    const insertIdentity = this.database.prepare(`
       INSERT INTO archived_article_ids(feed_id,article_id,archived_at) VALUES(?,?,?)
       ON CONFLICT(feed_id,article_id) DO UPDATE SET archived_at=excluded.archived_at
     `)
-    this.library.transaction(() => {
-      for(const row of rows){
-        if(row.url)insert.run(row.feed_id,row.url,now)
-        insertIdentity.run(row.feed_id,row.id,now)
-        remove.run(accountId,row.id)
-      }
-    })
-    return rows.length
+    for (const row of rows) {
+      if (row.url) insert.run(row.feed_id, row.url, now)
+      insertIdentity.run(row.feed_id, row.id, now)
+    }
   }
 
   /** 无链接文章按稳定 ID 查询归档墓碑，仍分批处理完整候选集合。 */

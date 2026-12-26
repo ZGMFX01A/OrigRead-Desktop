@@ -9,7 +9,7 @@ import { AccountRepository } from '../accounts/account-repository'
 import { MemorySecretStore } from '../security/secret-store'
 import { CURRENT_SCHEMA_VERSION, DEFAULT_GROUP_ID } from './migrations'
 import { ORIGREAD_DESKTOP_RELEASE_FEED_URL } from '../../shared/origread-release'
-import type { LibrarySyncMutationCapture } from '../sync/library-sync-mutation-capture'
+import { libraryMutationFixture } from '../../../tests/helpers/library-mutation-fixture'
 import { RssHubSettingsRepository } from '../sources/rsshub/rsshub-settings-repository'
 
 const tempDirectories: string[] = []
@@ -59,19 +59,11 @@ describe('LibraryRepository', () => {
   it('captures RSSHub descriptor provenance and retains local route metadata when sync reapplies the same source', () => {
     const database = new DesktopDatabase(':memory:')
     try {
-      const captured: Array<[string | null, string | null]> = []
-      const syncMutations = {
-        captureRssHubSubscriptionSourceMutation<T>(
-          _accountId: number, _feedId: string, readState: () => string | null,
-          _replaceState: (state: string | null) => unknown, mutate: () => T
-        ): T {
-          const before = readState()
-          const result = mutate()
-          captured.push([before, readState()])
-          return result
-        }
-      } as LibrarySyncMutationCapture
-      const repository = new LibraryRepository(database.connection, syncMutations)
+      const root = mkdtempSync(join(tmpdir(), 'origread-descriptor-'))
+      tempDirectories.push(root)
+      const { library: repository, coordinator, runtime } = libraryMutationFixture(database, root)
+      coordinator.prepareSpace(1, 'descriptor')
+      coordinator.markActive(1)
       const feed = createFeed()
       const descriptor = {
         originalInput: 'rsshub://github/issue/example/repo',
@@ -79,7 +71,12 @@ describe('LibraryRepository', () => {
         lastResolvedInstance: 'https://hub.example', lastResolvedUrl: 'https://hub.example/github/issue/example/repo'
       }
       repository.upsertRssHubFeedWithArticles(feed, [], descriptor)
-      expect(captured).toEqual([[null, descriptor.originalInput]])
+      const sources = runtime.listPendingOutbox('descriptor').filter(row => row.entityType === 'rsshub_subscription_source')
+      expect(sources).toHaveLength(1)
+      const payload = JSON.parse(sources[0]!.payloadJson)
+      expect(payload.fields.source).toEqual({
+        feedSyncId: expect.any(String), feedGeneration: 0, sourceUrl: descriptor.originalInput
+      })
       repository.replaceRssHubSourceUrlFromSync(feed.id, descriptor.originalInput)
       expect(repository.getRssHubDescriptor(feed.id)).toEqual(descriptor)
       repository.replaceRssHubSourceUrlFromSync(feed.id, 'rsshub://other/route')
@@ -101,17 +98,14 @@ describe('LibraryRepository', () => {
         lastResolvedInstance: 'https://old.example', lastResolvedUrl: 'https://old.example/old/route'
       }
       repository.setRssHubDescriptor(feed.id, descriptor)
-      const failingRepository = new LibraryRepository(database.connection, {
-        captureRssHubSubscriptionSourceMutation<T>(
-          _accountId: number, _feedId: string, readState: () => string | null,
-          replaceState: (state: string | null) => unknown, mutate: () => T
-        ): T {
-          const before = readState()
-          mutate()
-          replaceState(before)
-          throw new Error('Outbox write failed')
-        }
-      } as LibrarySyncMutationCapture)
+      const root = mkdtempSync(join(tmpdir(), 'origread-descriptor-rollback-'))
+      tempDirectories.push(root)
+      const { library: failingRepository, coordinator, capture } = libraryMutationFixture(database, root)
+      coordinator.prepareSpace(1, 'descriptor')
+      coordinator.markActive(1)
+      capture.library.bootstrapCurrentLibraryState(1)
+      database.connection.exec(`CREATE TRIGGER fail_source BEFORE INSERT ON sync_outbox
+        WHEN NEW.entity_type='rsshub_subscription_source' BEGIN SELECT RAISE(ABORT,'Outbox write failed'); END`)
       expect(() => failingRepository.setRssHubDescriptor(feed.id, {
         ...descriptor, originalInput: 'rsshub://new/route', routePath: '/new/route'
       })).toThrow('Outbox write failed')

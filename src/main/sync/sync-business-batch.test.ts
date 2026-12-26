@@ -4,6 +4,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it, vi } from 'vitest'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
+import { libraryMutationFixture } from '../../../tests/helpers/library-mutation-fixture'
+import { JsonRuleRepository } from '../sources/json/json-rule-repository'
+import { WebsiteRuleRepository } from '../sources/website/website-rule-repository'
+import { DesktopExternalConfigReconciler } from './desktop-external-config-reconciler'
 import { applyMigrations } from '../database/migrations'
 import { ArticleFilterRepository } from '../filter/article-filter-repository'
 import { SqliteConfigDocument } from '../sources/config-document'
@@ -84,7 +88,7 @@ function fixture() {
     db.close()
     rmSync(directory, { recursive: true, force: true })
   }
-  return { db, state, files, filters, preferences, coordinator, apply, close }
+  return { db, state, files, directory, filters, preferences, coordinator, apply, close }
 }
 
 /** 代表双方正式捕获的十二字段增量，包含可空字段和正文摘要。 */
@@ -437,6 +441,83 @@ it.each(['remote-feed', 'alias-feed'])('deletes only one configuration register 
     apply(remove(survivor))
     expect(preferences.getUserSyncState('feed')).toBeNull()
   } finally { close() }
+})
+
+/** 两个已有独立偏好的真实来源在建边后收到 A 的删除，B 是当前唯一的逻辑配置。 */
+function preferencePair(local: ReturnType<typeof fixture>) {
+  const { db, directory, apply, preferences } = local
+  db.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('second',1,'1$origread_app_default_group','Second','https://example.com/second','rss',1,1)`)
+  db.prepare(`INSERT INTO sync_identity_mapping(sync_space_id,entity_type,local_id,sync_id,generation,created_at,updated_at)
+    VALUES('space','feed','second','alias-feed',?,1,1)`).run(GENERATION)
+  const { coordinator, runtime, capture } = libraryMutationFixture({ connection: db }, directory)
+  coordinator.prepareSpace(1, 'space')
+  coordinator.markActive(1)
+  capture.library.bootstrapCurrentLibraryState(1)
+  preferences.restoreRawState(JSON.stringify({ items: [{ feedId: 'feed', lastScore: 4 }, { feedId: 'second', lastScore: 7 }] }))
+  const reconciler = new DesktopExternalConfigReconciler(runtime, capture.config, {
+    preferences, website: new WebsiteRuleRepository(join(directory, 'website.json')),
+    json: new JsonRuleRepository(join(directory, 'json.json'))
+  })
+  const type = 'website_parse_preference' as const
+  const change = (id: string, deleted: boolean) => operation(deleted ? 2 : 1,
+    deleted ? {} : { preference: { feedSyncId: id, feedGeneration: GENERATION, preferredRuleId: id } },
+    { replicationLaneId: 'CONFIG', entityType: type, entitySyncId: configRuleSyncId(type, id),
+      actorIncarnationId: id, operationType: deleted ? 'GLOBAL_DELETE' : 'UPSERT' })
+  apply(change('remote-feed', false))
+  apply(change('alias-feed', false))
+  apply(operation(1, { targetEntityType: 'feed', leftSyncId: 'remote-feed', rightSyncId: 'alias-feed',
+    leftGeneration: GENERATION, rightGeneration: GENERATION }, { entityType: 'alias_edge', replicationLaneId: 'CORE_META' }))
+  apply(change('remote-feed', true))
+  const pending = () => runtime.listPendingOutbox('space').filter(row => row.entityType === type)
+  return { capture, reconciler, type, change, pending }
+}
+
+it('projects sequential preference deletes to both actual alias feeds without re-signing stale device state', () => {
+  const local = fixture()
+  const { apply, preferences, close } = local
+  try {
+    const { reconciler, change, pending } = preferencePair(local)
+    expect(preferences.getUserSyncState('feed')?.preferredRuleId).toBe('alias-feed')
+    expect(preferences.getUserSyncState('second')?.preferredRuleId).toBe('alias-feed')
+    expect(reconciler.reconcile('space')).toBe(0)
+    apply(change('alias-feed', true))
+    expect(preferences.getUserSyncState('feed')).toBeNull()
+    expect(preferences.getUserSyncState('second')).toBeNull()
+    expect(preferences.get('feed')?.lastScore).toBe(4)
+    expect(preferences.get('second')?.lastScore).toBe(7)
+    expect(reconciler.reconcile('space')).toBe(0)
+    expect(pending()).toHaveLength(0)
+  } finally { close() }
+})
+
+it.each(['edited', null])('projects the explicit B preference %s once and never revives A during reconciliation', rule => {
+  const local = fixture()
+  const { preferences, close } = local
+  try {
+    const { capture, reconciler, type, pending } = preferencePair(local)
+    expect(reconciler.reconcile('space')).toBe(0)
+    const source = { type, store: preferences, feedIds: new Set(['second']) } as const
+    capture.config.capture(1, source, () => preferences.setPreferredRule('second', rule))
+    for (const id of ['feed', 'second']) expect(preferences.getUserSyncState(id)?.preferredRuleId ?? null).toBe(rule)
+    expect(preferences.get('feed')?.lastScore).toBe(4)
+    expect(preferences.get('second')?.lastScore).toBe(7)
+    expect(reconciler.reconcile('space')).toBe(0)
+    expect(pending()).toMatchObject([{ entitySyncId: configRuleSyncId(type, 'alias-feed'),
+      entityGeneration: 0, mutationType: rule ? 'UPSERT' : 'GLOBAL_DELETE' }])
+  } finally { close() }
+})
+
+it('still captures a genuine external edit to the deleted preference on A', () => {
+  const local = fixture()
+  try {
+    const { reconciler, type, pending } = preferencePair(local)
+    local.preferences.setPreferredRule('feed', 'external')
+    expect(reconciler.reconcile('space')).toBe(1)
+    expect(pending()).toMatchObject([{ entitySyncId: configRuleSyncId(type, 'remote-feed'),
+      entityGeneration: 1, mutationType: 'UPSERT' }])
+    expect(JSON.parse(pending()[0]!.payloadJson).fields.preference.preferredRuleId).toBe('external')
+  } finally { local.close() }
 })
 
 it('unpacks a wrapped relation identically for apply, signature evidence and retained history', () => {

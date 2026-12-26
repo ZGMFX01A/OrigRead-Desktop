@@ -100,8 +100,8 @@ describe('R10 SYNC-1 runtime foundation', () => {
         payloadJson: JSON.stringify({ field: 'isUnread', value: false })
       }
 
-      const first = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', draft, [], 110))
-      const second = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', draft, [], 111))
+      const first = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { ...draft, now: 110 }))
+      const second = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', { ...draft, now: 111 }))
       expect([first.sequence, second.sequence]).toEqual([1, 2])
       expect(JSON.parse(first.causalContextJson)).toEqual({ schemaVersion: 1, lanes: [] })
       expect(JSON.parse(second.causalContextJson)).toEqual({
@@ -113,14 +113,14 @@ describe('R10 SYNC-1 runtime foundation', () => {
       })
 
       expect(() => runtime.transaction(() => {
-        allocator.allocate(context, 'ARTICLE_STATE', draft, [], 112)
+        allocator.allocate(context, 'ARTICLE_STATE', { ...draft, now: 112 })
         throw new Error('simulate business rollback')
       })).toThrow('simulate business rollback')
 
       expect(runtime.listPendingOutbox('space-runtime').map((row) => row.sequence)).toEqual([1, 2])
       const rotated = coordinator.currentWritableContext(1, 113)
       expect(rotated?.actorIncarnationId).not.toBe(context.actorIncarnationId)
-      const afterRotation = runtime.transaction(() => allocator.allocate(rotated!, 'ARTICLE_STATE', draft, [], 114))
+      const afterRotation = runtime.transaction(() => allocator.allocate(rotated!, 'ARTICLE_STATE', { ...draft, now: 114 }))
       expect(afterRotation.sequence).toBe(1)
     } finally {
       database.close()

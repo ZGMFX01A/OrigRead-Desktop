@@ -63,8 +63,8 @@ function rebuildAliases(deps: InstallDependencies, input: Baseline): void {
 function reconcileAliases(deps: InstallDependencies, input: Baseline, lane: string): void {
   const { snapshotBundleId, syncSpaceId, store, now } = input
   for (const { value } of store.records({ snapshotBundleId, lane, kind: 'ALIAS_EDGE' })) {
-    deps.aliases.reconcileDeleteWins(syncSpaceId, value.targetEntityType as SyncEntityType,
-      String(value.leftSyncId), Number(value.leftGeneration), now)
+    deps.aliases.reconcileDeleteWins(syncSpaceId, { entityType: value.targetEntityType as SyncEntityType,
+      syncId: String(value.leftSyncId), generation: Number(value.leftGeneration) }, now)
   }
 }
 

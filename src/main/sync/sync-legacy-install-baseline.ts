@@ -76,7 +76,7 @@ function restoreAliases(deps: InstallDependencies, input: LegacyInstall, causalM
     // 只翻译旧分片的反序列化错误，别名写入和删除联动仍由外层事务处理。
     throw new SnapshotCorruptedError('Failed to parse Alias Edge snapshot state: ' + (error instanceof Error ? error.message : String(error)))
   }
-  for (const edge of edges) deps.aliases.applyEdge(input.syncSpaceId, edge, null, input.now)
+  for (const edge of edges) deps.aliases.applyEdge(input.syncSpaceId, edge, { now: input.now })
 }
 
 /** 同一原始分片只做一次业务解码；授权校验不授予权限，别名投影不覆盖成员各自的寄存器。 */

@@ -1,3 +1,4 @@
+import { forgetAccountParents } from './sync-evicted-article-parent'
 import { legacyGenesisObservations } from './sync-legacy-genesis'
 import { EXPORTABLE_PAGED_HEAD, PAGED_HEAD_ORDER, PAGED_HEAD_ORIGIN } from './sync-paged-export-catalog'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
@@ -185,7 +186,9 @@ export class SyncRuntimeRepository {
     )
   }
 
+  /** 解绑前仍可按账户精确找到空间，一并回收其本机驱逐见证。 */
   deleteBinding(localAccountId: number): void {
+    forgetAccountParents(this.database, localAccountId)
     this.clearSpaceJoinBootstrap(localAccountId)
     this.database.prepare('DELETE FROM sync_local_space_binding WHERE local_account_id=?')
       .run(localAccountId)
@@ -266,12 +269,13 @@ export class SyncRuntimeRepository {
     `).run(retiredAt, actorIncarnationId)
   }
 
-  listWriterStates(syncSpaceId: string, actorIncarnationId: string): SyncLaneWriterStateRecord[] {
+  /** 批次冻结需要包含退休 Actor 的已提交序号；见证校验仍只读取指定 Actor。 */
+  listWriterStates(syncSpaceId: string, actorIncarnationId?: string): SyncLaneWriterStateRecord[] {
     const rows = this.database.prepare(`
       SELECT * FROM sync_lane_writer_state
-      WHERE sync_space_id=? AND actor_incarnation_id=?
+      WHERE sync_space_id=? AND (? IS NULL OR actor_incarnation_id=?)
       ORDER BY replication_lane_id ASC
-    `).all(syncSpaceId, actorIncarnationId) as unknown as Array<Record<string, unknown>>
+    `).all(syncSpaceId, actorIncarnationId ?? null, actorIncarnationId ?? null) as unknown as Array<Record<string, unknown>>
     return rows.map(toWriterState)
   }
 
@@ -465,9 +469,22 @@ export class SyncRuntimeRepository {
     yield* this.pagedGenesisObservations(space)
   }
 
+  /** 旧库父关系只从本机已观察过的文章域取证，不能读取下载中或其它空间的快照。 */
+  observedArticleBundles(space: string): { paged: string[]; legacy: string[] } {
+    const paged = new Set<string>()
+    const legacy = new Set<string>()
+    for (const row of this.pagedGenesisObservations(space)) {
+      if (row.replication_lane_id === 'ARTICLE_STATE') paged.add(String(row.snapshot_bundle_id))
+    }
+    for (const row of legacyGenesisObservations(this.database, space)) {
+      if (row.replication_lane_id === 'ARTICLE_STATE') legacy.add(String(row.snapshot_bundle_id))
+    }
+    return { paged: [...paged], legacy: [...legacy] }
+  }
+
   /** 目录可比分页对象活得更久。必须是原空间、原根的已发布页面，且已由本机切点或同根安装回执观察。 */
   private pagedGenesisObservations(space: string) {
-    return this.database.prepare(`SELECT r.replication_lane_id,
+    return this.database.prepare(`SELECT r.snapshot_bundle_id,r.replication_lane_id,
       json_extract(r.record_json,'$.value.genesisBaselineId') AS baseline
       FROM sync_snapshot_bundle b JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=b.snapshot_bundle_id
         AND p.sync_space_id=b.sync_space_id AND p.state='VERIFIED'

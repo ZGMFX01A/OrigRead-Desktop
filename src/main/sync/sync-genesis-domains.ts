@@ -85,11 +85,11 @@ function verifyAttachment(input: GenesisRows, manifest: { hash: string; totalByt
 
 /** 同时支持早期保存同步 ID 的筛选规则和现行本机 ID，不逐条访问映射库。 */
 function filterRules(input: GenesisRows, add: (type: string, id: string, fields: Record<string, unknown>) => void): void {
-  const feeds = new SyncIdentityRepository(input.database).listByType(input.cut.syncSpaceId, 'feed')
-  const byId = new Map(feeds.map(feed => [feed.localId, feed]))
-  const bySyncId = new Map(feeds.map(feed => [feed.syncId, feed]))
-  for (const rule of input.articleFilters.getAll()) {
-    const feed = rule.feedId ? byId.get(rule.feedId) ?? bySyncId.get(rule.feedId) : null
+  const rules = input.articleFilters.getAll()
+  const ids = rules.flatMap(rule => rule.feedId ? [rule.feedId] : [])
+  const feeds = new SyncIdentityRepository(input.database).filterFeeds(input.cut.syncSpaceId, ids)
+  for (const rule of rules) {
+    const feed = rule.feedId ? feeds.get(rule.feedId) : null
     if (rule.feedId && !feed) throw new Error('Filter rule ' + rule.id + ' references an unmapped feed ' + rule.feedId)
     add('filter_rule', rule.id, { keyword: rule.keyword, feedSyncId: feed?.syncId ?? null, feedGeneration: feed?.generation ?? null,
       feedName: rule.feedName, type: rule.type, enabled: rule.enabled })

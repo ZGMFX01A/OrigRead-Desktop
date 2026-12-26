@@ -20,7 +20,7 @@ export class SnapshotDeletions {
     }
     this.deps.state.recordTombstone(syncSpaceId, entityType, entitySyncId, generation,
       tombstone.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${entitySyncId}`, tombstone.deletedAt ?? now)
-    this.deps.aliases.reconcileDeleteWins(syncSpaceId, entityType, entitySyncId, generation, now)
+    this.deps.aliases.reconcileDeleteWins(syncSpaceId, { entityType, syncId: entitySyncId, generation }, now)
     if (history) {
       history.materializeTombstone({ syncSpaceId, entityType, entitySyncId, generation })
       return

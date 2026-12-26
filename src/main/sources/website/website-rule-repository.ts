@@ -18,6 +18,9 @@ export class WebsiteRuleRepository {
     this.document = configDocument(input)
   }
 
+  /** 旧文件工具可显式恢复原文；生产配置由当前 SQLite 事务回滚。 */
+  captureFileRollback(): (() => void) | undefined { return this.document.captureFileRollback?.() }
+
   exportRawState(): string | null { return this.document.read() }
 
   // 备份失败时恢复原始文档，不生成新一轮变更通知。
@@ -188,4 +191,3 @@ export class WebsiteRuleRepository {
     this.onChanged?.()
   }
 }
-

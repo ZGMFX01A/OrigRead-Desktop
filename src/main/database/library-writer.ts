@@ -15,17 +15,9 @@ export class SqliteLibraryWriter {
 
   /** 单条 SQLite 更新原子发布全文，行数交回调用方识别已删除的文章。 */
   setArticleFullContentForAccount(accountId: number, articleId: string, html: string | null): number {
-    // 正文与引用一同发布；本机清理只标识驱逐，不向其他设备发送删除。
-    if (html?.trim() && this.syncMutations) {
-      let changes = 0
-      this.syncMutations.captureArticleFullContent(accountId, articleId, html, () => {
-        changes = this.persistFullContent(accountId, articleId, html)
-      })
-      return changes
-    }
-    const changes = this.persistFullContent(accountId, articleId, html)
-    if (changes && html === null) this.syncMutations?.markArticleFullContentEvicted(accountId, articleId)
-    return changes
+    const mutate = () => this.persistFullContent(accountId, articleId, html)
+    if (!this.syncMutations) return mutate()
+    return this.syncMutations.articles.captureBody(accountId, { articleId, html }, mutate)
   }
 
   persistFullContent(accountId: number, articleId: string, html: string | null): number {
@@ -33,12 +25,6 @@ export class SqliteLibraryWriter {
       .prepare('UPDATE articles SET full_content_html = ?, updated_at = ? WHERE account_id = ? AND id = ?')
       .run(html, Date.now(), accountId, articleId)
     return Number(result.changes)
-  }
-
-  deleteArticlesByFeed(feedId: string, includeStarred = false, accountId = this.library.getCurrentAccountId()): void {
-    this.database
-      .prepare(`DELETE FROM articles WHERE feed_id = ? AND account_id = ?${includeStarred ? '' : ' AND is_starred = 0'}`)
-      .run(feedId, accountId)
   }
 
   upsertArticle(article: ArticleRecord): void {
@@ -88,15 +74,16 @@ export class SqliteLibraryWriter {
     )
   }
 
+  /** 只捕获本批写入的文章和父订阅，保留本地阅读状态。 */
   upsertArticlesPrepared(articles: ArticleRecord[]): void {
     if (articles.length === 0) return
     const statement = this.prepareArticleUpsert()
     const mutate = () => {
       for (const article of articles) this.runArticleUpsert(statement, article)
     }
-    if (!this.syncMutations?.captureLibraryMutation) return mutate()
+    if (!this.syncMutations) return mutate()
     const accountId = articles[0]!.accountId ?? this.library.getCurrentAccountId()
-    this.syncMutations.captureLibraryMutation(accountId, mutate, {
+    this.syncMutations.library.capture(accountId, mutate, {
       articleIds: articles.map(article => article.id),
       feedIds: [...new Set(articles.map(article => article.feedId))]
     })
@@ -106,6 +93,7 @@ export class SqliteLibraryWriter {
     this.setArticleUnreadForAccount(this.library.getCurrentAccountId(), articleId, unread)
   }
 
+  /** 按调用账户同步已读标志，不跟随窗口切换。 */
   setArticleUnreadForAccount(accountId:number, articleId:string, unread:boolean):void {
     const mutate = (): void => {
       this.database
@@ -113,16 +101,17 @@ export class SqliteLibraryWriter {
         .run(toSqlBoolean(unread), accountId, articleId)
     }
     if (this.syncMutations) {
-      this.syncMutations.captureArticleField(accountId, [articleId], 'isUnread', unread, mutate)
+      this.syncMutations.articles.captureField(accountId, { articleIds: [articleId], field: 'isUnread', value: unread }, mutate)
     } else {
       mutate()
     }
   }
 
+  /** 批量阅读操作仅为变化的文章写出站记录。 */
   setArticleUnreadBatchForAccount(accountId:number, articleIds:string[], unread:boolean):void {
     const mutate = (): void => this.updateArticleBooleanBatch(accountId, articleIds, { column: 'is_unread', value: unread })
     if (this.syncMutations) {
-      this.syncMutations.captureArticleField(accountId, articleIds, 'isUnread', unread, mutate)
+      this.syncMutations.articles.captureField(accountId, { articleIds, field: 'isUnread', value: unread }, mutate)
     } else {
       mutate()
     }
@@ -132,6 +121,7 @@ export class SqliteLibraryWriter {
     this.setArticleStarredForAccount(this.library.getCurrentAccountId(), articleId, starred)
   }
 
+  /** 收藏和字段操作在同一事务中提交。 */
   setArticleStarredForAccount(accountId:number, articleId:string, starred:boolean):void {
     const mutate = (): void => {
       this.database
@@ -139,28 +129,30 @@ export class SqliteLibraryWriter {
         .run(toSqlBoolean(starred), accountId, articleId)
     }
     if (this.syncMutations) {
-      this.syncMutations.captureArticleField(accountId, [articleId], 'isStarred', starred, mutate)
+      this.syncMutations.articles.captureField(accountId, { articleIds: [articleId], field: 'isStarred', value: starred }, mutate)
     } else {
       mutate()
     }
   }
 
+  /** 批量收藏在同一事务内按文章分配版本。 */
   setArticleStarredBatchForAccount(accountId:number, articleIds:string[], starred:boolean):void {
     const mutate = (): void => this.updateArticleBooleanBatch(accountId, articleIds, { column: 'is_starred', value: starred })
     if (this.syncMutations) {
-      this.syncMutations.captureArticleField(accountId, articleIds, 'isStarred', starred, mutate)
+      this.syncMutations.articles.captureField(accountId, { articleIds, field: 'isStarred', value: starred }, mutate)
     } else {
       mutate()
     }
   }
 
+  /** 稍后读状态与本地更新时间同时落库。 */
   setArticleReadLater(articleId: string, readLater: boolean): void {
     const accountId = this.library.getCurrentAccountId()
     const mutate = (): void => {
       this.database.prepare('UPDATE articles SET is_read_later=?,updated_at=? WHERE account_id=? AND id=?')
         .run(toSqlBoolean(readLater), Date.now(), accountId, articleId)
     }
-    if (this.syncMutations) this.syncMutations.captureArticleField(accountId, [articleId], 'isReadLater', readLater, mutate)
+    if (this.syncMutations) this.syncMutations.articles.captureField(accountId, { articleIds: [articleId], field: 'isReadLater', value: readLater }, mutate)
     else mutate()
   }
 

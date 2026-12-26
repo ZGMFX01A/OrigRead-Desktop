@@ -12,8 +12,15 @@ import { projectCurrentFeedConfig } from './sync-paged-feed-config'
 import type { SyncStateRepository } from './sync-state-repository'
 
 type Type = 'website_parse_preference' | 'rsshub_subscription_source'
+interface FeedScope {
+  readonly space: string
+  readonly id: string
+  readonly localId: string
+  readonly generation: number | null
+  readonly pending?: { op: SyncOperationRecord; incoming: unknown }
+}
 export interface FeedConfigStores {
-  readonly preferences?: Pick<WebsiteParsePreferenceRepository, 'getUserSyncState' | 'applyUserSyncState' | 'delete'>
+  readonly preferences?: Pick<WebsiteParsePreferenceRepository, 'getUserSyncState' | 'applyUserSyncStates' | 'delete'>
   readonly library: Pick<LibraryRepository, 'replaceRssHubSourceUrlFromSync' | 'getRssHubSourceUrl'>
 }
 interface Dependencies extends FeedConfigStores {
@@ -45,8 +52,7 @@ export class FeedConfigProjection {
     const parent = identity.parent({ space }, 'feed', { id, generation })
     if (!parent) return
     this.config.bind(op, target, id)
-    const projected = generation == null ? raw : this.project(type, raw, { space, id, generation, pending: { op, incoming } })
-    this.publish(type, parent.localId, projected)
+    this.project(type, raw, { space, id, generation, localId: parent.localId, pending: { op, incoming } })
   }
 
   /** 删除的是一条逻辑配置；物理槽位仍由当前父代次中未删除的成员共同决定。 */
@@ -61,15 +67,16 @@ export class FeedConfigProjection {
     const feed = identity.parent({ space }, 'feed', { id, generation })
     if (!feed) return
     const absent = { feedSyncId: id, feedGeneration: generation, __syncAbsent: true }
-    this.publish(type, feed.localId, this.project(type, absent, { space, id, generation }))
+    this.project(type, absent, { space, id, generation, localId: feed.localId })
   }
 
-  /** 无别名时本次寄存器已经裁决全部来源，不再重新读取同一日志与候选。 */
-  private project(type: Type, parent: Changes, ref: { space: string; id: string; generation: number; pending?: { op: SyncOperationRecord; incoming: unknown } }): Changes {
+  /** 配置寄存器各自保留身份；本次胜者（含缺席）必须覆盖同代组件的全部现存物理行。 */
+  private project(type: Type, parent: Changes, ref: FeedScope): void {
     const { database, state, identity } = this.deps
-    const members = identity.aliases.componentMembers(ref.space, 'feed', ref.id, ref.generation)
-    if (members.size === 1 && members.has(ref.id)) return parent
-    return projectCurrentFeedConfig({ database, state, space: ref.space, type, parent, members, pending: ref.pending })
+    const projection = projectFeedAliases({ database, state, aliases: identity.aliases }, type,
+      { ...ref, parent, account: () => identity.account(ref.space) })
+    if (projection) this.publish(type, projection.feedIds, projection.winner)
+    else this.publish(type, [ref.localId], parent)
   }
 
   /** 同步缺省是显式删除，不能用空 URL 代替，也不能从站点自动解析结果推断用户偏好。 */
@@ -108,23 +115,57 @@ export class FeedConfigProjection {
     if (typeof raw.feedSyncId !== 'string' || !raw.feedSyncId) throw new Error('REBASE_UNSAFE: missing feedSyncId')
     const generation = parentGeneration(raw.feedGeneration, 'feedGeneration')
     const parent = this.deps.identity.parent({ space: current.syncSpaceId }, 'feed', { id: raw.feedSyncId, generation })
-    if (parent) this.publish(type, parent.localId, raw)
+    if (parent) this.publish(type, [parent.localId], raw)
   }
 
   /** 只走原有免 Outbox 回声的写入口，RSSHub URL 变化同时清除旧实例路由。 */
-  private publish(type: Type, feedId: string, raw: Changes): void {
+  private publish(type: Type, feedIds: readonly string[], raw: Changes): void {
     const absent = raw.__syncAbsent === true
     if (type === 'website_parse_preference') {
       if (!this.deps.preferences) throw new Error('REBASE_UNSAFE: website parse preference repository unavailable')
-      this.deps.preferences.applyUserSyncState(feedId, absent ? null : {
-        dynamicRenderingEnabled: raw.dynamicRenderingEnabled === true,
-        preferredRuleId: typeof raw.preferredRuleId === 'string' ? raw.preferredRuleId : null,
-        preferredRuleName: typeof raw.preferredRuleName === 'string' ? raw.preferredRuleName : null
-      })
+      const state = preferenceState(raw)
+      // 一次写入用户三列，不覆盖每条本机来源不同的自动检测缓存。
+      this.deps.preferences.applyUserSyncStates(new Map(feedIds.map(feedId => [feedId, state] as const)))
       return
     }
     const url = typeof raw.sourceUrl === 'string' ? raw.sourceUrl.trim() : ''
     if (!absent && !url) throw new SyncApplyDeferredError('Winning RSSHub source has no sourceUrl')
-    this.deps.library.replaceRssHubSourceUrlFromSync(feedId, absent ? null : url)
+    for (const feedId of feedIds) this.deps.library.replaceRssHubSourceUrlFromSync(feedId, absent ? null : url)
   }
+}
+
+/** 只投影用户显式配置的字段，稀疏偏好按仓库缺省定义补齐。 */
+export function preferenceState(raw: Changes) {
+  if (raw.__syncAbsent === true) return null
+  return {
+    dynamicRenderingEnabled: raw.dynamicRenderingEnabled === true,
+    preferredRuleId: typeof raw.preferredRuleId === 'string' ? raw.preferredRuleId : null,
+    preferredRuleName: typeof raw.preferredRuleName === 'string' ? raw.preferredRuleName : null
+  }
+}
+
+interface ProjectionSource {
+  readonly database: DatabaseSync
+  readonly state: SyncStateRepository
+  readonly aliases: Pick<BusinessIdentity['aliases'], 'componentMembers'>
+}
+
+/** 本机写出和入站回放共用同一套候选裁决。没有同代别名时调用方只需维护原行。 */
+export function projectFeedAliases(source: ProjectionSource, type: Type,
+  ref: Omit<FeedScope, 'localId'> & { parent: Changes; account: () => number }) {
+  const { database, state, aliases } = source
+  const { space, id, generation, parent, pending } = ref
+  if (generation == null) return null
+  const members = aliases.componentMembers(space, 'feed', id, generation)
+  if (members.size === 1) return null
+  // 未物化的别名可参与裁决，但不能为其他账户、已删除或新代次的来源创建偏好。
+  const rows = database.prepare(`SELECT m.local_id FROM json_each(?) member
+    CROSS JOIN sync_identity_mapping m ON m.sync_id=member.value
+    JOIN feeds f ON f.id=m.local_id AND f.account_id=?
+    WHERE m.sync_space_id=? AND m.entity_type='feed' AND m.generation=?
+      AND NOT EXISTS(SELECT 1 FROM sync_entity_tombstone t WHERE t.sync_space_id=m.sync_space_id
+        AND t.entity_type='feed' AND t.entity_sync_id=m.sync_id AND t.generation>=m.generation)
+    ORDER BY m.local_id`).all(JSON.stringify([...members]), ref.account(), space, generation)
+  const winner = projectCurrentFeedConfig({ database, state, space, type, parent, members, pending })
+  return { feedIds: rows.map(row => String(row.local_id)), winner }
 }

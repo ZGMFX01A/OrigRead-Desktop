@@ -1,3 +1,4 @@
+import { EVICTED_PARENT_PREFIX } from './sync-evicted-article-parent'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import { fieldVersionStatements } from './sync-field-version-statements'
 import { acceptedPrefix, contiguousPrefix } from './sync-coverage-progress'
@@ -476,6 +477,7 @@ export class SyncStateRepository {
     return row ? toFieldVersion(row) : null
   }
 
+  /** 新的父字段和候选证据提交后，本代文章不再需要独立驱逐见证。 */
   upsertFieldVersion(value: SyncFieldVersionRecord): void {
     this.retainFieldCandidate(value)
     this.fieldStatements.upsert.run(
@@ -491,6 +493,14 @@ export class SyncStateRepository {
       value.logicalClock ?? null,
       value.updatedAt
     )
+    if (value.entityType === 'article' && value.fieldId === 'feedSyncId') {
+      this.forgetArticleParent(value.syncSpaceId, value.entitySyncId, value.entityGeneration)
+    }
+  }
+
+  /** 本机已观察真实父字段或全局删除，使用复用的主键语句精确回收原代次见证。 */
+  forgetArticleParent(space: string, article: string, generation: number): void {
+    this.fieldStatements.forgetParent.run(EVICTED_PARENT_PREFIX, space, article, generation)
   }
 
   /** 只查找同空间、同代、同字段、同 token 且原操作 ID 和旧值都一致的历史转换。 */

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncMutationType, SyncOperationRecord, SyncReplicationLane } from '../../shared/sync-runtime'
 import { fieldJson, mutationFields, payloadObject, type Changes } from './sync-business-payload'
-import { expandFeedFields } from './sync-signed-fields'
+import { expandFeedFields, sameRelationOrigin } from './sync-signed-fields'
 import { liveMembers, memberStatement } from './sync-business-components'
 import { resolveMaximalField } from './sync-paged-field-resolver'
 import { SyncFieldCausalIndex } from './sync-field-causal-index'
@@ -187,6 +187,20 @@ export class BusinessHistory {
       if (candidates.size) result.set(field, select(candidates, field, evidence))
     }
     return result
+  }
+
+  /** 删除前按真实同代组件选中来源，再从同一身份、同一操作或 Genesis 取代次，不能独立选两个胜者。 */
+  articleParent(entity: Subject, members: readonly string[]): { id: Version; generation?: Version } | undefined {
+    const ids: Candidates = new Map()
+    const generations: Candidates = new Map()
+    const combined: History = new Map([['feedSyncId', ids], ['feedGeneration', generations]])
+    const excluded = new Set<string>()
+    for (const entitySyncId of members) this.collect({ ...entity, entitySyncId }, combined, excluded)
+    if (!ids.size) return
+    const id = resolveCapturedField(ids, 'feedSyncId')
+    const generation = [...generations.values()].find(candidate => candidate.entitySyncId === id.entitySyncId
+      && sameRelationOrigin(candidate.versionToken, id.versionToken))
+    return { id, generation }
   }
 
   /** 目标身份的局部胜者可能已被另一个成员覆盖，延迟回填只看真实组件胜者。 */

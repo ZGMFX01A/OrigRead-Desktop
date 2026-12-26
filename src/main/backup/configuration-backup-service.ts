@@ -31,6 +31,7 @@ import type { McpRemoteRepository } from '../mcp/mcp-remote-repository'
 import type { McpLocalRepository } from '../mcp/mcp-local-repository'
 import type { SecretStore } from '../security/secret-store'
 import type { LibrarySyncMutationCapture } from '../sync/library-sync-mutation-capture'
+import type { ConfigSource } from '../sync/sync-config-mutations'
 import { exportJsonSubscriptionBackup, validateJsonSubscriptionBackup, restoreJsonSubscriptionBackup } from './json-subscription-backup'
 import { buildGroupPathMap, escapeGroupSegment, validateDesktopGroupHierarchyBackup } from './desktop-group-hierarchy-backup'
 import type { LlmCustomizationSettings } from '../../shared/llm-customization'
@@ -149,11 +150,10 @@ export class ConfigurationBackupService {
     return this.applyValidatedBackup(backup,secrets)
   }
 
+  /** 在原备份事务内按依赖顺序恢复订阅、用户配置及本机密钥。 */
   private applyValidatedBackup(backup:ConfigurationBackup,secrets:ConfigurationBackupSecrets|null):ConfigurationRestoreResult{
     const accountId=this.library.getCurrentAccountId()
-    // restoreSubscriptions() writes through LibraryRepository.upsertGroup/upsertFeed.
-    // Those repository methods already capture each Library mutation into the Sync Outbox.
-    // Wrapping the whole restore again would double-capture the same Group/Feed changes.
+    // 分组和订阅由 LibraryRepository 分别捕获，不能再包裹一次整库捕获。
     const edition=this.validateEditionBackup(backup.editionConfiguration,secrets?.editionSecrets)
     const currentAccountFeedIds=new Set(this.library.listFeeds().map(feed=>feed.id))
     const {feedIdMap,groupsAdded,feedsAdded,feedsUpdated}=this.restoreSubscriptions(backup)
@@ -163,70 +163,36 @@ export class ConfigurationBackupService {
     }else{
       this.desktopSettings.update({syncIntervalMinutes:normalizeDesktopSyncInterval(backup.accountSettings.syncIntervalMinutes),syncOnStart:backup.accountSettings.syncOnStart})
     }
-    const restoreWebsiteRules=()=>this.websiteRules.restoreBackup(JSON.stringify(backup.websiteRules))
-    const restoreJsonRules=()=>this.jsonRules.restoreBackup(JSON.stringify(backup.jsonRules))
-    const restoreFilterRules=()=>this.articleFilters.restoreBackup(JSON.stringify(backup.articleFilters),feedIdMap,currentAccountFeedIds)
-    if(this.syncMutations?.captureWebsiteRulesMutation){
-      this.syncMutations.captureWebsiteRulesMutation(
-        accountId,
-        ()=>this.websiteRules.listSyncRules(),
-        (rules)=>this.websiteRules.replaceSyncRules(rules),
-        restoreWebsiteRules
-      )
-    }else restoreWebsiteRules()
-    if(this.syncMutations?.captureJsonRulesMutation){
-      this.syncMutations.captureJsonRulesMutation(
-        accountId,
-        ()=>this.jsonRules.listSyncRules(),
-        (rules)=>this.jsonRules.replaceSyncRules(rules),
-        restoreJsonRules
-      )
-    }else restoreJsonRules()
-    if(!this.accounts||this.accounts.current()?.type==='local')restoreJsonSubscriptionBackup(backup,this.library,feedIdMap)
-    const filterRulesRestored=this.syncMutations?.captureFilterRulesMutation
-      ?this.syncMutations.captureFilterRulesMutation(
-        accountId,
-        ()=>this.articleFilters.getAll(),
-        (rules)=>this.articleFilters.replaceRules(rules),
-        restoreFilterRules
-      )
-      :restoreFilterRules()
-    const websitePreferencesJson=JSON.stringify(backup.websiteParsePreferences)
-    const websitePreferenceFeedIds=this.websitePreferences.mappedBackupFeedIds(
-      websitePreferencesJson,
-      feedIdMap
-    )
-    const restoreWebsitePreferences=()=>this.websitePreferences.restoreBackup(
-      websitePreferencesJson,
-      feedIdMap
-    )
-    if(this.syncMutations?.captureWebsiteParsePreferencesMutation){
-      this.syncMutations.captureWebsiteParsePreferencesMutation(
-        accountId,
-        websitePreferenceFeedIds,
-        ()=>new Map(
-          [...websitePreferenceFeedIds].map((feedId)=>[
-            feedId,
-            this.websitePreferences.getUserSyncState(feedId)
-          ])
-        ),
-        (states)=>{
-          for(const feedId of websitePreferenceFeedIds){
-            this.websitePreferences.applyUserSyncState(feedId,states.get(feedId)??null)
-          }
-        },
-        restoreWebsitePreferences
-      )
-    }else restoreWebsitePreferences()
-    if(this.syncMutations?.captureRssHubSettingsMutation){
-      this.syncMutations.captureRssHubSettingsMutation(
-        accountId,
-        ()=>this.rssHub.current(),
-        (settings)=>this.rssHub.replaceSyncSettings(settings),
-        ()=>this.rssHub.restore(backup.rssHub)
-      )
-    }else this.rssHub.restore(backup.rssHub)
-    // Restore legacy provenance first; descriptors enrich only the feeds they cover.
+    const filterRulesRestored = this.restoreSourceConfig(backup, accountId, { feedIdMap, currentAccountFeedIds })
+    this.restoreProviderSettings(backup, secrets, edition)
+    this.restoreEditionSettings(backup, edition)
+    return{groupsAdded,feedsAdded,feedsUpdated,filterRulesRestored,credentialsRestored:Boolean(secrets)}
+  }
+
+  /** 规则、偏好和来源均按恢复后的订阅身份捕获，备份中的私密设置不交给同步模块。 */
+  private restoreSourceConfig(backup: ConfigurationBackup, accountId: number,
+    { feedIdMap, currentAccountFeedIds }: { feedIdMap: Map<string, string>; currentAccountFeedIds: Set<string> }): number {
+    // 未装配同步的独立备份导入继续直接调用来源仓库。
+    const capture = <T>(source: ConfigSource, write: () => T): T =>
+      this.syncMutations ? this.syncMutations.config.capture(accountId, source, write) : write()
+    capture({ type: 'website_rule', store: this.websiteRules },
+      () => this.websiteRules.restoreBackup(JSON.stringify(backup.websiteRules)))
+    capture({ type: 'json_rule', store: this.jsonRules },
+      () => this.jsonRules.restoreBackup(JSON.stringify(backup.jsonRules)))
+    if (!this.accounts || this.accounts.current()?.type === 'local') restoreJsonSubscriptionBackup(backup, this.library, feedIdMap)
+    const restored = capture({ type: 'filter_rule', store: this.articleFilters },
+      () => this.articleFilters.restoreBackup(JSON.stringify(backup.articleFilters), feedIdMap, currentAccountFeedIds))
+    const raw = JSON.stringify(backup.websiteParsePreferences)
+    const feedIds = this.websitePreferences.mappedBackupFeedIds(raw, feedIdMap)
+    capture({ type: 'website_parse_preference', store: this.websitePreferences, feedIds },
+      () => this.websitePreferences.restoreBackup(raw, feedIdMap))
+    capture({ type: 'rsshub_settings', store: this.rssHub }, () => this.rssHub.restore(backup.rssHub))
+    this.restoreSourceDescriptors(backup, feedIdMap)
+    return restored
+  }
+
+  /** 先恢复旧来源输入，再用新格式补齐仅供本机使用的路由信息。 */
+  private restoreSourceDescriptors(backup: ConfigurationBackup, feedIdMap: Map<string, string>): void {
     for(const [oldFeedId,url] of Object.entries(backup.rssHubSourceUrls ?? {})){
       const mapped=feedIdMap.get(oldFeedId)
       if(mapped)this.library.setRssHubSourceUrl(mapped,url)
@@ -236,6 +202,11 @@ export class ConfigurationBackupService {
       const mapped=feedIdMap.get(oldFeedId)
       if(mapped)this.library.setRssHubDescriptor(mapped,descriptor)
     }
+  }
+
+  /** 翻译、AI 和远程服务沿用各自的凭据仓库及备份回滚边界。 */
+  private restoreProviderSettings(backup: ConfigurationBackup, secrets: ConfigurationBackupSecrets | null,
+    edition: ValidatedEditionBackup | undefined): void {
     this.restoreTranslation(backup.translation,secrets?.translationApiKeys)
     this.restoreAi(!backup.llm&&edition?.settings.reasoningEffort!==undefined?{...backup.ai,reasoningEffort:edition.settings.reasoningEffort as AiBackup['reasoningEffort']}:backup.ai,secrets?.aiApiKeys)
     if(backup.webSearch&&this.webSearch){
@@ -245,24 +216,31 @@ export class ConfigurationBackupService {
       this.mcpRemote.restoreBackupState(backup.mcp.remote,secrets?.mcpRemoteCredentials,secrets?.mcpRemoteOAuth)
       this.mcpLocal.restoreBackupState(backup.mcp.local,secrets?.mcpLocalEnvironments)
     }
-    if(backup.llm&&this.llmSkills&&this.llmQuickMessages&&this.llmCustomization){
-      this.llmSkills.restoreBackupState(JSON.stringify(backup.llm.skills))
-      this.llmQuickMessages.restoreBackupState(JSON.stringify(backup.llm.quickMessages))
-      this.llmCustomization.update(backup.llm.customization)
+  }
+
+  /** 恢复大模型定制与跨端保留项，显式备份优先于旧版便携配置。 */
+  private restoreEditionSettings(backup: ConfigurationBackup, edition: ValidatedEditionBackup | undefined): void {
+    const custom = backup.llm
+    if (custom) this.restoreLlmSettings(custom)
+    if (!edition) return
+    if (!custom) {
+      this.llmCustomization?.update(edition.customization)
+      if (edition.skillState !== undefined) this.llmSkills!.restoreBackupState(edition.skillState)
+      if (edition.quickMessageState !== undefined) this.llmQuickMessages!.restoreBackupState(edition.quickMessageState)
     }
-    if(edition){
-      if(!backup.llm){
-        this.llmCustomization?.update(edition.customization)
-        if(edition.skillState!==undefined)this.llmSkills!.restoreBackupState(edition.skillState)
-        if(edition.quickMessageState!==undefined)this.llmQuickMessages!.restoreBackupState(edition.quickMessageState)
-      }
-      // Retain Android-only options for the next portable export, within the SQLite transaction.
-      this.database?.prepare('INSERT INTO app_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at')
-        .run(EDITION_SETTINGS_KEY,JSON.stringify(edition.settings),Date.now())
-      if(!backup.webSearch)this.webSearch?.restore(edition.webSearch,edition.secrets.webSearchApiKeys)
-      if(!backup.mcp)this.mcpRemote?.restoreBackupState(edition.remote,edition.secrets.mcpRemoteCredentials,edition.secrets.mcpRemoteOAuth)
-    }
-    return{groupsAdded,feedsAdded,feedsUpdated,filterRulesRestored,credentialsRestored:Boolean(secrets)}
+    // Android 专属选项保留在本事务中，供下次跨端导出。
+    this.database?.prepare('INSERT INTO app_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at')
+      .run(EDITION_SETTINGS_KEY, JSON.stringify(edition.settings), Date.now())
+    if (!backup.webSearch) this.webSearch?.restore(edition.webSearch, edition.secrets.webSearchApiKeys)
+    if (!backup.mcp) this.mcpRemote?.restoreBackupState(edition.remote, edition.secrets.mcpRemoteCredentials, edition.secrets.mcpRemoteOAuth)
+  }
+
+  /** 显式桌面 LLM 定制作为一组恢复，保留未装配扩展的旧导入入口。 */
+  private restoreLlmSettings(llm: NonNullable<ConfigurationBackup['llm']>): void {
+    if (!this.llmSkills || !this.llmQuickMessages || !this.llmCustomization) return
+    this.llmSkills.restoreBackupState(JSON.stringify(llm.skills))
+    this.llmQuickMessages.restoreBackupState(JSON.stringify(llm.quickMessages))
+    this.llmCustomization.update(llm.customization)
   }
 
   private captureRollbackState():{
@@ -858,4 +836,3 @@ function exportEditionSecrets(secrets:ConfigurationBackupSecrets,remote?:McpBack
   }
   return {webSearchApiKeys:secrets.webSearchApiKeys??{},mcpServers:servers}
 }
-
