@@ -7,6 +7,8 @@ import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { utf8TextBlobRef } from './sync-blob-payload'
 import { DesktopDatabase } from '../database/database'
 import { LlmChatRepository } from '../llm/chat-repository'
+import { DesktopSyncAliasResolver } from './sync-alias-protocol'
+import { SyncSnapshotBodies } from './sync-snapshot-bodies'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import { MemorySecretStore } from '../security/secret-store'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
@@ -109,7 +111,9 @@ function projectionFixture(blobs?: DesktopSyncLocalBlobStore) {
   const state = new SyncStateRepository(database.connection)
   const identities = new SyncIdentityRepository(database.connection)
   const repository = new LlmChatRepository(database.connection)
-  const applier = new DesktopAiHistoryApplier(database.connection, state, blobs)
+  const applier = new DesktopAiHistoryApplier({
+    database: database.connection, state, runtime, identities, blobs: new DesktopSyncBlobStateService(database.connection)
+  }, new SyncSnapshotBodies(database.connection, blobs))
   return { database, runtime, state, identities, repository, applier }
 }
 
@@ -238,14 +242,121 @@ describe('Desktop AI history projection', () => {
       expect(database.connection.prepare('SELECT target_kind,evidence_block_id,quote_snapshot FROM llm_citation_refs').get())
         .toEqual({ target_kind: 'EVIDENCE_BLOCK', evidence_block_id: 'evidence-local', quote_snapshot: '' })
       // 元数据先到并不意味着正文已就绪；由正式附件到达回调补齐引用。
-      applier.persistFetchedBlob('space', 'citation_ref', 'citation-sync', 0, 'citation_quote',
-        quote.manifest.hash, Buffer.from('Saved context'))
+      applier.bodies.persistFetchedBlob({ space: 'space', type: 'citation_ref', id: 'citation-sync',
+        generation: 0, kind: 'citation_quote', hash: quote.manifest.hash }, Buffer.from('Saved context'))
       expect(database.connection.prepare('SELECT quote_snapshot FROM llm_citation_refs').get())
         .toEqual({ quote_snapshot: 'Saved context' })
 
     } finally {
       database.close()
     }
+  })
+
+  it.each([
+    ['conversation', 'citation-conversation-sync'], ['message', 'citation-message-sync'],
+    ['context_ref', 'citation-context-sync'], ['evidence_block', 'evidence']
+  ])('删除 %s 时按外键级联释放证据与引文，不能遗留已无持有者的正文义务', (entityType, entitySyncId) => {
+    const { database, runtime, identities, repository, applier } = projectionFixture()
+    try {
+      prepareCitationContext(repository, identities)
+      const evidence = utf8TextBlobRef('textSnapshot', 'evidence_text', 'source', 'SYNC_DURABLE')
+      const quote = utf8TextBlobRef('quoteSnapshot', 'citation_quote', 'quote', 'SYNC_DURABLE')
+      runtime.transaction(() => applier.apply(operation({
+        entityType: 'evidence_block', entitySyncId: 'evidence',
+        payloadJson: JSON.stringify({ contextRefSyncId: 'citation-context-sync', blobRefs: [evidence] })
+      })))
+      runtime.transaction(() => applier.apply(operation({
+        actorIncarnationId: 'citations', entityType: 'citation_ref', entitySyncId: 'citation',
+        payloadJson: JSON.stringify({ conversationSyncId: 'citation-conversation-sync',
+          assistantMessageSyncId: 'citation-message-sync', contextRefSyncId: 'citation-context-sync',
+          targetKind: 'EVIDENCE_BLOCK', evidenceBlockSyncId: 'evidence', blobRefs: [quote] })
+      })))
+      const references = database.connection.prepare('SELECT hash FROM sync_blob_reference')
+      expect(references.all()).toHaveLength(2)
+      runtime.transaction(() => applier.apply(operation({
+        actorIncarnationId: 'delete', operationType: 'GLOBAL_DELETE', entityType, entitySyncId
+      })))
+      expect(database.connection.prepare('SELECT id FROM llm_citation_refs').all()).toEqual([])
+      expect(references.all()).toEqual([])
+      applier.bodies.requireComplete('space', 'after-cascade')
+    } finally { database.close() }
+  })
+
+  it.each([0, 2])('收到一代删除时仅清理被覆盖业务行持有的附件，当前代次：%s', entityGeneration => {
+    const { database, runtime, identities, repository, applier } = projectionFixture()
+    try {
+      prepareCitationContext(repository, identities)
+      const owner = { entityType: 'evidence_block', entitySyncId: 'evidence' }
+      const evidence = utf8TextBlobRef('textSnapshot', 'evidence_text', 'source', 'SYNC_DURABLE')
+      runtime.transaction(() => applier.apply(operation({
+        ...owner, entityGeneration, payloadJson: JSON.stringify({ contextRefSyncId: 'citation-context-sync', blobRefs: [evidence] })
+      })))
+      const refs = database.connection.prepare('SELECT owner_entity_generation FROM sync_blob_reference')
+      const before = [{ owner_entity_generation: entityGeneration }]
+      expect(refs.all()).toEqual(before)
+      runtime.transaction(() => applier.apply(operation({
+        ...owner, actorIncarnationId: 'delete', operationType: 'GLOBAL_DELETE', entityGeneration: 1
+      })))
+      expect(refs.all()).toEqual(entityGeneration === 0 ? [] : before)
+      expect(database.connection.prepare('SELECT id FROM llm_evidence_blocks').all()).toHaveLength(entityGeneration === 0 ? 0 : 1)
+      if (entityGeneration === 0) applier.bodies.requireComplete('space', 'after-delete')
+    } finally { database.close() }
+  })
+
+  it('历史文章引用不能借用其他代次或其他账户的别名行', () => {
+    const { database, runtime, identities, repository, state, applier } = projectionFixture()
+    try {
+      const db = database.connection
+      const conversation = repository.createConversation({ id: 'chat' })
+      identities.insertMapping(mapping('conversation', conversation.id, 'conversation-sync'))
+      identities.insertMapping({ ...mapping('article', 'local', 'a'), generation: 2 })
+      db.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+        VALUES('reader-feed',1,'1$origread_app_default_group','Feed','https://example.org/feed','rss',1,1);
+        INSERT INTO articles(id,account_id,feed_id,title,created_at,updated_at) VALUES('local',1,'reader-feed','Title',1,1)`)
+      const aliases = new DesktopSyncAliasResolver(db, state)
+      aliases.applyEdge('space', { targetEntityType: 'article', leftSyncId: 'a', leftGeneration: 2,
+        rightSyncId: 'b', rightGeneration: 2 })
+      const link = operation({ entityType: 'conversation_article', entitySyncId: 'relation', operationType: 'RELATION_SET',
+        payloadJson: JSON.stringify({ conversationSyncId: 'conversation-sync', articleSyncId: 'b' }) })
+      const attach = () => runtime.transaction(() => applier.apply(link))
+      // 真实文章的账户尚未加入该空间，即使同代也不能借用。
+      expect(attach).toThrow('Missing article mapping b')
+      runtime.upsertBinding({ localAccountId: 1, syncSpaceId: 'space', lifecycleState: 'ACTIVE',
+        genesisSessionId: null, createdAt: 1, updatedAt: 1 })
+      const direct = identities.findBySyncId('space', 'article', 'a')!
+      identities.updateMappings([{ ...direct, generation: 3 }])
+      expect(attach).toThrow('Missing article mapping b')
+      identities.updateMappings([direct])
+      attach()
+      expect(db.prepare('SELECT article_id FROM llm_conversation_articles').get()).toEqual({ article_id: 'local' })
+    } finally { database.close() }
+  })
+
+  it.each(['context_snapshot', 'context_prompt_snapshot'])('拒绝 %s 跨列回填，正确配对可分别写入正文与提示', kind => {
+    const root = mkdtempSync(join(tmpdir(), 'desktop-context-'))
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+    const files = new DesktopSyncLocalBlobStore(root)
+    const { database, runtime, identities, repository, applier } = projectionFixture(files)
+    try {
+      prepareCitationContext(repository, identities)
+      const content = utf8TextBlobRef('contentSnapshot', 'context_snapshot', 'original', 'SYNC_DURABLE')
+      const prompt = utf8TextBlobRef('promptContentSnapshot', 'context_prompt_snapshot', 'shortened', 'SYNC_DURABLE')
+      files.putUtf8Text(content, 'original')
+      files.putUtf8Text(prompt, 'shortened')
+      const owner = { entityType: 'context_ref', entitySyncId: 'citation-context-sync' }
+      const target = { conversationSyncId: 'citation-conversation-sync', assistantMessageSyncId: 'citation-message-sync' }
+      const bad = kind === content.referenceKind ? { ...content, field: prompt.field } : { ...prompt, field: content.field }
+      const fields = { ...target, blobRefs: [bad] }
+      const invalid = operation({ ...owner, payloadJson: JSON.stringify(fields) })
+      expect(() => runtime.transaction(() => applier.apply(invalid))).toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
+      expect(() => runtime.transaction(() => applier.materializeSnapshotEntity('space', { ...owner, fields })))
+        .toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
+      expect(database.connection.prepare('SELECT hash FROM sync_blob_reference').all()).toEqual([])
+      const payloadJson = JSON.stringify({ ...target, blobRefs: [content, prompt] })
+      runtime.transaction(() => applier.apply(operation({ ...owner, payloadJson })))
+      expect(database.connection.prepare('SELECT content_snapshot,prompt_content_snapshot FROM llm_context_refs').get())
+        .toEqual({ content_snapshot: 'original', prompt_content_snapshot: 'shortened' })
+    } finally { database.close() }
   })
 
   it('allows a context citation without an evidence block', () => {

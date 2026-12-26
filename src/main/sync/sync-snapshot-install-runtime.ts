@@ -8,6 +8,7 @@ import { WebsiteRuleRepository } from '../sources/website/website-rule-repositor
 import { WebsiteParsePreferenceRepository } from '../sources/website/website-parse-preference-repository'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
+import { SyncSnapshotBodies } from './sync-snapshot-bodies'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
@@ -43,7 +44,9 @@ export function snapshotInstallRuntime(input: { database: DatabaseSync; userData
   const runtime = new SyncRuntimeRepository(db)
   const state = new SyncStateRepository(db)
   const blobs = new DesktopSyncLocalBlobStore(input.blobRoot)
-  const ai = new DesktopAiHistoryApplier(db, state, blobs)
+  const ai = new DesktopAiHistoryApplier({
+    database: db, runtime, state, identities: new SyncIdentityRepository(db), blobs: new DesktopSyncBlobStateService(db)
+  }, new SyncSnapshotBodies(db, blobs))
   const business = new DesktopSyncBusinessApplier(db, state, {
     ai, files: blobs, filters, website, json, rsshub, preferences
   })

@@ -47,7 +47,7 @@ export class SnapshotEntityBatch {
     try {
       const members = this.library.members(type, id, Number(record.value.generation))
       const value = pagedAliasProjection({ store: input.store, bundleId: this.scope.snapshotBundleId, lane, entity: record, members })
-      this.materialize(value as unknown as LegacyEntity)
+      this.materialize(value as unknown as LegacyEntity, input)
     } catch (error) {
       // 本机新代触发恢复合并，不能被一般性的安装损坏错误掩盖。
       if (error instanceof SyncLocalRecoverySnapshotRequiredError) throw error
@@ -57,8 +57,8 @@ export class SnapshotEntityBatch {
   }
 
   /** 基础身份与设备条目只持有同步元数据；阅读库和聊天库各自处理自己的业务行。 */
-  private materialize(entity: LegacyEntity): void {
-    const { syncSpaceId, now } = this.scope
+  private materialize(entity: LegacyEntity, page?: PagedSource): void {
+    const { syncSpaceId } = this.scope
     const { entityType, entitySyncId } = entity
     const generation = entity.generation ?? 0
     const { aiHistory } = this.deps
@@ -67,7 +67,7 @@ export class SnapshotEntityBatch {
         throw new SyncLocalRecoverySnapshotRequiredError(
           `LOCAL_RECOVERY_REQUIRED: Snapshot ${entityType}/${entitySyncId} generation ${generation} is behind local AI_HISTORY generation`)
       }
-      aiHistory.materializeSnapshotEntity(syncSpaceId, entity, now)
+      aiHistory.materializeSnapshotEntity(syncSpaceId, entity, page)
       return
     }
     if (entityType === 'group' || entityType === 'feed' || entityType === 'article') this.library.apply(entityType, entity)

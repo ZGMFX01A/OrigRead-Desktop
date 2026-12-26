@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncBlobManifest } from '../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
+import { isHistoryBody } from './sync-snapshot-bodies'
 import type { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import type { DesktopSyncLocalEvictionService } from './sync-alias-protocol'
 import { PendingArticleBody, SyncApplyDeferredError } from './sync-apply-coordinator'
@@ -14,7 +15,7 @@ import type { BusinessHistory } from './sync-business-history'
 import type { SyncFieldVersionRecord } from './sync-state-repository'
 import type { FieldPatch } from './sync-business-registers'
 
-export type AiProjection = Pick<DesktopAiHistoryApplier, 'owns' | 'canApplyWithoutBlob' | 'persistFetchedBlob' | 'apply'>
+export type AiProjection = Pick<DesktopAiHistoryApplier, 'owns' | 'bodies' | 'apply'>
 interface Storage {
   readonly history: Pick<BusinessHistory, 'acceptsBody'>
   readonly files?: Pick<DesktopSyncLocalBlobStore, 'putVerified' | 'readVerified'>
@@ -39,7 +40,7 @@ export class BusinessBlobs {
   /** 允许延后下载的附件仍由 AI_HISTORY 声明，阅读库正文不借用该策略。 */
   canApplyWithoutBlob(type: string, kind: string): boolean {
     const { ai } = this.storage
-    return ai?.owns(type) === true && ai.canApplyWithoutBlob(type, kind)
+    return ai?.owns(type) === true && isHistoryBody(type, kind)
   }
 
   /** 重新接收正文操作不能取消本机驱逐决定。 */
@@ -69,7 +70,7 @@ export class BusinessBlobs {
       return
     }
     if (!ai?.owns(type)) throw new SyncApplyDeferredError('No Blob materializer for entity type ' + type)
-    ai.persistFetchedBlob(space, type, id, generation, kind, hash, bytes)
+    ai.bodies.persistFetchedBlob({ space, type, id, generation, kind, hash }, bytes)
   }
 
   /** 文件已验证，但仍要在写入前重新检查业务归属。 */

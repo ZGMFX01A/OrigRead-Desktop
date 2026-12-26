@@ -108,8 +108,8 @@ export class DesktopSnapshotInstallService {
       return
     }
     if (!aiHistory) throw new Error('SNAPSHOT_BODY_OWNER_UNSUPPORTED: AI_HISTORY projection missing')
-    aiHistory.reserveSnapshotBodies(input)
-    return () => aiHistory.requireSnapshotBodies(manifest.syncSpaceId, manifest.snapshotBundleId)
+    aiHistory.bodies.reserve(input)
+    return () => aiHistory.bodies.requireComplete(manifest.syncSpaceId, manifest.snapshotBundleId)
   }
 
   /** 当前安装回执、授权和尾部必须在同一个写事务中仍有效，才能激活。 */

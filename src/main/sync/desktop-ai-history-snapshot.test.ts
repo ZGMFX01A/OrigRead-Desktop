@@ -11,6 +11,8 @@ import { LlmChatRepository } from '../llm/chat-repository'
 import { MemorySecretStore } from '../security/secret-store'
 import { RssHubSettingsRepository } from '../sources/rsshub/rsshub-settings-repository'
 import { SyncLocalRecoverySnapshotRequiredError } from './desktop-snapshot-install-service'
+import { SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { operationEnvelopeFromRecord } from './sync-operation-wire'
@@ -18,6 +20,8 @@ import { SyncVersionToken } from './sync-version-token'
 import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import { DesktopLlmSyncMutationCapture } from './llm-sync-mutation-capture'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
+import { DesktopSyncAliasResolver } from './sync-alias-protocol'
+import { sha256Hex } from './sync-operation-canonicalizer'
 import { relationLocalId } from './sync-canonical-identity'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
 import { SyncIdentityRepository } from './sync-identity-repository'
@@ -61,7 +65,7 @@ function device() {
 type Device = ReturnType<typeof device>
 
 /** 首次附加文章，生成带有旧时间、旧正文和旧排序位置的真实关系。 */
-function seedRelation(source: Device) {
+function seedRelation(source: Device, alias = false) {
   source.database.exec(`
     INSERT INTO groups(id,account_id,name,sort_order,is_default) VALUES('group',1,'Tech',1,0);
     INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
@@ -69,12 +73,47 @@ function seedRelation(source: Device) {
     INSERT INTO articles(id,account_id,feed_id,title,url,description,is_unread,is_starred,created_at,updated_at)
       VALUES('article',1,'feed','News','https://example.org/news','Content',1,0,100,100);
   `)
+  if (alias) seedArticleAliases(source)
   source.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
   const conversation = source.repository.createConversation({ id: 'chat' })
   const record = { conversationId: conversation.id, articleId: 'article', title: 'Original', link: null,
     originalContent: 'Old body', summary: null, position: 1, createdAt: 100 }
   source.repository.replaceConversationArticles(conversation.id, [record])
   return record
+}
+
+/** 令附加文章 B 排在同代 A 之后。目标首次安装只需要创建 A 的物理行，关系本身仍为零代。 */
+function seedArticleAliases(source: Device): void {
+  source.database.exec(`INSERT INTO articles(id,account_id,feed_id,title,url,description,is_unread,is_starred,created_at,updated_at)
+    VALUES('a',1,'feed','First','https://example.org/first','First',1,0,100,100)`)
+  for (const [localId, syncId] of [['a', 'a'], ['article', 'b']] as const) {
+    source.identities.insertMapping({ syncSpaceId: 'space', entityType: 'article', localId, syncId,
+      canonicalKey: null, generation: 2, createdAt: 100, updatedAt: 100 })
+  }
+  new DesktopSyncAliasResolver(source.database, source.state).applyEdge('space', {
+    targetEntityType: 'article', leftSyncId: 'a', leftGeneration: 2, rightSyncId: 'b', rightGeneration: 2
+  })
+}
+
+/** 通过聊天仓库写入原文、提示快照和带文章定位器的证据，由正式 Genesis 导出并登记附件。 */
+function seedContext(source: Device, alias = false) {
+  const { conversationId, articleId } = seedRelation(source, alias)
+  const message = source.repository.appendMessage(conversationId, { role: 'ASSISTANT', content: 'Answer' })
+  const contentSnapshot = '\uFEFF原文'
+  const promptContentSnapshot = '提示片段'
+  const contentSha256 = sha256Hex(contentSnapshot)
+  source.repository.replaceContextRefsForAssistant(message.id, [{
+    id: 'context', conversationId, assistantMessageId: message.id, contextId: 'context', type: 'ARTICLE',
+    title: 'Original', sourceId: null, articleId, sourceUrl: null, contentSnapshot, promptContentSnapshot,
+    contentSha256, priority: 0, includedInPrompt: true, truncatedInPrompt: true, createdAt: 100
+  }])
+  source.repository.replaceEvidenceBlocks('context', [{
+    id: 'evidence', contextRefId: 'context', stableLocatorKey: 'p:0', kind: 'PARAGRAPH', ordinal: 0,
+    textSnapshot: contentSnapshot, normalizedSha256: contentSha256, schemaVersion: 1, createdAt: 100,
+    locator: { version: 1, sourceKind: 'ARTICLE', articleId, normalizedHash: contentSha256 }
+  }])
+  stabilizeHistory(source)
+  return { contentSnapshot, promptContentSnapshot, contentSha256 }
 }
 
 /** 将本机实际产生的 Outbox 构建、签名并纳入稳定前缀。 */
@@ -111,7 +150,8 @@ function transferHistory(source: Device, target: Device, syncSpaceId: string) {
 }
 
 /** 使用双方独立的安装入口接收签名快照；分页路径完整传输并发布每一页。 */
-function prepareInstall(source: Device, target: Device, paged: boolean) {
+function prepareInstall(source: Device, target: Device, format: boolean | 'stream') {
+  const paged = format === true
   const cut = paged ? source.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space' }) : source.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
   const { snapshotBundleId, syncSpaceId } = cut
   const deviceId = source.runtime.findDeviceIdentity()!.deviceId
@@ -119,6 +159,10 @@ function prepareInstall(source: Device, target: Device, paged: boolean) {
   target.state.registerPeer({ syncSpaceId, deviceId, publicKeySpkiBase64: source.keys.publicKeySpkiBase64(deviceId),
     status: 'ACTIVE', authEpoch: 0, updatedAt: Date.now() })
   transferHistory(source, target, syncSpaceId)
+  if (format === 'stream') {
+    const stream = source.genesis.exportStreamManifest(snapshotBundleId)
+    return () => target.installer.installStream(1, stream, { load: lane => source.genesis.exportStreamShard(snapshotBundleId, lane) })
+  }
   if (!paged) {
     const bundle = source.genesis.exportWire(snapshotBundleId)
     return () => target.installer.install(1, bundle)
@@ -135,6 +179,66 @@ function prepareInstall(source: Device, target: Device, paged: boolean) {
   target.store.verifyAndPublish(manifest, Date.now())
   return () => target.installer.installPaged({ localAccountId: 1, manifest, store: target.store })
 }
+
+it.each([true, false, 'stream'] as const)('同代别名共享附件、上下文和证据定位，正文首字符不丢失：%s', format => {
+  const source = device()
+  const target = device()
+  const { contentSnapshot, promptContentSnapshot } = seedContext(source, true)
+  const result = prepareInstall(source, target, format)()
+  if (format === true) {
+    // 目标只需一行，但签名快照必须保留两条物理来源各自的标题和 URL，不能先到者覆盖另一方。
+    const rows = source.store.records({ snapshotBundleId: result.snapshotBundleId,
+      lane: 'ARTICLE_STATE', kind: 'ENTITY', entityType: 'article' })
+    expect([...rows].map(row => row.value)).toMatchObject([
+      { entitySyncId: 'a', generation: 2, fields: { title: 'First', url: 'https://example.org/first' } },
+      { entitySyncId: 'b', generation: 2, fields: { title: 'News', url: 'https://example.org/news' } }
+    ])
+  }
+  target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, result.syncSpaceId)!)
+  const articleId = target.identities.findBySyncId('space', 'article', 'a')!.localId
+  expect(target.identities.findBySyncId('space', 'article', 'b')).toBeNull()
+  expect(target.database.prepare('SELECT article_id FROM llm_conversation_articles').get()).toEqual({ article_id: articleId })
+  expect(target.database.prepare('SELECT article_id,content_snapshot,prompt_content_snapshot FROM llm_context_refs').get())
+    .toEqual({ article_id: articleId, content_snapshot: contentSnapshot, prompt_content_snapshot: promptContentSnapshot })
+  const evidence = target.database.prepare('SELECT locator_json,text_snapshot FROM llm_evidence_blocks').get()!
+  expect(JSON.parse(String(evidence.locator_json)).articleId).toBe(articleId)
+  expect(evidence.text_snapshot).toBe(contentSnapshot)
+})
+
+it('分页捕获保留没有独立映射的同代文章别名，装入空库后仍只有一个物理行', () => {
+  const source = device()
+  const target = device()
+  const { articleId } = seedRelation(source)
+  const direct = source.identities.findByLocalId('space', 'article', articleId)!
+  const alias = 'unmapped-article'
+  new DesktopSyncAliasResolver(source.database, source.state).applyEdge('space', {
+    targetEntityType: 'article', leftSyncId: direct.syncId, leftGeneration: direct.generation,
+    rightSyncId: alias, rightGeneration: direct.generation
+  })
+  expect(source.identities.findBySyncId('space', 'article', alias)).toBeNull()
+  stabilizeHistory(source)
+  const { snapshotBundleId } = prepareInstall(source, target, true)()
+  const rows = source.store.records({ snapshotBundleId, lane: 'ARTICLE_STATE', kind: 'ENTITY', entityType: 'article' })
+  expect([...rows].map(row => row.value.entitySyncId)).toEqual([direct.syncId, alias].sort())
+  expect(target.database.prepare('SELECT title FROM articles').all()).toEqual([{ title: 'News' }])
+  expect(target.database.prepare('SELECT original_content FROM llm_conversation_articles').get()).toEqual({ original_content: 'Old body' })
+})
+
+it.each([false, 'stream'] as const)('未预取原文时旧快照不能进入 STAGING，补齐后才可激活：%s', format => {
+  const source = device()
+  const target = device()
+  const { contentSnapshot, contentSha256 } = seedContext(source)
+  const install = prepareInstall(source, target, format)
+  target.blobs.remove(contentSha256)
+  expect(install).toThrow('BLOB_MISSING:' + contentSha256)
+  expect(readSnapshotInstallReady(target.database, 'space')).toBeNull()
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('PAUSED')
+  target.blobs.putVerified(contentSha256, source.blobs.readVerified(contentSha256)!)
+  install()
+  target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, 'space')!)
+  expect(target.database.prepare('SELECT content_snapshot FROM llm_context_refs').get())
+    .toEqual({ content_snapshot: contentSnapshot })
+})
 
 describe.each([true, false])('AI_HISTORY signed snapshot (paged=%s)', paged => {
   it('installs the recreated relation and its older deletion witness together', () => {
@@ -185,7 +289,10 @@ it.each([true, false])('re-exports the winning attachment timestamp after replay
   const history = source.runtime.listPushableOperations('space', target.state.getCoverage('space').received)
   const remove = history.find(row => row.operationType === 'GLOBAL_DELETE')!
   const recreate = history.find(row => row.operationType === 'RELATION_SET' && row.entityGeneration === 1)!
-  const applier = new DesktopAiHistoryApplier(target.database, target.state, target.blobs)
+  const applier = new DesktopAiHistoryApplier({
+    database: target.database, runtime: target.runtime, state: target.state, identities: target.identities,
+    blobs: new DesktopSyncBlobStateService(target.database)
+  }, new SyncSnapshotBodies(target.database, target.blobs))
   const coordinator = new SyncApplyCoordinator(target.runtime, target.state, applier)
   for (const row of deleteFirst ? [remove, recreate] : [recreate, remove]) {
     const report = coordinator.ingest([operationEnvelopeFromRecord(row)], {

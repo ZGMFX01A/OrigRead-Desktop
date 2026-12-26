@@ -81,6 +81,7 @@ import { DesktopSyncDeviceSigningKeyStore } from './sync/sync-device-signing-key
 import { DesktopSyncOperationSigner } from './sync/sync-operation-signer'
 import { SyncApplyCoordinator } from './sync/sync-apply-coordinator'
 import { DesktopSyncBusinessApplier } from './sync/desktop-sync-business-applier'
+import { SyncSnapshotBodies } from './sync/sync-snapshot-bodies'
 import { DesktopAiHistoryApplier } from './sync/desktop-ai-history-applier'
 import { DesktopExternalConfigReconciler } from './sync/desktop-external-config-reconciler'
 import { SyncSessionCoordinator } from './sync/sync-session-coordinator'
@@ -3042,11 +3043,10 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     }
   )
   const syncOperationSigner = new DesktopSyncOperationSigner(syncRuntimeRepository, syncSigningKeys)
-  const syncAiHistoryApplier = new DesktopAiHistoryApplier(
-    desktopDatabase.connection,
-    syncStateRepository,
-    syncLocalBlobStore
-  )
+  const syncAiHistoryApplier = new DesktopAiHistoryApplier({
+    database: desktopDatabase.connection, runtime: syncRuntimeRepository, state: syncStateRepository,
+    identities: syncIdentityRepository, blobs: syncBlobState
+  }, new SyncSnapshotBodies(desktopDatabase.connection, syncLocalBlobStore))
   // 主进程与快照 Worker 都接入实际 SQLite 配置仓库，远端更新不能再次发出本地操作。
   const syncBusinessApplier = new DesktopSyncBusinessApplier(desktopDatabase.connection, syncStateRepository, {
     ai: syncAiHistoryApplier, files: syncLocalBlobStore, filters: articleFilterRepository,

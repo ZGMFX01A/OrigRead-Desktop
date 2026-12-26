@@ -123,20 +123,27 @@ export interface LegacyVariant {
   evidence?: ReadonlyMap<string, SyncFieldVersionRecord>
 }
 
-/** 旧单包要求每个字段的真实身份都有对应实体。仅由首个有映射的成员输出没有本地行的同代别名。 */
+/** 每个物理行只输出自己的直接身份。组件中没有映射的逻辑身份统一由首个同代映射补出。 */
+export function unmappedCaptureMembers(context: CaptureContext,
+  input: { entityType: string; entitySyncId: string; generation: number }, members: readonly string[]): string[] {
+  if (members.length === 1) return []
+  const mapped = new Set(context.database.prepare(`SELECT sync_id FROM sync_identity_mapping
+    WHERE sync_space_id=? AND entity_type=? AND generation=? AND sync_id IN (SELECT value FROM json_each(?))
+    ORDER BY sync_id`).all(context.cut.syncSpaceId, input.entityType, input.generation, JSON.stringify(members))
+    .map(row => String(row.sync_id)))
+  if (mapped.values().next().value !== input.entitySyncId) return []
+  return members.filter(id => !mapped.has(id))
+}
+
+/** 旧单包要求每个字段的真实身份都有对应实体，未映射成员仅输出自己的实际证据。 */
 export function legacyCaptureVariants(context: CaptureContext, input: LegacyVariant & { entityType: string },
   members: readonly string[]): LegacyVariant[] {
   const reversible = REVERSIBLE_FIELDS.get(input.entityType)
   if (!reversible || members.length === 1) return [input]
   const direct = { ...input, fields: sharedCaptureFields(context, input, members) }
   const syncSpaceId = context.cut.syncSpaceId
-  const mapped = new Set(context.database.prepare(`SELECT sync_id FROM sync_identity_mapping
-    WHERE sync_space_id=? AND entity_type=? AND generation=? AND sync_id IN (SELECT value FROM json_each(?))
-    ORDER BY sync_id`).all(syncSpaceId, input.entityType, input.generation, JSON.stringify(members)).map(row => String(row.sync_id)))
-  if (mapped.values().next().value !== input.entitySyncId) return [direct]
   const variants: LegacyVariant[] = [direct]
-  for (const entitySyncId of members) {
-    if (mapped.has(entitySyncId)) continue
+  for (const entitySyncId of unmappedCaptureMembers(context, input, members)) {
     const subject = { syncSpaceId, entityType: input.entityType, entitySyncId, entityGeneration: input.generation }
     const evidence = context.state.fields.current(subject, reversible)
     if (!evidence.size) continue

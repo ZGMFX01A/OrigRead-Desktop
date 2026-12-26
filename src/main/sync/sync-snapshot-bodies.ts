@@ -1,4 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { SyncPayloadBlobRef } from '../../shared/sync-protocol'
+import { SyncApplyDeferredError } from './sync-apply-coordinator'
 import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { createHash } from 'node:crypto'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
@@ -10,7 +12,9 @@ import { SNAPSHOT_PAGE_BYTES } from '../../shared/sync-paged-snapshot'
 
 interface Body { rowid: number; owner_entity_type: string; owner_entity_sync_id: string; owner_entity_generation: number;
   reference_kind: string; hash: string; total_bytes: number; local_id: string; generation: number }
-interface Column { table: string; column: string; type: string }
+interface BodyWork { space: string; bundle: string; body: Body }
+interface Column { table: string; column: string }
+interface Attachment { type: string; field: string; late?: Column }
 interface Arrival { space: string; type: string; id: string; generation: number; kind: string; hash: string }
 
 /** 完成以当前 winner 对应的真实正文为依据，文件先到与旧 receipt 都走同一验收。 */
@@ -48,16 +52,26 @@ export class SyncSnapshotBodies {
         LEFT JOIN sync_blob_manifest m ON m.hash=r.hash LEFT JOIN sync_identity_mapping i
           ON i.sync_space_id=r.sync_space_id AND i.entity_type=r.owner_entity_type AND i.sync_id=r.owner_entity_sync_id
         WHERE r.sync_space_id=? AND r.replication_lane_id='AI_HISTORY' AND r.rowid>?
-          AND r.reference_kind IN ('context_snapshot','context_prompt_snapshot','evidence_text','citation_quote')
-        ORDER BY r.rowid LIMIT ${BATCH_ROWS}`).all(space, after) as unknown as Body[]
+          AND r.reference_kind IN (${LATE_KINDS.map(() => '?').join(',')})
+        ORDER BY r.rowid LIMIT ${BATCH_ROWS}`).all(space, after, ...LATE_KINDS) as unknown as Body[]
       if (!batch.length) return
       for (const body of batch) this.materialize({ space, bundle, body })
       after = batch.at(-1)!.rowid
     }
   }
 
-  /** 文件已验证后只补齐仍然有效的当前 owner，正文先到或 owner 先到使用同一账本。 */
-  arrived(input: Arrival): void {
+  /** 仅分页快照可把正文推迟到独立验收阶段，旧单包和流式安装须直接读取已预取的文件。 */
+  readForProjection(ref: SyncPayloadBlobRef, paged: boolean): Uint8Array | null {
+    if (paged && ATTACHMENTS.get(ref.referenceKind)?.late) return null
+    return this.blobs?.readVerified(ref.manifest.hash) ?? null
+  }
+
+  /** 先按摘要保存字节，仅当仍是当前代次和字段的胜者时才回写正文。 */
+  persistFetchedBlob(input: Arrival, bytes: Uint8Array): void {
+    if (!this.blobs) throw new SyncApplyDeferredError('Local Blob store is unavailable')
+    this.blobs.putVerified(input.hash, bytes)
+    const attachment = ATTACHMENTS.get(input.kind)
+    if (!attachment?.late || attachment.type !== input.type) return
     const row = this.database.prepare(`SELECT r.rowid,r.owner_entity_type,r.owner_entity_sync_id,r.owner_entity_generation,
       r.reference_kind,r.hash,m.total_bytes,i.local_id,i.generation FROM sync_blob_reference r
       JOIN sync_blob_manifest m ON m.hash=r.hash JOIN sync_identity_mapping i ON i.sync_space_id=r.sync_space_id
@@ -66,8 +80,8 @@ export class SyncSnapshotBodies {
       AND r.owner_entity_generation=? AND r.reference_kind=? AND r.hash=?`)
       .get(input.space, input.type, input.id, input.generation, input.kind, input.hash) as unknown as Body | undefined
     if (!row || !this.current(input.space, row)) return
-    const receipt = this.database.prepare('SELECT bundle FROM sync_snapshot_body_obligation WHERE space=? AND type=? AND id=? AND generation=? AND hash=?')
-      .get(input.space, input.type, input.id, input.generation, input.hash)
+    const receipt = this.database.prepare('SELECT bundle FROM sync_snapshot_body_obligation WHERE space=? AND type=? AND id=? AND generation=? AND hash=? AND field=?')
+      .get(input.space, input.type, input.id, input.generation, input.hash, attachment.late.column)
     withSnapshotWriteOwner(input.space, () => this.materialize({ space: input.space, bundle: String(receipt?.bundle ?? 'LIVE_REFERENCE'), body: row }))
   }
 
@@ -89,41 +103,57 @@ export class SyncSnapshotBodies {
   }
 
   /** 合法零字节正文也核对实际摘要，旧代引用仅由更高代映射明确排除。 */
-  private materialize(input: { space: string; bundle: string; body: Body }): void {
+  private materialize(input: BodyWork): void {
     const { body } = input
-    if (body.local_id == null || body.total_bytes == null) throw new Error('SNAPSHOT_BODY_OWNER_OR_MANIFEST_MISSING')
-    if (Number(body.generation) > Number(body.owner_entity_generation)) return
-    if (Number(body.generation) !== Number(body.owner_entity_generation)) throw new Error('SNAPSHOT_BODY_STALE_GENERATION')
-    const column = BODY_COLUMNS[body.reference_kind]
-    if (!column || column.type !== body.owner_entity_type) throw new Error('SNAPSHOT_BODY_FIELD_UNSUPPORTED')
-    const conflict = this.database.prepare(`SELECT 1 FROM sync_blob_reference WHERE sync_space_id=?
-      AND owner_entity_type=? AND owner_entity_sync_id=? AND owner_entity_generation=?
-      AND reference_kind=? AND hash!=? LIMIT 1`).get(input.space, body.owner_entity_type, body.owner_entity_sync_id,
-        body.owner_entity_generation, body.reference_kind, body.hash)
-    if (conflict) throw new Error('SNAPSHOT_BODY_WINNER_CONFLICT')
+    const column = this.resolveColumn(input.space, body)
+    if (!column) return
     this.obligation(input, column, 'MISSING')
     try {
       const bytes = this.blobs?.readVerified(body.hash)
       if (!bytes) throw new Error(`SNAPSHOT_BODY_PENDING: ${body.owner_entity_type}/${body.owner_entity_sync_id}`)
       if (bytes.byteLength !== Number(body.total_bytes)) throw new Error('SNAPSHOT_BODY_LENGTH_MISMATCH')
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      // U+FEFF 也是签名正文的一部分，解码不能自动剥去开头的 BOM。
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
       this.obligation(input, column, 'VERIFIED_FILE')
-      this.database.exec('BEGIN IMMEDIATE')
-      try {
-        if (!this.current(input.space, body)) throw new Error('SNAPSHOT_BODY_CURRENT_REFERENCE_CHANGED')
-        this.database.prepare(`UPDATE ${column.table} SET ${column.column}=? WHERE id=?`).run(text, body.local_id)
-        const actual = this.database.prepare(`SELECT ${column.column} AS text FROM ${column.table} WHERE id=?`).get(body.local_id)
-        if (actual?.text !== text) throw new Error('SNAPSHOT_BODY_WRITE_MISMATCH')
-        this.obligation(input, column, 'MATERIALIZED')
-        this.database.exec('COMMIT')
-      } catch (error) {
-        // 业务正文与同库完成回执同时回滚，错误不会产生完成标记。
-        this.database.exec('ROLLBACK'); throw error
-      }
+      this.commitBody(input, column, text)
       this.requireBody(body, column)
     } catch (error) {
       // 错误状态持久保存，实际原因继续交给作业状态及客户端。
       this.obligation(input, column, 'FAILED'); throw error
+    }
+  }
+
+  /** 旧代可跳过；缺少映射、字段错误或存在多个胜者时不能写入正文。 */
+  private resolveColumn(space: string, body: Body): Column | null {
+    if (body.local_id == null || body.total_bytes == null) throw new Error('SNAPSHOT_BODY_OWNER_OR_MANIFEST_MISSING')
+    if (Number(body.generation) > Number(body.owner_entity_generation)) return null
+    if (Number(body.generation) !== Number(body.owner_entity_generation)) throw new Error('SNAPSHOT_BODY_STALE_GENERATION')
+    const attachment = ATTACHMENTS.get(body.reference_kind)
+    if (!attachment?.late || attachment.type !== body.owner_entity_type) throw new Error('SNAPSHOT_BODY_FIELD_UNSUPPORTED')
+    const column = attachment.late
+    const conflict = this.database.prepare(`SELECT 1 FROM sync_blob_reference WHERE sync_space_id=?
+      AND owner_entity_type=? AND owner_entity_sync_id=? AND owner_entity_generation=?
+      AND reference_kind=? AND hash!=? LIMIT 1`).get(space, body.owner_entity_type, body.owner_entity_sync_id,
+        body.owner_entity_generation, body.reference_kind, body.hash)
+    if (conflict) throw new Error('SNAPSHOT_BODY_WINNER_CONFLICT')
+    return column
+  }
+
+  /** 读取与解码完成后才取得写锁，业务正文和完成回执必须一并提交。 */
+  private commitBody(input: BodyWork, column: Column, text: string): void {
+    const { body } = input
+    this.database.exec('BEGIN IMMEDIATE')
+    try {
+      if (!this.current(input.space, body)) throw new Error('SNAPSHOT_BODY_CURRENT_REFERENCE_CHANGED')
+      this.database.prepare(`UPDATE ${column.table} SET ${column.column}=? WHERE id=?`).run(text, body.local_id)
+      const actual = this.database.prepare(`SELECT ${column.column} AS text FROM ${column.table} WHERE id=?`).get(body.local_id)
+      if (actual?.text !== text) throw new Error('SNAPSHOT_BODY_WRITE_MISMATCH')
+      this.obligation(input, column, 'MATERIALIZED')
+      this.database.exec('COMMIT')
+    } catch (error) {
+      // 业务正文与同库完成回执同时回滚，错误不会产生完成标记。
+      if (this.database.isTransaction) this.database.exec('ROLLBACK')
+      throw error
     }
   }
 
@@ -136,7 +166,7 @@ export class SyncSnapshotBodies {
   }
 
   /** 每条义务绑定当前空间、代次、字段与 winner，旧回执不能满足新 winner。 */
-  private obligation(input: { space: string; bundle: string; body: Body }, column: Column, state: string): void {
+  private obligation(input: BodyWork, column: Column, state: string): void {
     const body = input.body
     this.database.prepare('INSERT OR REPLACE INTO sync_snapshot_body_obligation VALUES(?,?,?,?,?,?,?,?,?)')
       .run(input.space, body.owner_entity_type, body.owner_entity_sync_id, column.column, body.owner_entity_generation,
@@ -144,12 +174,38 @@ export class SyncSnapshotBodies {
   }
 }
 
-/** 当前支持的 AI 正文字段，SQL 标识符只来自固定白名单。 */
-const BODY_COLUMNS: Readonly<Record<string, Column>> = {
-  context_snapshot: { table: 'llm_context_refs', column: 'content_snapshot', type: 'context_ref' },
-  context_prompt_snapshot: { table: 'llm_context_refs', column: 'prompt_content_snapshot', type: 'context_ref' },
-  evidence_text: { table: 'llm_evidence_blocks', column: 'text_snapshot', type: 'evidence_block' },
-  citation_quote: { table: 'llm_citation_refs', column: 'quote_snapshot', type: 'citation_ref' }
+/** 与两端发送端一致的实体、引用种类和字段；只有标注 late 的正文可在元数据之后写入。 */
+const ATTACHMENTS = new Map<string, Attachment>([
+  ['tool_result', { type: 'tool_call', field: 'resultContent' }],
+  ['conversation_article_original', { type: 'conversation_article', field: 'originalContent' }],
+  ['context_snapshot', { type: 'context_ref', field: 'contentSnapshot',
+    late: { table: 'llm_context_refs', column: 'content_snapshot' } }],
+  ['context_prompt_snapshot', { type: 'context_ref', field: 'promptContentSnapshot',
+    late: { table: 'llm_context_refs', column: 'prompt_content_snapshot' } }],
+  ['evidence_text', { type: 'evidence_block', field: 'textSnapshot',
+    late: { table: 'llm_evidence_blocks', column: 'text_snapshot' } }],
+  ['citation_quote', { type: 'citation_ref', field: 'quoteSnapshot',
+    late: { table: 'llm_citation_refs', column: 'quote_snapshot' } }]
+])
+
+/** 正文义务只扫描允许异步回填的引用，不包含需先取回的工具结果和文章原文。 */
+const LATE_KINDS = [...ATTACHMENTS].filter(([, entry]) => entry.late).map(([kind]) => kind)
+
+/** 传输预取和落库使用相同的正文延期资格。 */
+export function isHistoryBody(type: string, kind: string): boolean {
+  const entry = ATTACHMENTS.get(kind)
+  return entry?.type === type && entry.late != null
 }
+
+/** 一次核对全部引用后才能登记清单；不能让远端 field 把提示正文写入原文列。 */
+export function validateHistoryAttachments(type: string, refs: readonly SyncPayloadBlobRef[]): void {
+  for (const ref of refs) {
+    const expected = ATTACHMENTS.get(ref.referenceKind)
+    if (!expected || expected.type !== type || expected.field !== ref.field) {
+      throw new Error(`AI_HISTORY_BLOB_FIELD_MISMATCH: ${type}/${ref.referenceKind}/${ref.field}`)
+    }
+  }
+}
+
 /** 当前拥有者引用每批只保留轻量元数据。 */
 const BATCH_ROWS = 256

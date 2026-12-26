@@ -1,5 +1,5 @@
 import { liveMembers, memberStatement } from './sync-business-components'
-import { sharedCaptureFields } from './sync-genesis-field-capture'
+import { sharedCaptureFields, unmappedCaptureMembers } from './sync-genesis-field-capture'
 import { capturedFields, type CapturedField } from './sync-captured-field'
 import type { DatabaseSync } from 'node:sqlite'
 import { snapshotCaptureRecordTable } from './sync-frozen-database-context'
@@ -51,7 +51,10 @@ export class SyncPagedSnapshotCapture {
       type: input.entityType, fields: input.fields })
     if (config) return config
     const members = this.entityMembers(input)
-    return members.map(entitySyncId => ({
+    // 同组件可有多条真实业务行，不能把另一行的标题、URL 和父关系重复写入同一签名记录键。
+    if (!members.includes(input.entitySyncId)) return []
+    const owned = [input.entitySyncId, ...unmappedCaptureMembers(this.options, input, members)]
+    return owned.map(entitySyncId => ({
       entitySyncId, generation: input.generation, fields: sharedCaptureFields(this.options, { ...input, entitySyncId }, members)
     }))
   }
