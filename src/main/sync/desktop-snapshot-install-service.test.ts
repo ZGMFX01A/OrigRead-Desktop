@@ -19,7 +19,7 @@ import type { SyncSnapshotBundleWire } from '../../shared/sync-protocol'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
-import { snapshotSigningMaterial } from './sync-snapshot-wire'
+import { snapshotRootHash, snapshotShardContentHash, snapshotSigningMaterial } from './sync-snapshot-wire'
 import { RssHubSettingsRepository } from '../sources/rsshub/rsshub-settings-repository'
 
 function testDb() {
@@ -94,7 +94,58 @@ function bootstrapOwnerAuth(
   return root
 }
 
+/** 旧 WORKING 包在 CORE_META 声明同代组别名，LIBRARY 可只提供首个身份的本地实体。 */
+function aliasParentBundle(state: SyncStateRepository, root: ReturnType<typeof bootstrapOwnerAuth>, ids: readonly string[]) {
+  const aliasEdges = [{ targetEntityType: 'group', leftSyncId: 'G1', rightSyncId: 'G2', leftGeneration: 2, rightGeneration: 2 }]
+  const entities = new Map<string, unknown[]>([
+    ['AUTH', [{ entityType: 'auth_ledger', entitySyncId: 'alias-parent:auth', generation: 0, fields: { objects: [root] } }]],
+    ['LIBRARY', [
+      ...ids.map(entitySyncId => ({ entityType: 'group', entitySyncId, generation: 2, fields: { name: 'Shared' } })),
+      { entityType: 'feed', entitySyncId: 'F', generation: 0, fields: { groupSyncId: 'G2', groupGeneration: 2,
+        name: 'Alias feed', sourceType: 'rss', url: 'https://example.com/alias.xml' } }
+    ]]
+  ])
+  const shards = ['CORE_META', 'CONFIG', 'AUTH', 'LIBRARY', 'ARTICLE_STATE'].map(lane => {
+    const shard = { replicationLaneId: lane, frontierJson: '{}', fieldVersionStateJson: '{}', contentHash: '',
+      entityStateJson: JSON.stringify({ schemaVersion: 1, lane, entities: entities.get(lane) ?? [] }),
+      causalMetadataJson: lane === 'CORE_META' ? JSON.stringify({ aliasEdges }) : '{}',
+      genesisCoverageJson: '{}', deletionGenerationSummaryJson: '[]' }
+    return { ...shard, contentHash: snapshotShardContentHash(shard) }
+  })
+  const bundle: SyncSnapshotBundleWire = {
+    snapshotBundleId: 'alias-bundle', syncSpaceId: 'alias-parent', snapshotClass: 'WORKING',
+    genesisBaselineId: 'alias-base', rootHash: '', policyHash: 'pol', capturedAt: 100, shards, coverage: {}
+  }
+  return signTrustedBundle(state, { ...bundle, rootHash: snapshotRootHash(bundle) })
+}
+
 describe('DesktopSnapshotInstallService', () => {
+  it.each([
+    { ids: ['G1'], deleted: null }, { ids: ['G1', 'G2'], deleted: null },
+    { ids: ['G1'], deleted: 'G1' }, { ids: ['G1'], deleted: 'G2' }
+  ])('resolves signed group aliases $ids unless a tombstone covers $deleted', ({ ids, deleted }) => {
+    const db = testDb()
+    try {
+      const runtime = new SyncRuntimeRepository(db)
+      const state = new SyncStateRepository(db)
+      const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
+      new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness).prepareSpace(1, 'alias-parent', 100)
+      const root = bootstrapOwnerAuth(runtime, state, new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore()), 'alias-parent', 100)
+      const signed = aliasParentBundle(state, root, ids)
+      const installer = new DesktopSnapshotInstallService(db, runtime, state)
+      const lanes = new Set(['CORE_META', 'AUTH', 'LIBRARY'])
+      if (deleted) {
+        state.recordTombstone('alias-parent', 'group', deleted, 3, 'deleted', 100)
+        expect(() => installer.install(1, signed, 100, lanes)).toThrowError(/Missing group dependency/)
+        expect(db.prepare('SELECT 1 FROM feeds').get()).toBeUndefined()
+        return
+      }
+      installer.install(1, signed, 100, lanes)
+      expect(db.prepare("SELECT count(*) AS n FROM groups WHERE name='Shared'").get()?.n).toBe(1)
+      expect(db.prepare('SELECT g.name FROM groups g JOIN feeds f ON f.group_id=g.id').all()).toEqual([{ name: 'Shared' }])
+    } finally { db.close() }
+  })
+
   it.each([false, true])('installs snapshot with a historical checkpoint=%s', (historicalCheckpoint) => {
     const sourceDb = testDb()
     const targetDb = testDb()

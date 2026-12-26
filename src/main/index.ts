@@ -3093,17 +3093,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     syncStateRepository,
     syncLocalBlobStore
   )
-  const syncBusinessApplier = new DesktopSyncBusinessApplier(
-    desktopDatabase.connection,
-    syncStateRepository,
-    syncAiHistoryApplier,
-    syncLocalBlobStore,
-    articleFilterRepository,
-    websiteRuleRepository,
-    jsonRuleRepository,
-    rssHubSettingsRepository,
-    websitePreferenceRepository
-  )
+  // 主进程与快照 Worker 都接入实际 SQLite 配置仓库，远端更新不能再次发出本地操作。
+  const syncBusinessApplier = new DesktopSyncBusinessApplier(desktopDatabase.connection, syncStateRepository, {
+    ai: syncAiHistoryApplier, files: syncLocalBlobStore, filters: articleFilterRepository,
+    website: websiteRuleRepository, json: jsonRuleRepository, rsshub: rssHubSettingsRepository,
+    preferences: websitePreferenceRepository, library: libraryRepository
+  })
   const syncApplyCoordinator = new SyncApplyCoordinator(syncRuntimeRepository, syncStateRepository, syncBusinessApplier)
   const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
   const syncBlobTransfer = new DesktopSyncBlobTransferCoordinator(syncBlobState)
@@ -3214,7 +3209,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     signer: syncOperationSigner,
     apply: syncApplyCoordinator,
     installer: syncSnapshotInstaller,
-    blobs: { transfer: syncBlobTransfer, store: syncLocalBlobStore, business: syncBusinessApplier },
+    blobs: { transfer: syncBlobTransfer, store: syncLocalBlobStore, business: syncBusinessApplier.blobs },
     genesis: syncGenesisService,
     gc: syncStableGcCoordinator,
     reconcileExternalConfig: (syncSpaceId) => syncExternalConfigReconciler.reconcile(syncSpaceId),

@@ -1,5 +1,5 @@
 import type { SyncBlobManifest, SyncBlobUploadReservation, SyncEndpointSession, SyncPeerCapabilities } from '../../shared/sync-protocol'
-import type { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
+import type { BusinessBlobs } from './sync-business-blobs'
 import type { DesktopSyncBlobTransferCoordinator } from './sync-blob-transfer-coordinator'
 import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import type { DesktopSyncBlobStateService } from './sync-blob-state'
@@ -11,7 +11,8 @@ import { laneIsEnabled, type SessionScope } from './sync-session-scope'
 export interface BlobSources {
   store?: DesktopSyncLocalBlobStore
   transfer?: DesktopSyncBlobTransferCoordinator
-  business?: DesktopSyncBusinessApplier
+  business?: Pick<BusinessBlobs, 'shouldFetchBlob' | 'shouldRefillReferencedBlob' | 'canApplyWithoutBlob' |
+    'materializeArticleBlobOwnersFromLocal' | 'persist'>
   state: DesktopSyncBlobStateService
 }
 
@@ -138,8 +139,7 @@ export class SessionBlobIO {
     const { space, scope, now, progress } = this.peer
     for (const item of state.listRetryableReferencedBlobs(space, limit)) {
       const references = item.references.filter(owner => laneIsEnabled(scope.policy, owner.replicationLaneId) &&
-        business.shouldRefillReferencedBlob(space, owner.ownerEntityType, owner.ownerEntitySyncId,
-          owner.ownerEntityGeneration, owner.referenceKind))
+        business.shouldRefillReferencedBlob(space, owner))
       if (!references.length) continue
       const current = { manifest: item.manifest, references }
       this.authorize(current)
@@ -204,10 +204,8 @@ export class SessionBlobIO {
       store!.putVerified(item.manifest.hash, bytes)
       return
     }
-    const persist = refill ? business.persistAndMaterializeFetchedBlob : business.persistFetchedBlob
     for (const owner of item.references) {
-      persist.call(business, this.peer.space, owner.ownerEntityType, owner.ownerEntitySyncId,
-        owner.ownerEntityGeneration, owner.referenceKind, item.manifest, bytes)
+      business.persist(this.peer.space, owner, { manifest: item.manifest, bytes, refill })
     }
   }
 

@@ -1,13 +1,15 @@
+import { sharedCaptureFields } from './sync-genesis-field-capture'
+import { capturedFields, type CapturedField } from './sync-captured-field'
 import type { DatabaseSync } from 'node:sqlite'
 import { snapshotCaptureRecordTable } from './sync-frozen-database-context'
 import type { SyncReplicationLane } from '../../shared/sync-runtime'
 import type { SyncSnapshotRecord } from '../../shared/sync-paged-snapshot'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
-import type { SyncStateRepository, SyncFieldVersionRecord } from './sync-state-repository'
+import type { SyncStateRepository } from './sync-state-repository'
 import type { DesktopGenesisCut } from './sync-runtime-coordinator'
 import type { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
-import { canonicalJson, canonicalJsonValue } from './sync-operation-canonicalizer'
+import { canonicalJson } from './sync-operation-canonicalizer'
 import { SyncVersionToken } from './sync-version-token'
 import { feedConfigCaptureVariants, type FeedConfigVariant } from './sync-paged-feed-config'
 import { captureFieldOperationEvidence } from './sync-paged-operation-evidence'
@@ -41,7 +43,10 @@ export class SyncPagedSnapshotCapture {
     const config = feedConfigCaptureVariants({ database: this.options.database, space: this.options.cut.syncSpaceId,
       type: input.entityType, fields: input.fields })
     if (config) return config
-    return this.entityMembers(input).map(entitySyncId => ({ entitySyncId, generation: input.generation, fields: input.fields }))
+    const members = this.entityMembers(input)
+    return members.map(entitySyncId => ({
+      entitySyncId, generation: input.generation, fields: sharedCaptureFields(this.options, { ...input, entitySyncId }, members)
+    }))
   }
 
   /** 配置删除仍是存活寄存器的真实缺席值，不能因业务配置行消失而丢掉因果身份。 */
@@ -82,7 +87,7 @@ export class SyncPagedSnapshotCapture {
 
   /** 逐条保留已生效历史的全部字段候选，不能只保留 winner 后进行 GC。 */
   retainHistory(): void {
-    let pending: SyncFieldVersionRecord[] = [], bytes = 0
+    let pending: CapturedField[] = [], bytes = 0
     const flush = () => {
       if (!pending.length) return
       const last = pending.at(-1)!
@@ -90,7 +95,7 @@ export class SyncPagedSnapshotCapture {
       const budget = store.lifecycle.budget
       // 每批真实候选和来源由同一个写事务持有，不能在字段之间跨越提交边界。
       const retain = () => {
-        for (const field of pending) { snapshotCheckpoint(); state.retainFieldCandidate(field) }
+        for (const field of pending) { snapshotCheckpoint(); state.retainCapturedField(field) }
       }
       if (database.isTransaction) {
         // 同步导出由 Genesis 屏障原子提交，失败整包回滚，不产生可单独续跑的批次断点。
@@ -113,21 +118,12 @@ export class SyncPagedSnapshotCapture {
   }
 
   /** 全部原操作候选先编码为不可变 DTO，保留历史不能把赢家当作全部 effect。 */
-  private *historyCandidates(): Generator<SyncFieldVersionRecord> {
+  private *historyCandidates(): Generator<CapturedField> {
     const { runtime, state, cut } = this.options
     for (const operation of runtime.iterateOperationsForSnapshot(cut.syncSpaceId)) {
       const inboxState = state.findInboxState(operation.operationId)
       if (operation.buildStatus === 'REJECTED' || (inboxState != null && inboxState !== 'APPLIED')) continue
-      const payload = JSON.parse(operation.payloadJson) as Record<string, unknown>
-      const fields = operation.operationType === 'FIELD_SET' ? { [String(payload.field)]: payload.value }
-        : ['UPSERT', 'RELATION_SET'].includes(operation.operationType) ? (payload.fields ?? payload) as Record<string, unknown> : {}
-      for (const [fieldId, value] of Object.entries(fields)) {
-        yield { syncSpaceId: cut.syncSpaceId, entityType: operation.entityType,
-          entitySyncId: operation.entitySyncId, entityGeneration: operation.entityGeneration, fieldId,
-          versionToken: SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence),
-          valueJson: canonicalJsonValue(value), sourceOperationId: operation.operationId,
-          causalContextJson: operation.causalContextJson, logicalClock: operation.logicalClock, updatedAt: cut.capturedAt }
-      }
+      yield* capturedFields(state, operation, cut.capturedAt)
     }
   }
 

@@ -1,3 +1,4 @@
+import { evidenceFields } from './sync-signed-fields'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncPagedSnapshotManifest, SyncSnapshotRecord } from '../../shared/sync-paged-snapshot'
 import type { SyncCoverage, SyncOperationEnvelope } from '../../shared/sync-protocol'
@@ -42,16 +43,23 @@ export function captureOriginalOperation(input: { runtime: SyncRuntimeRepository
 /** 在任何业务清理前验证所有原作者、cutoff、字段载荷和 predecessor 证据。 */
 export function verifyPagedOperationEvidence(deps: Dependencies, input: { manifest: SyncPagedSnapshotManifest; store: SyncPagedSnapshotStore }): void {
   const stable = stableCoverage(deps.runtime, input.manifest.syncSpaceId)
+  for (const lane of input.manifest.lanes) {
+    verifyLane(deps, input, { stable, lane: lane.replicationLaneId })
+  }
+}
+
+/** 每个签名来源只验签、展开一次字段；同域内的每个字段仍须逐一匹配身份和承诺值。 */
+function verifyLane(deps: Dependencies, input: { manifest: SyncPagedSnapshotManifest; store: SyncPagedSnapshotStore },
+  context: { stable: SyncCoverage; lane: string }): void {
+  const { stable, lane } = context
   let previous: SyncOperationEnvelope | null = null
   let payload: Record<string, unknown> | null = null
-  for (const lane of input.manifest.lanes) for (const evidence of input.store.evidenceFields({ bundle: input.manifest.snapshotBundleId, lane: lane.replicationLaneId })) {
+  for (const evidence of input.store.evidenceFields({ bundle: input.manifest.snapshotBundleId, lane })) {
     const field = evidence.field
     snapshotTraceWork({ rows: 1 })
     const dot = parseOperationVersionToken(field.versionToken)
     if (!dot) continue
-    if (actorIsolated(deps.database, { space: input.manifest.syncSpaceId, actor: dot.actorIncarnationId })) throw new Error('DOT_COLLISION: Snapshot carries isolated actor history')
-    if (dot.sequence > (input.manifest.coverage[dot.replicationLaneId]?.[dot.actorIncarnationId] ?? 0)) throw new Error('SNAPSHOT_CORRUPTED: field operation exceeds signed coverage')
-    const stableDot = dot.sequence <= (stable[dot.replicationLaneId]?.[dot.actorIncarnationId] ?? 0)
+    const stableDot = checkCoverage(deps.database, { manifest: input.manifest, stable }, dot)
     const envelope = evidence.source
     if (!envelope) {
       if (!stableDot) throw new Error('REBASE_UNSAFE: provisional Snapshot field lacks original signed operation')
@@ -62,12 +70,21 @@ export function verifyPagedOperationEvidence(deps: Dependencies, input: { manife
       if (!peer) throw new Error('AUTH_FAILED: unknown Snapshot original author')
       deps.apply.verifySnapshotOperation(envelope, peer.publicKeySpkiBase64)
       previous = envelope
-      payload = JSON.parse(envelope.payloadJson) as Record<string, unknown>
+      payload = evidenceFields(envelope)
       snapshotTraceWork({ sources: 1, bytes: Buffer.byteLength(envelope.payloadJson) })
     }
     requireMatchingField({ space: input.manifest.syncSpaceId, field, operation: envelope, payload: payload!, store: input.store })
-    if (!stableDot) requirePredecessor({ ...input, field, lane: lane.replicationLaneId, stable })
+    if (!stableDot) requirePredecessor({ ...input, field, lane, stable })
   }
+}
+
+/** 只有未被隔离且位于签名覆盖内的操作才能参与；稳定前缀决定是否允许已 GC 的日志。 */
+function checkCoverage(database: DatabaseSync, input: { manifest: SyncPagedSnapshotManifest; stable: SyncCoverage },
+  dot: NonNullable<ReturnType<typeof parseOperationVersionToken>>): boolean {
+  const { stable } = input
+  if (actorIsolated(database, { space: input.manifest.syncSpaceId, actor: dot.actorIncarnationId })) throw new Error('DOT_COLLISION: Snapshot carries isolated actor history')
+  if (dot.sequence > (input.manifest.coverage[dot.replicationLaneId]?.[dot.actorIncarnationId] ?? 0)) throw new Error('SNAPSHOT_CORRUPTED: field operation exceeds signed coverage')
+  return dot.sequence <= (stable[dot.replicationLaneId]?.[dot.actorIncarnationId] ?? 0)
 }
 
 /** baseline 物化事务内恢复原操作与 Inbox；候选保留 sourceOperationId 供撤销定位。 */
@@ -139,20 +156,25 @@ function requireMatchingField(input: { space: string; field: SnapshotFieldMetada
   const dot = parseOperationVersionToken(field.versionToken)!
   if (space !== operation.syncSpaceId || dot.actorIncarnationId !== operation.actorIncarnationId || dot.replicationLaneId !== operation.replicationLaneId || dot.sequence !== operation.sequence ||
     field.entityType !== operation.entityType || field.entitySyncId !== operation.entitySyncId || field.generation !== operation.entityGeneration) throw new Error('SNAPSHOT_CORRUPTED: field identity differs from original signed operation')
+  requireCausalMetadata(input)
+  requireMatchingValue(input)
+}
+
+/** 因果上下文影响选胜，即使字段值相同也必须与签名时间和向量完全一致。 */
+function requireCausalMetadata(input: { field: SnapshotFieldMetadata; operation: SyncOperationEnvelope; store: SyncPagedSnapshotStore }): void {
+  const { field, operation } = input
   if (field.logicalClock !== operation.logicalClock || field.causalContextJson !== operation.causalContextJson) throw new Error('SNAPSHOT_CORRUPTED: field causal metadata differs from original signed operation')
   // 旧轻索引把缺省时钟映射为零；签名的真实零时钟必须精确确认，不能把缺省/null 当作零。
   if (field.logicalClock === 0 && input.store.fieldRecord(field).value.logicalClock !== operation.logicalClock)
     throw new Error('SNAPSHOT_CORRUPTED: field causal metadata differs from original signed operation')
-  requireMatchingValue(input)
 }
 
 /** 只核对当前字段，不能用同实体另一个已签名字段给伪造值背书。 */
 function requireMatchingValue(input: { field: SnapshotFieldMetadata; operation: SyncOperationEnvelope;
   payload: Record<string, unknown>; store: SyncPagedSnapshotStore }): void {
-  const { field, operation, payload } = input
-  const fields = (payload.fields ?? payload) as Record<string, unknown>
-  const actual = operation.operationType === 'FIELD_SET' ? payload.value : fields[field.fieldId]
-  if ((operation.operationType === 'FIELD_SET' && field.fieldId !== payload.field) || actual === undefined)
+  const { field, payload } = input
+  const actual = payload[field.fieldId]
+  if (!Object.hasOwn(payload, field.fieldId) || actual === undefined)
     throw new Error('SNAPSHOT_CORRUPTED: field does not match its original signed operation')
   const expected = canonicalJsonValue(actual)
   if (sha256Hex(expected) === field.valueDigest) return

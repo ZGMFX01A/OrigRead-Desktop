@@ -1,3 +1,9 @@
+import type { SyncOperationRecord } from '../../shared/sync-runtime'
+import { canonicalJsonValue, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
+import { makeAuth } from './server/server-auth-fixture'
+import { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
+import { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
+import { SyncVersionToken } from './sync-version-token'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +15,7 @@ import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { SyncIdentityRepository } from './sync-identity-repository'
-import { DesktopSyncLocalEvictionService } from './sync-alias-protocol'
+import { DesktopSyncAliasResolver, DesktopSyncLocalEvictionService } from './sync-alias-protocol'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
@@ -69,7 +75,7 @@ function profile() {
       })
     const gc = new DesktopSyncStableGcCoordinator({ runtime, state, blobs, blobState, genesis, installer })
     const maintenance = new SessionMaintenance({ runtime, gc, genesis })
-    return { db, sql, state, runtime, control, identity, builder, signer, blobs, blobState, genesis, maintenance, witness }
+    return { db, sql, state, runtime, control, identity, builder, signer, blobs, blobState, genesis, maintenance, witness, keys, dir }
   }
 }
 
@@ -106,9 +112,9 @@ function promote(local: Local) {
 /** 每个测试都走真实协商与正文管线，不依赖重放操作来物化首装正文。 */
 async function exchange(local: Local) {
   const { runtime, state, sql, blobs, blobState, builder, signer } = local
-  const business = new DesktopSyncBusinessApplier(sql, state, undefined, blobs)
-  const factory = new SessionFactory({ runtime, state, builder, signer, apply: new SyncApplyCoordinator(runtime, state),
-    blobs: { store: blobs, business, transfer: new DesktopSyncBlobTransferCoordinator(blobState) } })
+  const applier = new DesktopSyncBusinessApplier(sql, state, { files: blobs })
+  const factory = new SessionFactory({ runtime, state, builder, signer, apply: new SyncApplyCoordinator(runtime, state, applier),
+    blobs: { store: blobs, business: applier.blobs, transfer: new DesktopSyncBlobTransferCoordinator(blobState) } })
   const hub = new SyncMemoryHub()
   const device = runtime.findDeviceIdentity()!.deviceId
   hub.registerMember('space', device, signer.publicKeySpkiBase64(device))
@@ -246,4 +252,274 @@ describe('会话的持久边界', () => {
     expect(local.state.getCoverage('space').stableGc.ARTICLE_STATE).toEqual({ [operation.actorIncarnationId]: 1 })
     expect(local.sql.prepare('SELECT COUNT(*) AS n FROM sync_blob_persisted_ack').get()?.n).toBe(0)
   })
+})
+
+/** 使用正式签名、序号和作者因果向量，C 只观察 A，使本来败选的 B 再次胜出。 */
+function signedBody(keys: DesktopSyncDeviceSigningKeyStore, grant: string, actor: 'A' | 'B' | 'C') {
+  const ref = articleFullContentBlobRef(actor)
+  const payloadJson = canonicalJsonValue({ field: ref.field, value: ref.manifest.hash, blobRefs: [ref] })
+  const lanes = actor === 'C' ? [{ replicationLaneId: 'ARTICLE_STATE', actors: [{ actorIncarnationId: 'A', prefix: 1 }] }] : []
+  const op: SyncOperationRecord = {
+    operationId: operationId('space', actor, 'ARTICLE_STATE', 1), syncSpaceId: 'space', authorDeviceId: 'author',
+    actorIncarnationId: actor, replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: { A: 10, B: 9, C: 1 }[actor],
+    causalContextJson: canonicalJsonValue({ lanes, schemaVersion: 1 }), dependencyDotsJson: '[]', entityType: 'article',
+    entitySyncId: 'article', entityGeneration: 0, operationType: 'FIELD_SET', payloadSchemaVersion: 1, payloadJson,
+    schemaVersion: 1, authGrantId: grant, authEpoch: 0, createdWallClock: 1, payloadHash: sha256Hex(payloadJson),
+    signingDigest: '', authorSignature: null, buildStatus: 'SIGNED', createdAt: 1, updatedAt: 1
+  }
+  return toSyncOperationEnvelope({ ...op, signingDigest: operationSigningDigest(op),
+    authorSignature: keys.signBase64('author', operationSigningMaterial(op)) })
+}
+
+/** 创建一个有完整检查点的远端作者，按真实接收顺序应用前两篇正文。 */
+function pendingWinner(local: Local) {
+  const { runtime, state, sql, control, identity, keys, blobs } = local
+  control.prepareSpace(1, 'space', 1)
+  control.markActive(1, 2)
+  sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1);
+    INSERT INTO articles(id,account_id,feed_id,title,created_at,updated_at) VALUES('article',1,'feed','Title',1,1)`)
+  identity.insertMapping({ syncSpaceId: 'space', entityType: 'article', localId: 'article',
+    syncId: 'article', canonicalKey: null, generation: 0, createdAt: 1, updatedAt: 1 })
+  const profile = { syncSpaceId: 'space', authEpoch: 0, authorDeviceId: 'author', ownerDeviceId: 'author' }
+  state.registerPeer({ syncSpaceId: 'space', deviceId: 'author', publicKeySpkiBase64: keys.publicKeySpkiBase64('author'),
+    status: 'ACTIVE', authEpoch: 0, updatedAt: 1 })
+  const root = makeAuth(keys, { ...profile, objectType: 'SPACE_ROOT', payload: {} })
+  const checkpoint = makeAuth(keys, { ...profile, authSequence: 1, objectType: 'AUTH_STABILITY_CHECKPOINT',
+    payload: { acceptedPrefixByActorLane: { ARTICLE_STATE: { A: 1, B: 1, C: 1 } } } })
+  new DesktopAuthLedgerService(runtime, state).append('space', [root, checkpoint])
+  const apply = new SyncApplyCoordinator(runtime, state, new DesktopSyncBusinessApplier(sql, state, { files: blobs }))
+  for (const actor of ['A', 'B', 'C'] as const) {
+    const envelope = signedBody(keys, root.authObjectId, actor)
+    blobs.putUtf8Text(articleFullContentBlobRef(actor), actor)
+    expect(apply.ingest([envelope], { resolvePeerKey: (space, id) => state.findPeer(space, id) }).rejected).toEqual([])
+    if (actor !== 'C') expect(apply.applyPending('space').appliedOperationIds).toEqual([envelope.operationId])
+  }
+  return apply
+}
+
+it('正文历史胜者缺件时不确认应用，重开文件库后按真实胜者拉取并重放', async () => {
+  const open = profile()
+  const first = open()
+  const apply = pendingWinner(first)
+  const c = operationId('space', 'C', 'ARTICLE_STATE', 1)
+  const { hash, totalBytes } = articleFullContentBlobRef('B').manifest
+  first.blobs.remove(hash)
+  expect(apply.applyPending('space').deferredOperationIds).toEqual([c])
+  expect(first.sql.prepare("SELECT full_content_html FROM articles WHERE id='article'").get()?.full_content_html).toBeNull()
+  expect(first.state.getCoverage('space').applied.ARTICLE_STATE?.C ?? 0).toBe(0)
+  first.db.close()
+  const next = open()
+  expect(next.state.findInbox(c)).toMatchObject({ state: 'PENDING', lastError: 'BLOB_MISSING:' + hash })
+  const { session, pull } = await exchange(next)
+  await session.pushBlob!({ hash, totalBytes, offset: 0, bytes: Buffer.from('B'), isFinal: true })
+  const fetch = vi.spyOn(session, 'fetchBlob')
+  await pull.prepare()
+  expect(fetch.mock.calls.map(call => call[0])).toEqual([hash])
+  expect(next.sql.prepare("SELECT full_content_html FROM articles WHERE id='article'").get()?.full_content_html).toBe('B')
+  expect(next.sql.prepare("SELECT hash FROM sync_blob_reference WHERE owner_entity_type='article'").all()).toEqual([{ hash }])
+  expect(next.state.findInbox(c)?.state).toBe('APPLIED')
+  expect(next.state.getCoverage('space').applied.ARTICLE_STATE?.C).toBe(1)
+})
+
+/** 使用正式分页捕获及签名，不把共享物理行的临时收藏固化为另一个身份的永久 Genesis。 */
+function aliasCapture(local: Local) {
+  const { sql, runtime, control, dir, keys, blobs, state, builder } = local
+  const store = new SyncPagedSnapshotStore(sql)
+  const genesis = new DesktopGenesisSnapshotService(sql, runtime, control,
+    new ArticleFilterRepository(join(dir, 'filters.json'), sql), undefined, builder, keys, blobs,
+    undefined, undefined, undefined, undefined, {
+      store,
+      createCapture({ cut, snapshotBundleId }) {
+        const writer = new SyncSnapshotPageWriter({ snapshotBundleId, storage: store })
+        const capture = new SyncPagedSnapshotCapture({ database: sql, runtime, state, cut, writer, store, snapshotBundleId })
+        return { capture, finish: frontiers => writer.finish(frontiers) }
+      }
+    })
+  const cut = genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'alias-capture', now: 10 })
+  return { store, snapshotBundleId: cut.snapshotBundleId }
+}
+
+/** 给同一物理文章准备两个独立的零代 Genesis 寄存器和一个尚未稳定的真实签名字段。 */
+function provisionalStar(local: Local, aliasAuthor = false) {
+  const { runtime, state, sql, identity, keys, blobs } = local
+  sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1);
+    INSERT INTO articles(id,account_id,feed_id,title,is_starred,created_at,updated_at) VALUES('article',1,'feed','Title',0,1,1)`)
+  const first = local.genesis.run(1, 'space', 'initial-alias', 1)
+  const id = identity.findByLocalId('space', 'article', 'article')!.syncId
+  const alias = 'alias-article'
+  new DesktopSyncAliasResolver(sql, state).applyEdge('space', { targetEntityType: 'article',
+    leftSyncId: id, leftGeneration: 0, rightSyncId: alias, rightGeneration: 0 })
+  for (const entitySyncId of [id, alias]) {
+    const versionToken = SyncVersionToken.genesis(first.genesisBaselineId, 'ARTICLE_STATE', entitySyncId, 'isStarred')
+    state.upsertFieldVersion({ syncSpaceId: 'space', entityType: 'article', entitySyncId, entityGeneration: 0,
+      fieldId: 'isStarred', valueJson: 'false', versionToken, sourceOperationId: null, updatedAt: 1 })
+  }
+  const owner = runtime.findDeviceIdentity()!.deviceId
+  const grant = makeAuth(keys, { syncSpaceId: 'space', authEpoch: 0, authSequence: 1,
+    objectType: 'MEMBER_GRANT', authorDeviceId: owner, ownerDeviceId: owner, targetDeviceId: 'author',
+    payload: { publicKeySpkiBase64: keys.publicKeySpkiBase64('author') } })
+  new DesktopAuthLedgerService(runtime, state).append('space', [grant])
+  const payloadJson = '{"field":"isStarred","value":true}'
+  const op: SyncOperationRecord = {
+    operationId: operationId('space', 'peer', 'ARTICLE_STATE', 1), syncSpaceId: 'space', authorDeviceId: 'author',
+    actorIncarnationId: 'peer', replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: 1,
+    causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]', entityType: 'article',
+    entitySyncId: aliasAuthor ? alias : id, entityGeneration: 0, operationType: 'FIELD_SET', payloadSchemaVersion: 1, payloadJson,
+    schemaVersion: 1, authGrantId: grant.authObjectId, authEpoch: 0, createdWallClock: 1, payloadHash: sha256Hex(payloadJson),
+    signingDigest: '', authorSignature: null, buildStatus: 'SIGNED', createdAt: 1, updatedAt: 1
+  }
+  const envelope = toSyncOperationEnvelope({ ...op, signingDigest: operationSigningDigest(op),
+    authorSignature: keys.signBase64('author', operationSigningMaterial(op)) })
+  const apply = new SyncApplyCoordinator(runtime, state, new DesktopSyncBusinessApplier(sql, state, { files: blobs }))
+  expect(apply.ingest([envelope], { resolvePeerKey: (space, device) => state.findPeer(space, device) }).rejected).toEqual([])
+  expect(apply.applyPending('space').appliedOperationIds).toEqual([op.operationId])
+  expect(state.findInbox(op.operationId)?.authorizationState).toBe('PROVISIONAL_AUTHORIZED')
+  return { alias, id, apply, envelope }
+}
+
+it('WORKING 捕获保留同代各身份原始寄存器，不把临时收藏变成兄弟身份的 Genesis', () => {
+  const local = profile()()
+  const { alias, id, apply } = provisionalStar(local)
+  const starred = () => local.sql.prepare("SELECT is_starred FROM articles WHERE id='article'").get()?.is_starred
+  expect(starred()).toBe(1)
+  const { store, snapshotBundleId } = aliasCapture(local)
+  const scope = { snapshotBundleId, lane: 'ARTICLE_STATE', entityType: 'article', generation: 0 }
+  const values = (entitySyncId: string) => [...store.records({ ...scope, entitySyncId, kind: 'FIELD_VERSION', fieldId: 'isStarred' })]
+    .map(record => record.value.valueJson)
+  expect(values(alias)).toEqual(['false'])
+  expect(values(id)).toContain('true')
+  apply.applyRevocationRollback('space', { deviceId: 'author', coverage: {} })
+  expect(starred()).toBe(0)
+})
+
+// WORKING 安装仅选择本例真实存在的阅读库及两个必需的核心域。
+const READER_LANES = new Set(['CORE_META', 'AUTH', 'LIBRARY', 'ARTICLE_STATE'])
+
+/** 新库按签名历史建立信任；安装和撤销均使用正式 apply，快照签名本身不代替原操作。 */
+function legacyReader(source: Local) {
+  const target = profile()()
+  target.control.prepareSpace(1, 'space', 11)
+  const deviceId = source.runtime.findDeviceIdentity()!.deviceId
+  target.state.registerPeer({ syncSpaceId: 'space', deviceId, publicKeySpkiBase64: source.keys.publicKeySpkiBase64(deviceId),
+    status: 'ACTIVE', authEpoch: 0, updatedAt: 11 })
+  const business = new DesktopSyncBusinessApplier(target.sql, target.state, { files: target.blobs })
+  const apply = new SyncApplyCoordinator(target.runtime, target.state, business)
+  const ledger = new DesktopAuthLedgerService(target.runtime, target.state, apply)
+  ledger.append('space', source.runtime.listAuthObjects('space'), 11)
+  const installer = new DesktopSnapshotInstallService(target.sql, target.runtime, target.state,
+    undefined, undefined, business, undefined, undefined, undefined, undefined, { apply })
+  return { ...target, apply, ledger, installer, deviceId }
+}
+
+/** 旧格式不能伪造缺失的原作者。正常增量补齐后，尚在 PENDING 的操作可随真实前任一起原子安装。 */
+function receiveStar(target: ReturnType<typeof legacyReader>, envelope: ReturnType<typeof provisionalStar>['envelope']) {
+  const result = target.apply.ingest([envelope], { resolvePeerKey: (space, device) => target.state.findPeer(space, device) })
+  expect(result.rejected).toEqual([])
+  expect(target.state.findInbox(envelope.operationId)?.state).toBe('PENDING')
+}
+
+it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临时收藏，目标端可撤销：%s', mode => {
+  const source = profile()()
+  const stable = mode === 'stable'
+  const { id, alias, envelope } = provisionalStar(source, stable)
+  if (stable) {
+    new DesktopAuthLedgerService(source.runtime, source.state).issueStabilityCheckpoint('space', source.signer, 5)
+    expect(source.state.findInbox(envelope.operationId)?.authorizationState).toBe('STABLE_AUTHORIZED')
+  }
+  const cut = source.genesis.run(1, 'space', 'legacy-alias', 10)
+  const bundle = source.genesis.exportWire(cut.snapshotBundleId)
+  const shard = bundle.shards.find(item => item.replicationLaneId === 'ARTICLE_STATE')!
+  const versions = JSON.parse(shard.fieldVersionStateJson) as Array<Record<string, unknown>>
+  const positives = versions.filter(item => item.fieldId === 'isStarred' && item.valueJson === 'true')
+  expect(positives).toMatchObject([{ entitySyncId: stable ? alias : id, versionToken: SyncVersionToken.operation('peer', 'ARTICLE_STATE', 1) }])
+  const target = legacyReader(source)
+  const install = () => mode === 'stream'
+    ? target.installer.installStream(1, source.genesis.exportStreamManifest(cut.snapshotBundleId),
+      lane => source.genesis.exportStreamShard(cut.snapshotBundleId, lane), 12, READER_LANES)
+    : target.installer.install(1, bundle, 12, READER_LANES)
+  if (!stable) {
+    expect(install).toThrow('lacks original signed operation')
+    expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
+    expect(target.sql.prepare('SELECT 1 FROM articles').get()).toBeUndefined()
+    receiveStar(target, envelope)
+  }
+  install()
+  expect(target.sql.prepare('SELECT is_starred FROM articles').all()).toEqual([{ is_starred: 1 }])
+  const current = (key: string) => target.state.findFieldVersion('space', 'article', key, 'isStarred')
+  expect(current(stable ? alias : id)?.valueJson).toBe('true')
+  expect(current(stable ? id : alias)?.valueJson).toBe('false')
+  if (stable) return
+  expect(current(id)?.sourceOperationId).toBe(envelope.operationId)
+  expect(target.state.findInbox(envelope.operationId)).toMatchObject({ state: 'APPLIED', authorizationState: 'PROVISIONAL_AUTHORIZED' })
+  const revoke = makeAuth(source.keys, { syncSpaceId: 'space', authEpoch: 0, authSequence: 2, objectType: 'MEMBER_REVOKE',
+    authorDeviceId: target.deviceId, ownerDeviceId: target.deviceId, targetDeviceId: 'author', revokeCutoffByActorLane: {}, payload: {} })
+  target.ledger.append('space', [revoke], 13)
+  expect(target.state.findInbox(envelope.operationId)?.authorizationState).toBe('REVOKED')
+  expect(target.sql.prepare('SELECT is_starred FROM articles').get()?.is_starred).toBe(0)
+  expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
+  expect(target.state.getCoverage('space').received.ARTICLE_STATE?.peer).toBe(1)
+  expect(target.state.processedPrefix('space', 'ARTICLE_STATE', 'peer')).toBe(1)
+})
+
+it('旧包缺同代真实前任时不借用兄弟身份的值，也不消耗 PENDING 原操作', () => {
+  const source = profile()()
+  const { id, envelope } = provisionalStar(source)
+  source.sql.prepare("DELETE FROM sync_field_candidate WHERE entity_sync_id=? AND field_id='isStarred' AND source_operation_id IS NULL").run(id)
+  const cut = source.genesis.run(1, 'space', 'legacy-no-prior', 10)
+  const target = legacyReader(source)
+  receiveStar(target, envelope)
+  expect(() => target.installer.install(1, source.genesis.exportWire(cut.snapshotBundleId), 12, READER_LANES)).toThrow('lacks predecessor evidence')
+  expect(target.state.findInbox(envelope.operationId)?.state).toBe('PENDING')
+  expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
+})
+
+/** 用本机真实写入者和签名操作创建无成员、无检查点的复活快照，旧墓碑与新代同包存在。 */
+function ownerRevival(source: Local) {
+  const { sql, genesis, identity, runtime, state, witness, signer, builder, control } = source
+  sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1);
+    INSERT INTO articles(id,account_id,feed_id,title,is_starred,created_at,updated_at) VALUES('article',1,'feed','Title',0,1,1)`)
+  const initial = genesis.run(1, 'space', 'owner-first', 1)
+  const feed = identity.findByLocalId('space', 'feed', 'feed')!
+  const article = identity.findByLocalId('space', 'article', 'article')!
+  for (const row of [feed, article]) {
+    state.recordTombstone('space', row.entityType, row.syncId, row.generation, 'removed', 2)
+    identity.updateMappings([{ ...row, generation: row.generation + 1, updatedAt: 3 }])
+  }
+  const context = control.currentWritableContext(1, 4)!
+  const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
+  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+    entityType: 'article', entitySyncId: article.syncId, entityGeneration: article.generation + 1,
+    mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}'
+  }, [], 5))
+  builder.buildPending('space', 1, 6)
+  signer.signPending('space', 1, 7)
+  const op = runtime.listSignedOperations('space')[0]!
+  new DesktopSyncBusinessApplier(sql, state, {}).apply(op)
+  const revived = genesis.run(1, 'space', 'owner-revived', 10)
+  return { feed, article, initial: genesis.exportWire(initial.snapshotBundleId), revived: genesis.exportWire(revived.snapshotBundleId) }
+}
+
+it('无检查点的单 OWNER 工作包复用被删订阅和文章的本机键，并重建完整父子行', () => {
+  const source = profile()()
+  const { feed, article, initial, revived } = ownerRevival(source)
+  const target = legacyReader(source)
+  target.installer.install(1, initial, 12, READER_LANES)
+  const localFeed = target.identity.findBySyncId('space', 'feed', feed.syncId)!
+  const localArticle = target.identity.findBySyncId('space', 'article', article.syncId)!
+  target.sql.prepare('DELETE FROM articles WHERE id=?').run(localArticle.localId)
+  target.sql.prepare('DELETE FROM feeds WHERE id=?').run(localFeed.localId)
+  for (const row of [localFeed, localArticle]) target.state.recordTombstone('space', row.entityType, row.syncId, row.generation, 'removed', 13)
+  target.installer.install(1, revived, 14, READER_LANES)
+  expect(target.sql.prepare('SELECT a.id,a.feed_id,a.is_starred FROM articles a JOIN feeds f ON f.id=a.feed_id').all())
+    .toEqual([{ id: localArticle.localId, feed_id: localFeed.localId, is_starred: 1 }])
+  for (const row of [localFeed, localArticle]) {
+    expect(target.identity.findBySyncId('space', row.entityType, row.syncId)).toMatchObject({
+      generation: row.generation + 1, localId: row.localId, canonicalKey: row.canonicalKey
+    })
+  }
+  expect(target.state.findFieldVersion('space', 'article', article.syncId, 'isStarred')?.versionToken).toMatch(/^OPERATION_V1/)
+  expect(() => target.installer.install(1, initial, 15, READER_LANES)).toThrow(/behind local generation/)
 })

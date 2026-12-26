@@ -1,3 +1,4 @@
+import { signedEffects } from './sync-signed-fields'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { SnapshotFieldMetadata } from './sync-snapshot-derived-facts'
@@ -91,10 +92,10 @@ function snapshotEffectVerifier(database: DatabaseSync): Completion['requireEffe
 
 /** 完整签名 UPSERT 的所有 effect 均须有真实候选和 winner，不能按字段来源出现次数推算完成。 */
 function requirePromisedEffects(input: Completion & { source: SyncOperationEnvelope }): void {
-  const source = input.source, payload = JSON.parse(source.payloadJson) as Record<string, unknown>
+  const source = input.source
   if (!['FIELD_SET', 'UPSERT', 'RELATION_SET'].includes(source.operationType)) throw new Error(`SNAPSHOT_EFFECT_SOURCE_UNSUPPORTED: ${source.operationType}`)
-  const fields = source.operationType === 'FIELD_SET' ? { [String(payload.field)]: payload.value } : payload.fields ?? payload
-  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw new Error('SNAPSHOT_EFFECT_SOURCE_INVALID')
+  // 原始承诺缺一不可；额外派生的正式键已随实际快照字段逐一检验，不强求旧快照包含派生键。
+  const fields = signedEffects(source)
   for (const [field, value] of Object.entries(fields)) {
     const encoded = canonicalJsonValue(value)
     input.requireEffect(input.manifest.syncSpaceId, { field: { bundle: input.manifest.snapshotBundleId, lane: source.replicationLaneId,

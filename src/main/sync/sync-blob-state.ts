@@ -263,16 +263,7 @@ export class DesktopSyncBlobStateService {
         hash: string
       }>
       return {
-        manifest: {
-          hash: row.hash,
-          totalBytes: Number(row.total_bytes),
-          mediaType: row.media_type,
-          compression: row.compression,
-          encryptionInfoJson: row.encryption_info_json,
-          availabilityPolicy: row.availability_policy,
-          durability: row.durability,
-          referenceCount: Number(row.reference_count)
-        },
+        manifest: asManifest(row),
         references: references.map((reference) => ({
           replicationLaneId: reference.replication_lane_id,
           ownerEntityType: reference.owner_entity_type,
@@ -384,21 +375,18 @@ export class DesktopSyncBlobStateService {
     }))
     const manifests = [...new Set(references.map((reference) => reference.hash))].sort().map((hash) => {
       const row = this.requireManifest(hash)
-      return {
-        hash: row.hash,
-        totalBytes: Number(row.total_bytes),
-        mediaType: row.media_type,
-        compression: row.compression,
-        encryptionInfoJson: row.encryption_info_json,
-        availabilityPolicy: row.availability_policy,
-        durability: row.durability,
-        referenceCount: Number(row.reference_count)
-      } satisfies SyncBlobManifest
+      return asManifest(row)
     })
     return {
       manifestIndexJson: canonicalJson(JSON.stringify(manifests)),
       referenceIndexJson: canonicalJson(JSON.stringify(references))
     }
+  }
+
+  /** 重新胜出的旧正文沿用原清单，不以当前到达操作的另一份正文推断长度或持久性。 */
+  manifest(hash: string): SyncBlobManifest | null {
+    const row = this.findManifest(hash)
+    return row ? asManifest(row) : null
   }
 
   private findManifest(hash: string): BlobManifestRow | null {
@@ -446,4 +434,13 @@ function strongestDurability(
   if (!existing) return incoming
   const rank: Record<SyncBlobManifest['durability'], number> = { CACHE: 0, REHYDRATABLE: 1, SYNC_DURABLE: 2 }
   return rank[incoming] > rank[existing] ? incoming : existing
+}
+
+/** 协议、重试和历史重放使用相同的持久清单字段。 */
+function asManifest(row: BlobManifestRow): SyncBlobManifest {
+  return {
+    hash: row.hash, totalBytes: Number(row.total_bytes), mediaType: row.media_type,
+    compression: row.compression, encryptionInfoJson: row.encryption_info_json,
+    availabilityPolicy: row.availability_policy, durability: row.durability, referenceCount: Number(row.reference_count)
+  }
 }

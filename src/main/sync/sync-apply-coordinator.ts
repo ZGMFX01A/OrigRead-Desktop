@@ -1,6 +1,7 @@
 import { actorIsolated, isolateActor } from './sync-actor-integrity'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import type {
+  SyncBlobUploadReservation,
   SyncCoverage,
   SyncCoverageVector,
   SyncDiagnostic,
@@ -8,7 +9,7 @@ import type {
   SyncOperationBatchResult
 } from '../../shared/sync-protocol'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
-import { SyncStateRepository } from './sync-state-repository'
+import { SyncStateRepository, type SyncFieldVersionRecord, type RevocationCut } from './sync-state-repository'
 import {
   operationRecordFromWire,
   operationEnvelopeFromRecord,
@@ -27,6 +28,20 @@ export class SyncApplyDeferredError extends Error {
   }
 }
 
+/** 元数据事务必须回滚的正文缺件。回滚到保存点后，外层仅保存真实缺件和隐藏旧正文。 */
+export class PendingArticleBody extends SyncApplyDeferredError {
+  constructor(readonly request: SyncBlobUploadReservation, readonly suspend: () => void) {
+    super('BLOB_MISSING:' + request.manifest.hash)
+  }
+}
+
+interface PendingResult {
+  appliedOperationIds: string[]
+  deferredOperationIds: string[]
+  failedOperationIds: string[]
+  bodies: Map<string, SyncBlobUploadReservation>
+}
+
 export interface SyncPeerKey {
   publicKeySpkiBase64: string
   status: 'ACTIVE' | 'REVOKED'
@@ -36,13 +51,7 @@ export interface SyncPeerKey {
 export interface SyncApplyHandler {
   apply(operation: SyncOperationRecord): void
   canApplyProvisionally?(operation: SyncOperationRecord): boolean
-  rollbackField?(
-    syncSpaceId: string,
-    entityType: string,
-    entitySyncId: string,
-    field: string,
-    revokedOperationId: string
-  ): void
+  rollbackFields?(fields: readonly SyncFieldVersionRecord[], revoked: ReadonlySet<string>): void
 }
 
 export interface SyncRevocationRollbackResult {
@@ -186,10 +195,11 @@ export class SyncApplyCoordinator {
     return { acceptedOperationIds, duplicateOperationIds, rejected, diagnostics }
   }
 
-  applyPending(syncSpaceId: string, limit = 100, now = Date.now(), policyByLane: Record<string, string> = {}): { appliedOperationIds: string[]; deferredOperationIds: string[]; failedOperationIds: string[] } {
-    this.resumeRevokedRollbacks(syncSpaceId, now)
+  applyPending(syncSpaceId: string, limit = 100, now = Date.now(), policyByLane: Record<string, string> = {}): PendingResult {
+    this.resumeRejectedEffects(syncSpaceId, now)
     const appliedOperationIds: string[] = []
     const deferredOperationIds: string[] = []
+    const bodies = new Map<string, SyncBlobUploadReservation>()
     const failedOperationIds: string[] = []
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('Apply limit must be positive')
     let after: ReturnType<SyncStateRepository['listPendingInbox']>[number] | undefined
@@ -262,7 +272,12 @@ export class SyncApplyCoordinator {
                 )
               }
               if (stableCheckpointId) this.state.markAuthorizationStable(operation.operationId, stableCheckpointId)
-              this.handler.apply(operation)
+              const missing = this.materialize(operation)
+              if (missing) {
+                bodies.set(operation.operationId, missing)
+                deferredOperationIds.push(operation.operationId)
+                return
+              }
               this.state.markApplied(operation.operationId, now)
             })
             if (this.state.findInbox(inbox.operationId)?.state === 'APPLIED') appliedOperationIds.push(inbox.operationId)
@@ -277,32 +292,55 @@ export class SyncApplyCoordinator {
           }
         }
     }
-    return { appliedOperationIds, deferredOperationIds, failedOperationIds }
+    return { appliedOperationIds, deferredOperationIds, failedOperationIds, bodies }
   }
 
-  private resumeRevokedRollbacks(syncSpaceId: string, now = Date.now()): void {
-    const revoked = this.state.listRevokedRejectedInbox(syncSpaceId)
-    if (!revoked.length) return
-    if (!this.handler.rollbackField) {
-      throw new Error('REBASE_UNSAFE: rollback handler is unavailable')
+  /** 在写锁内撤回未完成的文章更新，保留原始 PENDING 操作供崩溃后重裁，不推进 Applied。 */
+  private materialize(operation: SyncOperationRecord): SyncBlobUploadReservation | undefined {
+    if (operation.entityType !== 'article') {
+      this.handler.apply(operation)
+      return
     }
-    for (const inbox of revoked) {
-      const remaining = this.state.findFieldVersionsBySourceOperation(syncSpaceId, inbox.operationId)
-      for (const field of remaining) {
-        this.handler.rollbackField(
-          syncSpaceId,
-          field.entityType,
-          field.entitySyncId,
-          field.fieldId,
-          inbox.operationId
-        )
-      }
-      this.state.recalculateAppliedCoverage(
-        syncSpaceId,
-        inbox.replicationLaneId,
-        inbox.actorIncarnationId,
-        now
-      )
+    try {
+      this.runtime.transaction(() => this.handler.apply(operation))
+    } catch (error) {
+      // 只有真实胜者缺件需要在同一写事务中隐藏已过期正文，其他业务失败沿用原始回滚路径。
+      if (!(error instanceof PendingArticleBody)) throw error
+      error.suspend()
+      this.state.markApplyFailure(operation.operationId, error.message)
+      return error.request
+    }
+  }
+
+  /** 直接拒绝的 Dot 从未应用，只修复前缀；已物化后撤销的 Dot 还要原子恢复业务和字段。 */
+  private resumeRejectedEffects(space: string, now: number): void {
+    const rejected = this.state.rejectedForRecovery(space)
+    if (!rejected.length) return
+    const revoked = rejected.filter(row => row.authorizationState === 'REVOKED').map(row => row.operationId)
+    this.runtime.writeTransaction(() => {
+      if (revoked.length) this.restoreFields(this.state.fieldsBySources(space, revoked), revoked)
+      this.rebuildPrefixes(space, rejected, now)
+    })
+  }
+
+  /** 调用时所有撤销来源已被标记，重裁不能再次选中同一尾段。 */
+  private restoreFields(fields: readonly SyncFieldVersionRecord[], revoked: readonly string[]): void {
+    if (!this.handler.rollbackFields) throw new Error('REBASE_UNSAFE: rollback handler is unavailable')
+    if (fields.length) this.handler.rollbackFields(fields, new Set(revoked))
+  }
+
+  /** 同一作者/域取最早拒绝点，不能把网络到达顺序当作序号顺序。 */
+  private rebuildPrefixes(space: string,
+    effects: readonly { actorIncarnationId: string; replicationLaneId: string; sequence: number }[], now: number
+  ): void {
+    const writers = new Map<string, { lane: string; actor: string; first: number }>()
+    for (const { replicationLaneId: lane, actorIncarnationId: actor, sequence } of effects) {
+      const key = JSON.stringify([lane, actor])
+      const prior = writers.get(key)
+      if (!prior || sequence < prior.first) writers.set(key, { lane, actor, first: sequence })
+    }
+    for (const { lane, actor, first } of writers.values()) {
+      this.state.recalculateAppliedCoverage({ space, lane, actor }, first, now)
     }
   }
 
@@ -412,82 +450,24 @@ export class SyncApplyCoordinator {
     return this.state.getCoverage(syncSpaceId)
   }
 
-  /**
-   * 当收到针对成员的 MEMBER_REVOKE 授权对象时，执行已应用操作的追溯撤销与业务补偿回滚。
-   *
-   * @param syncSpaceId 同步空间 ID
-   * @param targetDeviceId 被撤销的设备 ID
-   * @param revokeCutoffByActorLane 各 Lane/Actor 的有效截止前缀（此之后的 sequence 均作废）
-   * @param now 当前时间戳
-   * @return 回滚影响的操作 ID 与字段列表
-   */
-  applyRevocationRollback(
-    syncSpaceId: string,
-    targetDeviceId: string,
-    revokeCutoffByActorLane?: SyncCoverage | null,
-    now = Date.now()
-  ): SyncRevocationRollbackResult {
+  /** 成员撤销和任期切换共用一条原子回滚路径；先固定所有受影响字段，再排除整个尾段。 */
+  applyRevocationRollback(space: string, cut: RevocationCut, now = Date.now()): SyncRevocationRollbackResult {
     return this.runtime.writeTransaction(() => {
-      const operations = this.state.listAppliedProvisionalInbox(syncSpaceId)
-        .map((inbox) => this.runtime.findOperation(inbox.operationId))
-        .filter((op): op is SyncOperationRecord => Boolean(op && op.authorDeviceId === targetDeviceId &&
-          op.sequence > (revokeCutoffByActorLane?.[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0)))
+      const operations = this.state.provisionalEffects(space, cut)
       if (!operations.length) return { revokedOperationIds: [], rolledBackFields: [] }
-      if (!this.handler.rollbackField) throw new Error('REBASE_UNSAFE: rollback handler is unavailable')
-      const affected = operations.flatMap((op) => {
-        const fields = this.state.findFieldVersionsBySourceOperation(syncSpaceId, op.operationId)
-        if (fields.length === 0 && op.operationType !== 'FIELD_SET') {
-          throw new Error('REBASE_UNSAFE: ' + op.operationType + ' has no reconstructable field provenance')
-        }
-        return fields.map((field) => ({ field, operationId: op.operationId }))
-      })
-      // Exclude the entire revoked tail before resolving any replacement candidate.
-      for (const op of operations) this.state.markRevoked(op.operationId, now)
-      for (const { field, operationId } of affected) {
-        this.handler.rollbackField(syncSpaceId, field.entityType, field.entitySyncId, field.fieldId, operationId)
-      }
-      for (const op of operations) this.state.recalculateAppliedCoverage(syncSpaceId, op.replicationLaneId, op.actorIncarnationId, now)
-      return {
-        revokedOperationIds: operations.map((op) => op.operationId),
-        rolledBackFields: affected.map(({ field }) => `${field.entityType}:${field.entitySyncId}:${field.fieldId}`)
-      }
-    })
-  }
-
-  applyEpochTransitionRollback(
-    syncSpaceId: string,
-    previousEpochFinalAcceptedPrefixByActorLane: SyncCoverage,
-    newAuthEpoch: number,
-    now = Date.now()
-  ): SyncRevocationRollbackResult {
-    return this.runtime.writeTransaction(() => {
-      const operations = this.state.listAppliedProvisionalInbox(syncSpaceId)
-        .map((inbox) => this.runtime.findOperation(inbox.operationId))
-        .filter((op): op is SyncOperationRecord => Boolean(
-          op &&
-          (op.authEpoch ?? -1) < newAuthEpoch &&
-          op.sequence > (previousEpochFinalAcceptedPrefixByActorLane[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0)
-        ))
-      if (!operations.length) return { revokedOperationIds: [], rolledBackFields: [] }
-      if (!this.handler.rollbackField) throw new Error('REBASE_UNSAFE: rollback handler is unavailable')
-      const affected = operations.flatMap((op) => {
-        const fields = this.state.findFieldVersionsBySourceOperation(syncSpaceId, op.operationId)
-        if (fields.length === 0 && op.operationType !== 'FIELD_SET') {
-          throw new Error('REBASE_UNSAFE: ' + op.operationType + ' has no reconstructable field provenance')
-        }
-        return fields.map((field) => ({ field, operationId: op.operationId }))
-      })
-      for (const op of operations) this.state.markRevoked(op.operationId, now)
-      for (const { field, operationId } of affected) {
-        this.handler.rollbackField(syncSpaceId, field.entityType, field.entitySyncId, field.fieldId, operationId)
-      }
+      const revokedOperationIds = operations.map(op => op.operationId)
+      const fields = this.state.revocationFields(space, revokedOperationIds)
+      const sources = new Set(fields.map(field => field.sourceOperationId))
       for (const op of operations) {
-        this.state.recalculateAppliedCoverage(syncSpaceId, op.replicationLaneId, op.actorIncarnationId, now)
+        if (!sources.has(op.operationId) && op.operationType !== 'FIELD_SET') {
+          throw new Error('REBASE_UNSAFE: ' + op.operationType + ' has no reconstructable field provenance')
+        }
+        this.state.markRevoked(op.operationId, now)
       }
-      return {
-        revokedOperationIds: operations.map((op) => op.operationId),
-        rolledBackFields: affected.map(({ field }) => `${field.entityType}:${field.entitySyncId}:${field.fieldId}`)
-      }
+      this.restoreFields(fields, revokedOperationIds)
+      this.rebuildPrefixes(space, operations, now)
+      return { revokedOperationIds, rolledBackFields: fields.map(field =>
+        `${field.entityType}:${field.entitySyncId}:${field.fieldId}`) }
     })
   }
 

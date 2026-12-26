@@ -7,7 +7,7 @@ import { resolvePagedField, resolveIndexedPagedField } from './sync-paged-field-
 import type { SyncStateRepository, SyncFieldVersionRecord } from './sync-state-repository'
 import { SyncVersionToken } from './sync-version-token'
 import { canonicalJson } from './sync-operation-canonicalizer'
-import type { SyncReplicationLane } from '../../shared/sync-runtime'
+import type { SyncOperationRecord, SyncReplicationLane } from '../../shared/sync-runtime'
 
 /** 单订阅原子配置的寄存器字段；规则列表不随 Feed 别名归并。 */
 const FEED_FIELDS: Readonly<Record<string, string>> = { website_parse_preference: 'preference', rsshub_subscription_source: 'source' }
@@ -61,7 +61,8 @@ export function projectPagedFeedConfig(input: { store: SyncPagedSnapshotStore; b
 
 /** 增量和 tail 保持各逻辑寄存器独立，只对真实配置槽位进行联合物化。 */
 export function projectCurrentFeedConfig(input: { database: DatabaseSync; state: SyncStateRepository; space: string;
-  type: SyncEntityType; parent: Record<string, unknown>; members: ReadonlySet<string> }): Record<string, unknown> {
+  type: SyncEntityType; parent: Record<string, unknown>; members: ReadonlySet<string>;
+  pending?: { op: SyncOperationRecord; incoming: unknown } }): Record<string, unknown> {
   const field = FEED_FIELDS[input.type]
   if (!field || input.parent.feedGeneration == null) return input.parent
   const records = function* () {
@@ -78,8 +79,13 @@ export function projectCurrentFeedConfig(input: { database: DatabaseSync; state:
       const current = input.state.findFieldVersion(input.space, input.type, id, field)
       if (current?.entityGeneration === scope.generation) yield fieldRecord(current)
       yield* configHistory(input, { id, generation: scope.generation, field })
+      if (input.pending?.op.entitySyncId === id && input.pending.op.entityGeneration === scope.generation) {
+        yield pendingField(input.pending, field)
+      }
     }
   }
+  // 仅当最后一个成员也已删除时清空槽位；存在活跃候选时不得让删除顺序决定值。
+  if (input.parent.__syncAbsent === true && !hasConfiguration(records())) return input.parent
   const winner = JSON.parse(String(resolvePagedField({ records, fieldId: field }).value.valueJson)) as Record<string, unknown>
   if (Number(winner.feedGeneration) !== Number(input.parent.feedGeneration) || !input.members.has(String(winner.feedSyncId))) {
     throw new Error('CONFIG winner references another Feed generation')
@@ -113,4 +119,18 @@ function* configHistory(input: { database: DatabaseSync; space: string; type: Sy
     yield { kind: 'FIELD_VERSION', key: token, value: { fieldId: scope.field, versionToken: token, valueJson: canonicalJson(JSON.stringify(value)),
       causalContextJson: row.causal_context_json, logicalClock: row.logical_clock } }
   }
+}
+
+/** 提前结束时关闭候选生成器持有的 SQLite 游标。 */
+function hasConfiguration(records: Iterable<SyncSnapshotRecord>): boolean {
+  for (const record of records) return Boolean(record)
+  return false
+}
+
+/** 当前操作尚在 PENDING，局部败选也可能凭观察向量消解另一身份的旧胜者。 */
+function pendingField(pending: { op: SyncOperationRecord; incoming: unknown }, fieldId: string): SyncSnapshotRecord {
+  const { op, incoming } = pending
+  const versionToken = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence)
+  return { kind: 'FIELD_VERSION', key: versionToken, value: { fieldId, versionToken,
+    valueJson: canonicalJson(JSON.stringify(incoming)), logicalClock: op.logicalClock, causalContextJson: op.causalContextJson } }
 }

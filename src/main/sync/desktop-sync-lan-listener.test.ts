@@ -389,7 +389,8 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       runtime.writeTransaction(() => {
         for (const row of history.slice(1, LAN_BATCH_SIZE)) runtime.insertOperationIgnore(row)
         runtime.insertOperationIgnore({ ...history.at(-1)!, authorSignature: null, buildStatus: 'AWAITING_SIGNATURE' })
-        state.upsertCoverage(syncSpaceId, replicationLaneId, actorIncarnationId, { stableGcPrefix: last.toSequence })
+        state.upsertCoverage({ space: syncSpaceId, lane: replicationLaneId, actor: actorIncarnationId },
+          { stableGcPrefix: last.toSequence })
       })
       expect((await reader.requestOperations([range, last])).operations).toHaveLength(LAN_BATCH_SIZE)
       await expect(reader.requestOperations([{ ...range, fromSequence: 2 }, last])).rejects.toThrow(/409.*BASELINE_REQUIRED/)

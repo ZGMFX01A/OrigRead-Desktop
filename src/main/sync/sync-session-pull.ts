@@ -22,7 +22,7 @@ interface PullSources {
   scope: Pick<SessionScope, 'coverage' | 'policy' | 'paused' | 'enabled' | 'refresh'>
   auth: Pick<SessionAuth, 'checkpoint' | 'exchange'>
   inbox: SessionInbox
-  blobs: Pick<SessionBlobs, 'operations'>
+  blobs: Pick<SessionBlobs, 'operations' | 'winners'>
   progress: Pick<RoundProgress, 'pulled' | 'rejected' | 'stage' | 'diagnose' | 'continueLater'>
 }
 
@@ -49,13 +49,22 @@ export class SessionPull {
   async prepare(): Promise<void> {
     const { inbox, blobs, scope } = this.deps
     await blobs.operations('receive', inbox.pending(scope.paused))
-    inbox.drain(scope.policy)
+    await this.drain()
+  }
+
+  /** 先由受信操作重算真实缺口，取得胜者字节后再重放，不能凭 C 的附件下载完成确认 B 已物化。 */
+  async drain(): Promise<void> {
+    const { inbox, scope, blobs, progress } = this.deps
+    const bodies = inbox.drain(scope.policy)
+    if (!bodies.size) return
+    await blobs.winners(bodies.values())
+    if (inbox.drain(scope.policy).size) progress.continueLater()
   }
 
   /** 每个历史内目标固定，只有明确切换历史才抛弃旧目标；最后一批也要检查快照缺口。 */
   async receive(recovery: HistoryRecovery): Promise<void> {
     const { limits } = this.round
-    const { scope, progress, inbox } = this.deps
+    const { scope, progress } = this.deps
     let target = scope.coverage.retained
     for (let batch = 0; batch < limits.maxBatches; batch++) {
       const before = this.local()
@@ -76,7 +85,7 @@ export class SessionPull {
       progress.continueLater()
       return
     }
-    inbox.drain(scope.policy)
+    await this.drain()
   }
 
   /** 自产签名和已收件前缀共同构成本地知识，缺口不能用单个最大序号补平。 */
@@ -124,7 +133,7 @@ export class SessionPull {
 
   /** 本地持久化元数据后即可 ACK；业务投影、附件和连续 Applied 前缀单独报告。 */
   private async ingest(page: SyncOperationsPage, ranges: SyncRange[]): Promise<void> {
-    const { progress, apply, session, blobs, state, auth, inbox, scope } = this.deps
+    const { progress, apply, session, blobs, state, auth } = this.deps
     const { space, now, resolvePeerKey } = this.round
     validatePage(page, ranges, space)
     progress.pulled(page.operations.map(op => op.operationId))
@@ -141,7 +150,7 @@ export class SessionPull {
     for (const item of result.rejected) if (item.operationId) progress.rejected(item.operationId)
     progress.diagnose(...result.diagnostics)
     await auth.checkpoint()
-    inbox.drain(scope.policy)
+    await this.drain()
     await progress.stage('SYNCING_OPERATIONS')
     const local = state.getCoverage(space)
     await session.reportAppliedCoverage?.(local.applied)

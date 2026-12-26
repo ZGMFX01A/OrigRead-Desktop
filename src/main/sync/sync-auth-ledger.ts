@@ -118,7 +118,7 @@ export class DesktopAuthLedgerService {
             if (!coverageDominates(object.previousEpochFinalAcceptedPrefixByActorLane, stable)) {
               throw new Error('AUTH_FAILED: owner transition crosses stable history')
             }
-            if (!this.apply && hasProvisionalTail(this.runtime, this.state, space, object.previousEpochFinalAcceptedPrefixByActorLane, object.authEpoch)) {
+            if (!this.apply && this.state.provisionalEffects(space, epochCut(object)).length) {
               throw new Error('REBASE_UNSAFE: owner transition rollback is not configured')
             }
           } else {
@@ -164,28 +164,22 @@ export class DesktopAuthLedgerService {
               space, object.authEpoch, object.targetDeviceId!, object.previousEpochFinalAcceptedPrefixByActorLane, proof, rootKey
             )) throw new Error('AUTH_FAILED: invalid owner recovery proof')
           }
-          this.apply?.applyEpochTransitionRollback(
-            space,
-            object.previousEpochFinalAcceptedPrefixByActorLane,
-            object.authEpoch,
-            now
-          )
+          this.apply?.applyRevocationRollback(space, epochCut(object), now)
         }
         if (object.objectType === 'MEMBER_REVOKE') {
           if (!object.targetDeviceId) throw new Error('AUTH_FAILED: revoke target is missing')
-          const affected = this.state.listAppliedProvisionalInbox(space).map((row) => this.runtime.findOperation(row.operationId))
-            .filter((op) => op && op.authorDeviceId === object.targetDeviceId && op.sequence >
-              (object.revokeCutoffByActorLane?.[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))
+          const cut = { deviceId: object.targetDeviceId, coverage: object.revokeCutoffByActorLane ?? {} }
+          const affected = this.state.provisionalEffects(space, cut)
           const target = { space, deviceId: object.targetDeviceId }
           const checkpointStable = checkpointStableForDevice(this.runtime, target, latestStabilityCoverage(history))
           if (!coverageDominates(object.revokeCutoffByActorLane ?? {}, checkpointStable)) {
             throw new Error('AUTH_FAILED: revoke crosses AuthStabilityCheckpoint')
           }
           const stable = this.state.getCoverage(space).stableGc
-          if (affected.some((op) => op && op.sequence <= (stable[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))) throw new Error('AUTH_FAILED: revoke crosses stable history')
+          if (affected.some((op) => op.sequence <= (stable[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))) throw new Error('AUTH_FAILED: revoke crosses stable history')
           if (affected.length) {
             if (!this.apply) throw new Error('REBASE_UNSAFE: revocation rollback is not configured')
-            this.apply.applyRevocationRollback(space, object.targetDeviceId, object.revokeCutoffByActorLane, now)
+            this.apply.applyRevocationRollback(space, cut, now)
           }
         }
         const accepted = object.objectType === 'AUTH_STABILITY_CHECKPOINT' ? checkpointCoverage(object) : null
@@ -246,7 +240,7 @@ function checkpointCoverage(proof: SyncAuthProtocolObject): SyncCoverage {
 }
 
 /** 读取历史证明也使用同一规则，不因最新证明非法而退回更早的切点。 */
-function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverage {
+export function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverage {
   const proof = [...history].reverse().find(entry => entry.objectType === 'AUTH_STABILITY_CHECKPOINT')
   return proof ? checkpointCoverage(proof) : {}
 }
@@ -282,15 +276,7 @@ function revokeCutoff(runtime: SyncRuntimeRepository, target: RevokeTarget,
   return result
 }
 
-function hasProvisionalTail(
-  runtime: SyncRuntimeRepository,
-  state: SyncStateRepository,
-  space: string,
-  cut: SyncCoverage,
-  newEpoch: number
-): boolean {
-  return state.listAppliedProvisionalInbox(space)
-    .map((row) => runtime.findOperation(row.operationId))
-    .some((op) => Boolean(op && (op.authEpoch ?? -1) < newEpoch &&
-      op.sequence > (cut[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0)))
+/** 所有权切换仅撤销旧任期最终接收前缀之外的临时效果。 */
+function epochCut(object: SyncAuthProtocolObject) {
+  return { newEpoch: object.authEpoch, coverage: object.previousEpochFinalAcceptedPrefixByActorLane }
 }

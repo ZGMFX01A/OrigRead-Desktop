@@ -129,7 +129,7 @@ function restoreCoverage(state: SyncStateRepository, input: { manifest: SyncPage
   const previous = mergeCoverage(input.previous, state.getCoverage(input.manifest.syncSpaceId))
   for (const lane of input.manifest.lanes.map(value => value.replicationLaneId)) {
     const actors = new Set(Object.values(previous).flatMap(vector => Object.keys(vector[lane] ?? {})))
-    for (const actor of actors) state.upsertCoverage(input.manifest.syncSpaceId, lane, actor, {
+    for (const actor of actors) state.upsertCoverage({ space: input.manifest.syncSpaceId, lane, actor }, {
       receivedPrefix: previous.received[lane]?.[actor] ?? 0, appliedPrefix: previous.applied[lane]?.[actor] ?? 0,
       retainedPrefix: previous.retained[lane]?.[actor] ?? 0, stableGcPrefix: previous.stableGc[lane]?.[actor] ?? 0 }, input.now)
   }

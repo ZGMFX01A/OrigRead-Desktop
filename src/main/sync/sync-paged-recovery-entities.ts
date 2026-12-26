@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncSnapshotRecord } from '../../shared/sync-paged-snapshot'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
-import { resolveIndexedPagedField } from './sync-paged-field-resolver'
+import { parentRelation, relationGeneration, resolveIndexedPagedField } from './sync-paged-field-resolver'
 import { snapshotRecordKey } from './sync-snapshot-records'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import { commitSnapshotBatch, snapshotBatchCursor } from './sync-snapshot-batch-progress'
@@ -125,11 +125,18 @@ function mergedFields(input: RecoveryIndex, filter: EntityFilter & { fields: Rec
   const fields = { ...filter.fields }
   const group = { snapshotBundleId: input.workId, lane: filter.lane, entityType: filter.entityType,
     entitySyncId: filter.entitySyncId, generation: filter.generation, kind: 'FIELD_VERSION' as const }
+  const relation = parentRelation(filter.entityType)
   for (const fieldId of entityFieldIds(input, filter)) {
+    if (fieldId === relation?.generation) continue
     const winner = resolveIndexedPagedField({ candidates: () => input.store.derived.fields({ ...group, fieldId }),
       fieldId, readWinner: field => input.store.fieldRecord(field) })
     const name = filter.entityType === 'article' && fieldId === 'fullContentHtml' ? 'fullContentHash' : fieldId
     fields[name] = JSON.parse(String(winner.value.valueJson))
+    if (relation?.id === name) {
+      const generation = relationGeneration(input.store, group, winner)
+      if (generation == null) delete fields[relation.generation]
+      else fields[relation.generation] = generation
+    }
   }
   return fields
 }

@@ -46,7 +46,7 @@ it('clears obsolete RSSHub route and instance metadata on remote apply and rollb
     library.setRssHubDescriptor('rss-f', { ...descriptor, originalInput: 'rsshub://new/route', routePath: '/new/route' })
     applier.apply(op)
     expect(library.getRssHubDescriptor('rss-f')?.lastResolvedUrl).toBe(descriptor.lastResolvedUrl)
-    applier.rollbackField('space', 'rsshub_subscription_source', configId, 'source', op.operationId)
+    applier.rollbackFields(state.fieldsBySources('space', [op.operationId]), new Set([op.operationId]))
     expect(library.getRssHubDescriptor('rss-f')?.originalInput).toBe(descriptor.originalInput)
     expect(library.getRssHubDescriptor('rss-f')?.routePath).toBe('/old/route')
     expect(library.getRssHubDescriptor('rss-f')?.lastResolvedUrl).toBeNull()
@@ -220,11 +220,11 @@ it.each([0, 1])('restores actual pre-sync local value %s when an operation is re
     // A failed restoration must leave inbox and field metadata unchanged.
     const baseline = db.prepare('SELECT value_json FROM sync_field_rollback_baseline').get() as { value_json: string }
     db.prepare('DELETE FROM sync_field_rollback_baseline').run()
-    expect(() => coordinator.applyRevocationRollback('space', 'device-bad', {})).toThrow('baseline is unavailable')
+    expect(() => coordinator.applyRevocationRollback('space', { deviceId: 'device-bad', coverage: {} })).toThrow('baseline is unavailable')
     expect(state.findInbox(badOp.operationId)?.state).toBe('APPLIED')
     expect(state.findFieldVersion('space', 'article', 'remote-art-1', 'isStarred')?.sourceOperationId).toBe(badOp.operationId)
     db.prepare('INSERT INTO sync_field_rollback_baseline VALUES(?,?,?,?,?,?)').run('space', 'article', 'remote-art-1', 0, 'isStarred', baseline.value_json)
-    const result = coordinator.applyRevocationRollback('space', 'device-bad', {})
+    const result = coordinator.applyRevocationRollback('space', { deviceId: 'device-bad', coverage: {} })
     expect(result.revokedOperationIds).toEqual([badOp.operationId])
     expect(state.findInbox(badOp.operationId)?.state).toBe('REJECTED')
 

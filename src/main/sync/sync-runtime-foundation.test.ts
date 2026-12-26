@@ -53,10 +53,11 @@ describe('R10 SYNC-1 runtime foundation', () => {
       coordinator.prepareSpace(1, 'space-causal', 100)
       const context = coordinator.beginGenesisCapture(1, 'genesis-causal', 101)
       const state = new SyncStateRepository(database.connection)
-      state.upsertCoverage('space-causal', 'ARTICLE_STATE', 'remote', { receivedPrefix: 9, appliedPrefix: 4 }, 102)
+      const remote = { space: 'space-causal', lane: 'ARTICLE_STATE', actor: 'remote' }
+      state.upsertCoverage(remote, { receivedPrefix: 9, appliedPrefix: 4 }, 102)
       const draft = { entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET' as const, payloadJson: '{"field":"isStarred","value":false}' }
       const first = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', draft))
-      state.upsertCoverage('space-causal', 'ARTICLE_STATE', 'remote', { appliedPrefix: 9 }, 103)
+      state.upsertCoverage(remote, { appliedPrefix: 9 }, 103)
       const second = runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', draft))
       const observed = (raw: string) => JSON.parse(raw).lanes.find((lane: { replicationLaneId: string }) => lane.replicationLaneId === 'ARTICLE_STATE').actors.find((actor: { actorIncarnationId: string }) => actor.actorIncarnationId === 'remote').prefix
       expect(observed(first.causalContextJson)).toBe(4)

@@ -89,7 +89,7 @@ export class DesktopSyncStableGcCoordinator {
       AND replication_lane_id=? AND actor_incarnation_id=? AND sequence<=?`).run(...args)
     db.prepare(`DELETE FROM sync_outbox WHERE sync_space_id=? AND replication_lane_id=?
       AND actor_incarnation_id=? AND sequence<=? AND status='BUILT'`).run(...args)
-    this.sources.state.upsertCoverage(space, lane, actor, {
+    this.sources.state.upsertCoverage({ space, lane, actor }, {
       receivedPrefix: sequence, appliedPrefix: sequence, retainedPrefix: sequence,
       snapshotPrefix: sequence, stableGcPrefix: sequence
     }, now)

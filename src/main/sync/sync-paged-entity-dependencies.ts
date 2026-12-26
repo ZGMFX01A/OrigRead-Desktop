@@ -17,6 +17,28 @@ export const PAGED_ENTITY_DEPENDENCY_ORDER = ['group', 'feed', 'article', 'filte
   'conversation', 'message', 'tool_call', 'context_ref', 'evidence_block', 'citation_ref', 'citation_annotation',
   'conversation_article', 'citation_annotation_ref'] as const
 
+/** 仅阅读库的旧操作允许字符串父代次。字段证据仍保留原值，只对业务实体及其外键做数字投影。 */
+export function projectParentGeneration(type: string, field: string, raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  const relation = type === 'feed' && field === 'groupGeneration' || type === 'article' && field === 'feedGeneration'
+  if (!relation) return raw
+  const value = Number(raw)
+  if (!raw.trim() || !Number.isSafeInteger(value) || value < 0) throw new Error('SNAPSHOT_CORRUPTED: invalid parent generation')
+  return value
+}
+
+/** 同一套依赖校验适用于原包和重建实体；不能把空字符串或非法代次序列化为 null。 */
+function dependency(entityType: string, values: Readonly<Record<string, unknown>>, rule: [string, string, string?]) {
+  const [type, field, generation] = rule
+  const id = values[field]
+  if (typeof id !== 'string' || !id) throw new Error('SNAPSHOT_CORRUPTED: missing parent identity ' + entityType + '/' + field)
+  const value = generation ? projectParentGeneration(entityType, generation, values[generation]) : undefined
+  if (value != null && (!Number.isSafeInteger(value) || Number(value) < 0)) throw new Error('SNAPSHOT_CORRUPTED: invalid parent generation')
+  // 旧阅读库父 ID 没有配对代次时只允许零代，不能由更高代次的同名父实体满足。
+  const initial = entityType === 'feed' || entityType === 'article' ? 0 : undefined
+  return { entityType: type, entitySyncId: id, generation: value == null ? initial : Number(value) }
+}
+
 /** 同步身份与显式父代次共同定位依赖，缺失的强依赖直接暴露为快照损坏。 */
 export function pagedEntityDependencies(entityType: string, fields: Readonly<Record<string, unknown>>): {
   entityType: string; entitySyncId: string; generation?: number
@@ -29,10 +51,5 @@ export function pagedEntityDependencies(entityType: string, fields: Readonly<Rec
   const values = parentFields as Readonly<Record<string, unknown>>
   const rules = [...(DEPENDENCIES[entityType] ?? [])]
   if (entityType === 'citation_ref' && fields.evidenceBlockSyncId != null) rules.push(['evidence_block', 'evidenceBlockSyncId'])
-  return rules.map(([type, field, generation]) => {
-    if (typeof values[field] !== 'string' || !values[field]) throw new Error('SNAPSHOT_CORRUPTED: missing parent identity ' + entityType + '/' + field)
-    const value = generation ? values[generation] : undefined
-    if (value != null && (!Number.isSafeInteger(value) || Number(value) < 0)) throw new Error('SNAPSHOT_CORRUPTED: invalid parent generation')
-    return { entityType: type, entitySyncId: String(values[field]), generation: value == null ? undefined : Number(value) }
-  })
+  return rules.map(rule => dependency(entityType, values, rule))
 }

@@ -1,6 +1,6 @@
 import type { SyncBlobManifest, SyncBlobUploadReservation, SyncOperationEnvelope, SyncPayloadBlobRef } from '../../shared/sync-protocol'
 import type { SyncBlobReferenceRecord } from './sync-blob-state'
-import { SYNC_ARTICLE_FULL_CONTENT_FIELD, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, syncPayloadBlobRefs } from './sync-blob-payload'
+import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, syncPayloadBlobRefs } from './sync-blob-payload'
 import type { SnapshotBlobIndex } from './sync-paged-session-snapshots'
 import { laneIsEnabled, type SessionScope } from './sync-session-scope'
 import type { BlobSources, SessionBlobIO } from './sync-session-blob-io'
@@ -38,6 +38,13 @@ export class SessionBlobs {
     await this.transfer(direction, immediate)
   }
 
+  /** 历史胜者未必是本次到达的正文；沿用正式下载、授权复核和文件校验，成功后才允许重放。 */
+  async winners(requests: Iterable<SyncBlobUploadReservation>): Promise<void> {
+    for (const item of requests) {
+      await this.io.fetch(item, false, 'Required winning article Blob transfer is unavailable')
+    }
+  }
+
   /** 消费完成再清除，使维护后的第二次收尾仅处理新增引用。 */
   async flush(direction: Direction): Promise<void> {
     const queue = this.lazy[direction]
@@ -51,10 +58,11 @@ export class SessionBlobs {
     for (const { operation, refs } of batch) {
       if (!laneIsEnabled(this.scope.policy, operation.replicationLaneId)) continue
       for (const ref of refs) {
-        if (direction === 'receive' && !this.shouldFetch(operation, ref)) continue
+        const owner = operationOwner(operation, ref)
+        if (direction === 'receive' && this.business && !this.business.shouldFetchBlob(operation.syncSpaceId, owner)) continue
         const { manifest } = ref
         const item = groups.get(manifest.hash) ?? { manifest, references: [] }
-        item.references.push(operationOwner(operation, ref))
+        item.references.push(owner)
         groups.set(manifest.hash, item)
       }
     }
@@ -62,12 +70,6 @@ export class SessionBlobs {
       if (direction === 'send') await this.io.uploadOperation(item)
       else await this.io.fetch(item, this.optional(item.references), 'Remote endpoint or local runtime does not support required Blob transfer')
     }
-  }
-
-  /** 已主动清理的正文不能因重新拉取操作而复活。 */
-  private shouldFetch(operation: SyncOperationEnvelope, ref: SyncPayloadBlobRef): boolean {
-    return !this.business || this.business.shouldFetchBlob(operation.syncSpaceId, operation.entityType,
-      operation.entitySyncId, operation.entityGeneration, ref)
   }
 
   /** 每个分片独立验证引用归属，不能让其他分片的相同 hash 代替授权。 */
@@ -82,13 +84,7 @@ export class SessionBlobs {
         await this.materialize(item.manifest)
         continue
       }
-      const references = item.references.filter(owner => !this.business ||
-        this.business.shouldFetchBlob(space, owner.ownerEntityType, owner.ownerEntitySyncId,
-          owner.ownerEntityGeneration, {
-            field: owner.referenceKind === SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-              ? SYNC_ARTICLE_FULL_CONTENT_FIELD : owner.referenceKind,
-            referenceKind: owner.referenceKind, manifest: item.manifest
-          }))
+      const references = item.references.filter(owner => !this.business || this.business.shouldFetchBlob(space, owner))
       if (item.references.length && !references.length) continue
       await this.io.fetch({ manifest: item.manifest, references }, this.optional(references),
         'REBASE_UNSAFE: required Snapshot Blob transfer is unavailable')

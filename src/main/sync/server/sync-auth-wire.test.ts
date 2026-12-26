@@ -62,7 +62,7 @@ describe('signed single-owner AUTH history', () => {
     const state = new SyncStateRepository(db)
     const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     let fail = true
-    const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {}, rollbackField: () => {
+    const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {}, rollbackFields: () => {
       state.deleteFieldVersion('space-auth', 'article', 'article-1', 'isStarred')
       if (fail) throw new Error('baseline missing')
     } })
@@ -97,7 +97,7 @@ describe('signed single-owner AUTH history', () => {
     const runtime = new SyncRuntimeRepository(db)
     const state = new SyncStateRepository(db)
     const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {}, rollbackField: () => {} })
+    const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {}, rollbackFields: () => {} })
     const auth = new DesktopAuthLedgerService(runtime, state, apply)
     state.registerPeer({ syncSpaceId: 'space-stable', deviceId: 'owner', publicKeySpkiBase64: keys.publicKeySpkiBase64('owner'), status: 'ACTIVE', authEpoch: 0, updatedAt: 0 })
     const root = makeAuth(keys, { syncSpaceId: 'space-stable', authEpoch: 0, objectType: 'SPACE_ROOT', authorDeviceId: 'owner', ownerDeviceId: 'owner', payload: {} })

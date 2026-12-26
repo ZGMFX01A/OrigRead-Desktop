@@ -1,3 +1,6 @@
+import { sameRelationOrigin } from './sync-signed-fields'
+import { liveMembers, memberStatement } from './sync-business-components'
+import { capturedFields } from './sync-captured-field'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import { withFrozenSnapshotDatabase } from './sync-frozen-database-context'
 import { SyncRawSnapshotFreeze } from './sync-raw-snapshot-freeze'
@@ -49,7 +52,7 @@ import { DesktopSyncRuntimeCoordinator, type DesktopGenesisCut } from './sync-ru
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { requireGenesisCutFrontiers } from './sync-genesis-cut-frontiers'
-import { captureGenesisFieldVersion, type GenesisFieldCaptureInput, type GenesisFieldVersionSnapshot } from './sync-genesis-field-capture'
+import { type LegacyVariant, legacyCaptureVariants, legacyCandidates, captureGenesisFieldVersion, type GenesisFieldCaptureInput, type GenesisFieldVersionSnapshot } from './sync-genesis-field-capture'
 import {
   happensBefore,
   parseOperationVersionToken,
@@ -1254,25 +1257,36 @@ export class DesktopGenesisSnapshotService {
     const snapshotFieldVersion = (input: GenesisFieldCaptureInput): GenesisFieldVersionSnapshot =>
       captureGenesisFieldVersion({ database: this.database, state, cut }, input)
 
-    const add = (lane: SyncReplicationLane, entityType: string, localId: string, fields: Record<string, unknown>): void => {
+    // 单包和分页都保留共享行中各成员的真实身份，不能只输出持有本机主键的成员。
+    const legacyMembers = capture ? null : memberStatement(this.database)
+    // 同一文章的正文引用仅在有真实哈希时产生对应的正文寄存器。
+    const appendFields = (lane: SyncReplicationLane, entityType: string, variant: LegacyVariant): void => {
+      const { entitySyncId, generation } = variant
+      for (const [fieldId, value] of Object.entries(variant.fields)) {
+        // 正文由 Blob 引用传输，别名身份保留各自的真实候选及固定视图证据。
+        if (variant.evidence && !variant.evidence.has(fieldId)) continue
+        if (entityType === 'article' && fieldId === 'fullContentHash' && value == null) continue
+        const version = snapshotFieldVersion({ lane, entityType, entitySyncId, entityGeneration: generation,
+          fieldId: entityType === 'article' && fieldId === 'fullContentHash' ? SYNC_ARTICLE_FULL_CONTENT_FIELD : fieldId, value })
+        if (capture) capture.appendVersion({ lane, value: { ...version } })
+        else payloads[lane]!.fieldVersions.push(version)
+      }
+    }
+    // 先按本机键定位固定映射，再展开本代成员，确保别名也有独立字段证据。
+    const add = (lane: SyncReplicationLane, owner: { entityType: string; localId: string }, fields: Record<string, unknown>): void => {
+      const { entityType, localId } = owner
       requireExportableConfig(entityType, fields)
       const mapping = this.identities.findByLocalId(cut.syncSpaceId, entityType as Parameters<SyncIdentityRepository['findByLocalId']>[1], localId)
       if (!mapping) throw new Error(`Missing Genesis mapping for ${entityType}/${localId}`)
-      const variants = capture?.entityVariants({ entityType, entitySyncId: mapping.syncId, generation: mapping.generation, fields })
-        ?? [{ entitySyncId: mapping.syncId, generation: mapping.generation, fields }]
+      const member = { entityType, entitySyncId: mapping.syncId, generation: mapping.generation, fields }
+      const variants: LegacyVariant[] = capture ? capture.entityVariants(member) : legacyCaptureVariants({ database: this.database, state, cut }, member,
+        liveMembers(legacyMembers!, { ...member, entityGeneration: mapping.generation, syncSpaceId: cut.syncSpaceId }))
       for (const variant of variants) {
         const { entitySyncId, generation, fields: memberFields } = variant
         const entity: GenesisEntity = { entityType, entitySyncId, generation, fields: memberFields }
         if (capture) capture.append({ lane, kind: 'ENTITY', value: { ...entity } })
         else payloads[lane]!.entities.push(entity)
-        for (const [fieldId, value] of Object.entries(memberFields)) {
-          // 正文由 Blob 引用传输，别名身份保留各自的真实候选及固定视图证据。
-          if (capture && entityType === 'article' && fieldId === 'fullContentHash' && value == null) continue
-          const version = snapshotFieldVersion({ lane, entityType, entitySyncId, entityGeneration: generation,
-            fieldId: capture && entityType === 'article' && fieldId === 'fullContentHash' ? SYNC_ARTICLE_FULL_CONTENT_FIELD : fieldId, value })
-          if (capture) capture.appendVersion({ lane, value: { ...version } })
-          else payloads[lane]!.fieldVersions.push(version)
-        }
+        appendFields(lane, entityType, variant)
         capture?.appendCandidates({ lane, entityType, entitySyncId, generation })
       }
     }
@@ -1306,13 +1320,13 @@ export class DesktopGenesisSnapshotService {
           cut.capturedAt
         )
       }
-      add('AI_HISTORY', entityType, localId, JSON.parse(resolvedJson) as Record<string, unknown>)
+      add('AI_HISTORY', { entityType, localId }, JSON.parse(resolvedJson) as Record<string, unknown>)
     }
 
     const groups = this.database.prepare(`
       SELECT id,name FROM groups WHERE account_id=? ORDER BY id
     `).iterate(localAccountId) as Iterable<Row>
-    for (const row of groups) add('LIBRARY', 'group', String(row.id), {
+    for (const row of groups) add('LIBRARY', { entityType: 'group', localId: String(row.id) }, {
       name: String(row.name)
     })
 
@@ -1323,7 +1337,7 @@ export class DesktopGenesisSnapshotService {
     for (const row of feeds) {
       const groupMapping = this.identities.findByLocalId(cut.syncSpaceId, 'group', String(row.group_id))
       const groupSyncId = groupMapping?.syncId ?? null
-      add('LIBRARY', 'feed', String(row.id), {
+      add('LIBRARY', { entityType: 'feed', localId: String(row.id) }, {
         groupSyncId, groupGeneration: groupMapping?.generation ?? null, name: String(row.name), url: String(row.url),
         sourceType: String(row.source_type), icon: row.icon == null ? null : String(row.icon),
         isNotification: Number(row.is_notification) === 1, isFullContent: Number(row.is_full_content) === 1,
@@ -1377,7 +1391,7 @@ export class DesktopGenesisSnapshotService {
         fullContentHash = reference.manifest.hash
       }
 
-      add('ARTICLE_STATE', 'article', localArticleId, {
+      add('ARTICLE_STATE', { entityType: 'article', localId: localArticleId }, {
         feedSyncId, feedGeneration: feedMapping?.generation ?? null,
         title: String(row.title), url: row.url == null ? null : String(row.url),
         author: row.author == null ? null : String(row.author), publishedAt: row.published_at == null ? null : Number(row.published_at),
@@ -1386,19 +1400,6 @@ export class DesktopGenesisSnapshotService {
         imageUrl: row.image_url == null ? null : String(row.image_url), isUnread: Number(row.is_unread) === 1,
         isStarred: Number(row.is_starred) === 1, isReadLater: Number(row.is_read_later) === 1
       })
-      if (!capture) {
-      payloads.ARTICLE_STATE!.fieldVersions = payloads.ARTICLE_STATE!.fieldVersions.filter((version) =>
-        !(version.entityType === 'article' &&
-          version.entitySyncId === articleMapping.syncId &&
-          version.fieldId === 'fullContentHash')
-      )
-      if (fullContentHash) {
-        payloads.ARTICLE_STATE!.fieldVersions.push(
-          snapshotFieldVersion({ lane: 'ARTICLE_STATE', entityType: 'article', entitySyncId: articleMapping.syncId,
-            entityGeneration: articleMapping.generation, fieldId: SYNC_ARTICLE_FULL_CONTENT_FIELD, value: fullContentHash })
-        )
-      }
-      }
     }
 
     for (const rule of this.articleFilters.getAll()) {
@@ -1415,18 +1416,18 @@ export class DesktopGenesisSnapshotService {
         feedSyncId = feedMapping.syncId
         feedGeneration = feedMapping.generation
       }
-      add('CONFIG', 'filter_rule', rule.id, {
+      add('CONFIG', { entityType: 'filter_rule', localId: rule.id }, {
         keyword: rule.keyword, feedSyncId, feedGeneration, feedName: rule.feedName, type: rule.type, enabled: rule.enabled
       })
     }
     for (const rule of this.websiteRules?.listSyncRules() ?? []) {
-      add('CONFIG', 'website_rule', rule.id, { rule })
+      add('CONFIG', { entityType: 'website_rule', localId: rule.id }, { rule })
     }
     for (const rule of this.jsonRules?.listSyncRules() ?? []) {
-      add('CONFIG', 'json_rule', rule.id, { rule })
+      add('CONFIG', { entityType: 'json_rule', localId: rule.id }, { rule })
     }
     if (this.rssHubSettings) {
-      add('CONFIG', 'rsshub_settings', 'rsshub-settings', { settings: this.rssHubSettings.current() })
+      add('CONFIG', { entityType: 'rsshub_settings', localId: 'rsshub-settings' }, { settings: this.rssHubSettings.current() })
     }
     if (this.websiteParsePreferences) {
       const feedIds = new Set([...this.database.prepare('SELECT id FROM feeds WHERE account_id=?').iterate(localAccountId)].map(row => String(row.id)))
@@ -1435,7 +1436,7 @@ export class DesktopGenesisSnapshotService {
         if (!feedMapping) {
           throw new Error('Website parse preference references an unmapped feed ' + localFeedId)
         }
-        add('CONFIG', 'website_parse_preference', feedMapping.syncId, {
+        add('CONFIG', { entityType: 'website_parse_preference', localId: feedMapping.syncId }, {
           preference: {
             feedSyncId: feedMapping.syncId,
             feedGeneration: feedMapping.generation,
@@ -1458,7 +1459,7 @@ export class DesktopGenesisSnapshotService {
       if (!feedMapping) {
         throw new Error('RSSHub subscription source references an unmapped feed ' + row.feed_id)
       }
-      add('CONFIG', 'rsshub_subscription_source', feedMapping.syncId, {
+      add('CONFIG', { entityType: 'rsshub_subscription_source', localId: feedMapping.syncId }, {
         source: {
           feedSyncId: feedMapping.syncId,
           feedGeneration: feedMapping.generation,
@@ -1467,7 +1468,7 @@ export class DesktopGenesisSnapshotService {
       })
     }
 
-    capture?.appendAbsentFeedConfigs(localAccountId, input => add('CONFIG', input.type, input.localId, input.fields))
+    capture?.appendAbsentFeedConfigs(localAccountId, input => add('CONFIG', { entityType: input.type, localId: input.localId }, input.fields))
     const llm = new LlmChatRepository(this.database)
     if (capture) {
       for (const seed of llm.iterateGenesisPayloads(this.requireBlobStore())) addAi(seed.entityType, seed.localId, seed.payloadJson)
@@ -1565,25 +1566,11 @@ export class DesktopGenesisSnapshotService {
     for (const operation of this.runtime.iterateOperationsForSnapshot(cut.syncSpaceId)) {
       const inboxState = state.findInboxState(operation.operationId)
       if (operation.buildStatus === 'REJECTED' || (inboxState != null && inboxState !== 'APPLIED')) continue
-      const payload = JSON.parse(operation.payloadJson) as Record<string, unknown>
-      const fields = operation.operationType === 'FIELD_SET' ? { [String(payload.field)]: payload.value }
-        : ['UPSERT', 'RELATION_SET'].includes(operation.operationType) ? (payload.fields ?? payload) as Record<string, unknown> : {}
-      for (const [fieldId, value] of Object.entries(fields)) {
-        state.retainFieldCandidate({ syncSpaceId: cut.syncSpaceId, entityType: operation.entityType,
-          entitySyncId: operation.entitySyncId, entityGeneration: operation.entityGeneration, fieldId,
-          versionToken: SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence),
-          valueJson: canonicalJson(JSON.stringify(value)), sourceOperationId: operation.operationId,
-          causalContextJson: operation.causalContextJson, logicalClock: operation.logicalClock, updatedAt: cut.capturedAt })
-      }
+      for (const field of capturedFields(state, operation, cut.capturedAt)) state.retainCapturedField(field)
     }
-    const retainedCandidates = state.listFieldCandidates(cut.syncSpaceId)
+    const withCandidates = legacyCandidates(state.listFieldCandidates(cut.syncSpaceId))
     for (const payload of Object.values(payloads)) {
-      const versions = payload.fieldVersions.flatMap((winner) => [winner, ...retainedCandidates.filter((row) =>
-        row.entityType === winner.entityType && row.entitySyncId === winner.entitySyncId &&
-        row.entityGeneration === winner.entityGeneration && row.fieldId === winner.fieldId
-      ).map((row) => ({ entityType: row.entityType, entitySyncId: row.entitySyncId,
-        entityGeneration: row.entityGeneration, fieldId: row.fieldId, versionToken: row.versionToken,
-        valueJson: row.valueJson, causalContextJson: row.causalContextJson ?? null, logicalClock: row.logicalClock ?? null }))])
+      const versions = payload.fieldVersions.flatMap(withCandidates)
       payload.fieldVersions = sortSnapshotFieldVersions([...new Map(versions.map((row) =>
         [JSON.stringify([row.entityType,row.entitySyncId,row.entityGeneration,row.fieldId,row.versionToken]),row])).values()])
     }
@@ -2522,7 +2509,7 @@ function mergeSnapshotBusinessState(
           row.entitySyncId === local.entitySyncId &&
           row.entityGeneration === local.generation &&
           row.fieldId === generationField &&
-          sameSnapshotRelationVersionOrigin(row.versionToken, idWinner.versionToken)
+          sameRelationOrigin(row.versionToken, idWinner.versionToken)
         )
         .sort((a, b) =>
           Number(Boolean(a.causalContextJson)) - Number(Boolean(b.causalContextJson)) ||
@@ -2551,19 +2538,6 @@ function mergeSnapshotBusinessState(
     entities: sortSnapshotEntities(entities),
     fieldVersions: sortSnapshotFieldVersions(fieldVersions)
   }
-}
-
-function sameSnapshotRelationVersionOrigin(leftToken: string, rightToken: string): boolean {
-  if (leftToken === rightToken) return true
-  if (!leftToken.startsWith('GENESIS_V1|') || !rightToken.startsWith('GENESIS_V1|')) return false
-  const left = leftToken.split('|')
-  const right = rightToken.split('|')
-  return left.length === 6 &&
-    right.length === 6 &&
-    left[0] === right[0] &&
-    left[1] === right[1] &&
-    left[2] === right[2] &&
-    left[3] === right[3]
 }
 
 function assertMergeCompleteSnapshotOperationCandidates(

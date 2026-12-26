@@ -27,7 +27,9 @@ export function snapshotInstallRuntime(input: { database: DatabaseSync; userData
   const state = new SyncStateRepository(db)
   const blobs = new DesktopSyncLocalBlobStore(input.blobRoot)
   const ai = new DesktopAiHistoryApplier(db, state, blobs)
-  const business = new DesktopSyncBusinessApplier(db, state, ai, blobs, filters, website, json, rsshub, preferences)
+  const business = new DesktopSyncBusinessApplier(db, state, {
+    ai, files: blobs, filters, website, json, rsshub, preferences
+  })
   const apply = new SyncApplyCoordinator(runtime, state, business)
   return new DesktopSnapshotInstallService(db, runtime, state, filters, ai, business, website, json, rsshub, preferences, { apply })
 }

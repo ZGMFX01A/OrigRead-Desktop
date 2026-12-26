@@ -1,3 +1,4 @@
+import { groupParent } from './sync-business-identity'
 import { randomUUID } from 'node:crypto'
 import { snapshotTracePhase } from './sync-snapshot-trace'
 import type { SyncSnapshotJobs } from './sync-snapshot-jobs'
@@ -32,7 +33,8 @@ import { SyncIdentityRepository } from './sync-identity-repository'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import type { SyncFieldVersionRecord } from './sync-state-repository'
-import { SyncVersionResolver } from './sync-version-token'
+import { verifyLegacyWorking, type LegacySources } from './sync-legacy-working-evidence'
+import { legacyMapRows, projectLegacyAliases, readLegacyRegisters, restoreLegacyRegisters, type LegacyEntity } from './sync-legacy-alias-fields'
 import type { ArticleFilterRepository } from '../filter/article-filter-repository'
 import type { ArticleFilterRule, ArticleFilterRuleType } from '../../shared/filter-rules'
 import type { JsonRule } from '../../shared/json-source'
@@ -58,23 +60,13 @@ import { canonicalAuthObjectContent } from './sync-auth-wire'
 import { DesktopSyncAliasResolver, type SyncAliasEdgePayloadV1 } from './sync-alias-protocol'
 import { DesktopSyncBlobStateService, type SyncBlobReferenceRecord } from './sync-blob-state'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
-import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
+import type { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { dependenciesSatisfied } from './sync-apply-dependencies'
 import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
 import { articleCandidateKey, configRuleSyncId, feedCandidateKey } from './sync-canonical-identity'
 
 export class SnapshotCorruptedError extends Error {
   readonly code = 'SNAPSHOT_CORRUPTED' as const
-}
-
-function resolveSnapshotFieldCandidates(rows: SyncFieldVersionRecord[], field: string): string {
-  return SyncVersionResolver.resolve(rows.map((row) => {
-    const context = JSON.parse(row.causalContextJson ?? '{}')
-    return { versionToken: row.versionToken, valueJson: row.valueJson, logicalClock: row.logicalClock ?? 0,
-      observedGenesisBaselinesByLane: context.observedGenesisBaselinesByLane,
-      causalContext: Object.fromEntries((context.lanes ?? []).map((lane: { replicationLaneId: string; actors: Array<{ actorIncarnationId: string; prefix: number }> }) =>
-        [lane.replicationLaneId, Object.fromEntries(lane.actors.map((actor) => [actor.actorIncarnationId, actor.prefix]))])) }
-  }), field === 'isUnread' ? 'READ_WINS' : field === 'isStarred' ? 'STARRED_WINS' : 'DETERMINISTIC').versionToken
 }
 
 export class SnapshotDependencyMissingError extends Error {
@@ -211,7 +203,7 @@ export class DesktopSnapshotInstallService {
     private readonly state: SyncStateRepository,
     private readonly articleFilters?: ArticleFilterRepository,
     private readonly aiHistory?: DesktopAiHistoryApplier,
-    private readonly businessApplier?: DesktopSyncBusinessApplier,
+    private readonly businessApplier?: Pick<DesktopSyncBusinessApplier, 'apply' | 'blobs'>,
     private readonly websiteRules?: WebsiteRuleRepository,
     private readonly jsonRules?: JsonRuleRepository,
     private readonly rssHubSettings?: RssHubSettingsRepository,
@@ -698,6 +690,9 @@ export class DesktopSnapshotInstallService {
       return { snapshotBundleId: bundle.snapshotBundleId, syncSpaceId: bundle.syncSpaceId,
         materializedEntities: 0, rebasedLanes: [...presentLanes] }
     }
+    // 反向合并和续装前同样核对授权。未收齐临时原操作时不得将对端覆盖当作本机已验证知识。
+    const originals = verifyLegacyWorking({ runtime: this.runtime, state: this.state, apply: this.operationEvidence?.apply },
+      selectedBundle, this.workingLanes({ space: bundle.syncSpaceId, now }, source, sortedLanes))
     if (binding.lifecycleState === 'REBASE_PREPARE' &&
       existingStagedBundle?.rootHash === bundle.rootHash) {
       const capsule = this.database.prepare(`SELECT coverage_json,operation_ids_json
@@ -841,7 +836,9 @@ export class DesktopSnapshotInstallService {
           if (shard.replicationLaneId === 'AUTH') {
             this.validateAuthEntities(bundle.syncSpaceId, entities)
           }
-          for (const entity of entities) {
+          // 在同一安装事务内先恢复各身份寄存器，再按组件胜者物化，不能由实体排序决定共享行。
+          const projected = this.restoreFieldVersions({ space: bundle.syncSpaceId, now, originals }, shard.fieldVersionStateJson, entities)
+          for (const entity of projected) {
             if (!['filter_rule', 'website_rule', 'json_rule', 'rsshub_settings', 'website_parse_preference', 'rsshub_subscription_source', 'auth_ledger'].includes(entity.entityType)) {
               this.materializeEntity(localAccountId, bundle.syncSpaceId, entity, now)
               if (lane === 'AI_HISTORY') aiEntities.set(`${entity.entityType}:${entity.entitySyncId}`, entity.generation ?? 0)
@@ -849,10 +846,7 @@ export class DesktopSnapshotInstallService {
             }
           }
 
-          // 3.2 恢复 Field Versions（R10-06），结合实体真实字段值恢复 winner valueJson
-          this.restoreFieldVersions(bundle.syncSpaceId, shard.fieldVersionStateJson, entities, now)
-
-          // 3.3 恢复 generation-scoped Alias Edge 真源。
+          // 3.2 恢复 generation-scoped Alias Edge 真源。
           this.restoreAliasEdges(bundle.syncSpaceId, shard.causalMetadataJson, now)
 
         }
@@ -871,6 +865,13 @@ export class DesktopSnapshotInstallService {
           }
           const shard = source.load(lane)
           this.restoreTombstones(deleteScope, shard.deletionGenerationSummaryJson)
+        }
+
+        // 全部字段和业务行已写入，原始 PENDING 才可在同一事务中标为 APPLIED，保留后续撤销入口。
+        for (const original of originals.values()) {
+          this.operationEvidence!.apply.restoreSnapshotOperation(original, {
+            now, resolvePeerKey: (space, device) => this.state.findPeer(space, device)
+          })
         }
 
         // 4. 覆盖度重基线（Rebase Coverage）（R10-09, R10-10）
@@ -1085,7 +1086,7 @@ export class DesktopSnapshotInstallService {
         ...Object.keys(previous.stableGc[lane] ?? {})
       ])
       for (const actor of actors) {
-        this.state.upsertCoverage(syncSpaceId, lane, actor, {
+        this.state.upsertCoverage({ space: syncSpaceId, lane, actor }, {
           receivedPrefix: previous.received[lane]?.[actor] ?? 0,
           appliedPrefix: previous.applied[lane]?.[actor] ?? 0,
           retainedPrefix: previous.retained[lane]?.[actor] ?? 0,
@@ -1932,157 +1933,33 @@ export class DesktopSnapshotInstallService {
     }
   }
 
-  private restoreFieldVersions(
-    syncSpaceId: string,
-    json: string,
-    entities: Array<{ entityType: string; entitySyncId: string; generation?: number; fields?: Record<string, unknown> }>,
-    now: number
-  ): void {
-    if (!json || !json.trim() || json.trim() === '{}') return
+  /** 流式安装仍逐分片检查，不加载暂停域。仅阅读库字段允许临时授权。 */
+  private *workingLanes(scope: { space: string; now: number }, source: SnapshotShardSource, lanes: readonly string[]) {
+    if (source.paged) return
+    for (const lane of lanes) {
+      if (lane !== 'LIBRARY' && lane !== 'ARTICLE_STATE') continue
+      const shard = source.load(lane)
+      if (!shard.fieldVersionStateJson?.trim() || shard.fieldVersionStateJson.trim() === '{}') continue
+      const raw = JSON.parse(shard.fieldVersionStateJson)
+      const entities = this.parseEntities(shard.entityStateJson, lane)
+      const rows = Array.isArray(raw) ? raw : legacyMapRows(raw, entities)
+      yield { lane, registers: readLegacyRegisters(scope, entities, rows), map: !Array.isArray(raw) }
+    }
+  }
+
+  /** 数组格式保留全量候选；旧映射格式只能从 ENTITY 中恢复其字段原值。 */
+  private restoreFieldVersions(scope: { space: string; now: number; originals: LegacySources },
+    json: string, entities: LegacyEntity[]): LegacyEntity[] {
+    if (!json?.trim() || json.trim() === '{}') return entities
     try {
       const raw = JSON.parse(json) as unknown
-      if (Array.isArray(raw)) {
-        for (const value of raw as Array<Record<string, unknown>>) {
-          if (value.entityType != null && typeof value.entityType !== 'string') {
-            throw new SnapshotCorruptedError('Snapshot field-version entityType is invalid')
-          }
-          if (typeof value.entitySyncId !== 'string' || !value.entitySyncId.trim()) {
-            throw new SnapshotCorruptedError('Snapshot field-version entitySyncId is invalid')
-          }
-          if (typeof value.fieldId !== 'string' || !value.fieldId.trim()) {
-            throw new SnapshotCorruptedError('Snapshot field-version fieldId is invalid')
-          }
-          if (typeof value.versionToken !== 'string' || !value.versionToken.trim()) {
-            throw new SnapshotCorruptedError('Snapshot field-version versionToken is invalid')
-          }
-          if (typeof value.valueJson !== 'string') {
-            throw new SnapshotCorruptedError('Snapshot field-version valueJson is invalid')
-          }
-          const rowEntityType = value.entityType ?? ''
-          const entitySyncId = value.entitySyncId
-          const rowGeneration = value.entityGeneration == null ? null : Number(value.entityGeneration)
-          const fieldId = value.fieldId
-          const versionToken = value.versionToken
-          const candidates = entities.filter((candidate) => candidate.entitySyncId === entitySyncId)
-          if (!rowEntityType && candidates.length > 1) {
-            throw new SnapshotCorruptedError(
-              'Snapshot field-version entity type is ambiguous for ' + entitySyncId
-            )
-          }
-          const entity = rowEntityType
-            ? candidates.find((candidate) => candidate.entityType === rowEntityType)
-            : candidates[0]
-          if (!entity) {
-            throw new SnapshotCorruptedError(
-              'Snapshot field-version has no matching entity: ' + entitySyncId
-            )
-          }
-          if (rowEntityType && rowEntityType !== entity.entityType) {
-            throw new SnapshotCorruptedError('Snapshot field-version entity type does not match entity state')
-          }
-          const entityGeneration = entity.generation ?? 0
-          if (rowGeneration != null && (!Number.isSafeInteger(rowGeneration) || rowGeneration < 0 || rowGeneration !== entityGeneration)) {
-            throw new SnapshotCorruptedError('Snapshot field-version generation does not match entity state')
-          }
-          const causalContextJson = value.causalContextJson == null ? null : String(value.causalContextJson)
-          const logicalClock = value.logicalClock == null ? null : Number(value.logicalClock)
-          if (logicalClock != null && (!Number.isSafeInteger(logicalClock) || logicalClock < 0)) {
-            throw new SnapshotCorruptedError('Snapshot field-version logicalClock is invalid')
-          }
-          this.state.retainFieldCandidate({
-            syncSpaceId,
-            entityType: entity.entityType,
-            entitySyncId,
-            fieldId,
-            entityGeneration,
-            versionToken,
-            sourceOperationId: null,
-            valueJson: value.valueJson,
-            causalContextJson,
-            logicalClock,
-            updatedAt: now
-          })
-          const fieldCandidates = this.state.listFieldCandidates(syncSpaceId).filter((row) =>
-            row.entityType === entity.entityType && row.entitySyncId === entitySyncId &&
-            row.entityGeneration === entityGeneration && row.fieldId === fieldId &&
-            (raw as Array<Record<string, unknown>>).some((item) =>
-              item.entitySyncId === entitySyncId &&
-              item.fieldId === fieldId &&
-              item.versionToken === row.versionToken &&
-              (item.entityType == null || String(item.entityType) === entity.entityType) &&
-              (item.entityGeneration == null || Number(item.entityGeneration) === entityGeneration)
-            ))
-          const winner = resolveSnapshotFieldCandidates(fieldCandidates, fieldId)
-          this.state.upsertFieldVersion(fieldCandidates.find((row) => row.versionToken === winner)!)
-        }
-        return
-      }
-      const parsed = raw as { fields?: Record<string, Record<string, string>> }
-      const fieldVersions = parsed.fields ?? (parsed as unknown as Record<string, Record<string, string>>)
-      if (!fieldVersions || typeof fieldVersions !== 'object') return
-
-      const entityFieldsMap = new Map<string, Record<string, unknown>>()
-      const entityGenerationMap = new Map<string, number>()
-      for (const ent of entities) {
-        if (ent.fields) {
-          const key = `${ent.entityType}:${ent.entitySyncId}`
-          entityFieldsMap.set(key, ent.fields)
-          entityGenerationMap.set(key, ent.generation ?? 0)
-        }
-      }
-
-      for (const [entityKey, fields] of Object.entries(fieldVersions)) {
-        const colonIndex = entityKey.indexOf(':')
-        if (colonIndex <= 0 || colonIndex === entityKey.length - 1) {
-          throw new SnapshotCorruptedError('Snapshot field-version entity key is invalid: ' + entityKey)
-        }
-        const entityType = entityKey.slice(0, colonIndex)
-        const entitySyncId = entityKey.slice(colonIndex + 1)
-        const entityFields = entityFieldsMap.get(entityKey)
-        if (!entityFields || !entityGenerationMap.has(entityKey)) {
-          throw new SnapshotCorruptedError(
-            'Snapshot field-version has no matching entity: ' + entityKey
-          )
-        }
-        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-          throw new SnapshotCorruptedError(
-            'Snapshot field-version map is invalid for entity: ' + entityKey
-          )
-        }
-
-        for (const [fieldId, versionToken] of Object.entries(fields)) {
-          if (!fieldId.trim()) {
-            throw new SnapshotCorruptedError(
-              'Snapshot field-version has a blank fieldId for entity: ' + entityKey
-            )
-          }
-          if (typeof versionToken !== 'string' || !versionToken.trim()) {
-            throw new SnapshotCorruptedError(
-              'Snapshot field-version token is invalid for ' + entityKey + '/' + fieldId
-            )
-          }
-          if (!Object.prototype.hasOwnProperty.call(entityFields, fieldId)) {
-            throw new SnapshotCorruptedError(
-              'Snapshot field-version has no matching field value: ' + entityKey + '/' + fieldId
-            )
-          }
-          const rawVal = entityFields[fieldId]
-          const valueJson = JSON.stringify(rawVal)
-          this.state.upsertFieldVersion({
-            syncSpaceId,
-            entityType,
-            entitySyncId,
-            fieldId,
-            entityGeneration: entityGenerationMap.get(entityKey) ?? 0,
-            versionToken,
-            sourceOperationId: null,
-            valueJson,
-            updatedAt: now
-          })
-        }
-      }
-    } catch (e) {
-      throw new SnapshotCorruptedError(`Failed to parse fieldVersionStateJson: ${e instanceof Error ? e.message : String(e)}`)
+      const rows = Array.isArray(raw) ? raw : legacyMapRows(raw, entities)
+      const registers = readLegacyRegisters(scope, entities, rows)
+      const versions = restoreLegacyRegisters(this.state, registers, scope.originals)
+      return projectLegacyAliases({ database: this.database, space: scope.space }, entities, versions)
+    } catch (error) {
+      // 任何损坏的字段或来源都必须中止本轮安装，并由外层事务一并回滚业务行。
+      throw new SnapshotCorruptedError(`Failed to parse fieldVersionStateJson: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -2299,6 +2176,47 @@ export class DesktopSnapshotInstallService {
     else this.database.prepare('DELETE FROM rsshub_source_urls WHERE feed_id=?').run(mapping.localId)
   }
 
+  /** 旧单包可使用 groupId，显式父代次必须非负且可精确表示。 */
+  private groupReference(feed: string, fields: Record<string, unknown>) {
+    const id = String(fields.groupSyncId ?? fields.groupId ?? '')
+    if (!id.trim()) throw new SnapshotCorruptedError('Feed ' + feed + ' has no groupSyncId')
+    const generation = fields.groupGeneration == null ? null : Number(fields.groupGeneration)
+    if (generation != null && (!Number.isSafeInteger(generation) || generation < 0)) {
+      throw new SnapshotCorruptedError('Feed ' + feed + ' has invalid groupGeneration')
+    }
+    return { id, generation }
+  }
+
+  /** 订阅必须指向当前账户中同代且存活的组，不能用本地默认组替代缺失依赖。 */
+  private snapshotGroup(scope: { localAccountId: number; syncSpaceId: string }, feed: string, fields: Record<string, unknown>): string {
+    const { id, generation } = this.groupReference(feed, fields)
+    const { mapping, deleted } = groupParent({ database: this.database, identities: this.identities, aliases: this.aliases },
+      scope.syncSpaceId, { id, generation })
+    if (deleted || !mapping) throw new SnapshotDependencyMissingError(`Missing group dependency ${id} for feed ${feed}`)
+    if (mapping.generation !== (generation ?? 0)) {
+      throw new SnapshotCorruptedError(`Feed ${feed} references group ${id} generation ${generation}, but mapping is generation ${mapping.generation}`)
+    }
+    const group = this.database.prepare('SELECT 1 FROM groups WHERE id=? AND account_id=?').get(mapping.localId, scope.localAccountId)
+    if (!group) throw new SnapshotDependencyMissingError(`Missing group dependency ${id} for feed ${feed}`)
+    return mapping.localId
+  }
+
+  /** 复活时直接映射仍持有原主键；同代别名只在缺少直接映射时参与，不能掩盖本机更新代次。 */
+  private snapshotMapping(space: string, entity: { type: 'group' | 'feed' | 'article'; id: string; generation: number }, now: number) {
+    const { type, id, generation } = entity
+    const direct = this.identities.findBySyncId(space, type, id)
+    if (!direct) return this.aliases.resolveMapping(space, type, id, generation)
+    if (generation < direct.generation) {
+      throw new SyncLocalRecoverySnapshotRequiredError(
+        `LOCAL_RECOVERY_REQUIRED: Snapshot ${type} ${id} generation ${generation} is behind local generation ${direct.generation}`
+      )
+    }
+    if (generation === direct.generation) return direct
+    const restored = { ...direct, generation, updatedAt: now }
+    this.identities.updateMappings([restored])
+    return restored
+  }
+
   private materializeEntity(
     localAccountId: number,
     syncSpaceId: string,
@@ -2337,73 +2255,18 @@ export class DesktopSnapshotInstallService {
     }
 
     if (entityType === 'group') {
-      let mapping = this.identities.findBySyncId(syncSpaceId, 'group', entitySyncId)
-      const name = String(fields.name ?? 'Group')
-
-      if (mapping && generation < mapping.generation) {
-        throw new SyncLocalRecoverySnapshotRequiredError(
-          `LOCAL_RECOVERY_REQUIRED: Snapshot group ${entitySyncId} generation ${generation} is behind local generation ${mapping.generation}`
-        )
-      }
-      if (mapping && generation > mapping.generation) {
-        mapping = { ...mapping, generation, updatedAt: now }
-        this.identities.updateMappings([mapping])
-      }
-      if (mapping) {
-        // Group 协议只同步名称；默认组及排序属于本机账户，缺失字段不能将它们清零。
-        this.database.prepare('UPDATE groups SET name=? WHERE id=? AND account_id=?')
-          .run(name, mapping.localId, localAccountId)
-      } else {
-        // 全新本地主键生成，隔离 Source 端的 localId，杜绝覆写冲突（R10-02, R10-03）
-        const localId = randomUUID()
-        this.database.prepare(`
-          INSERT INTO groups(id,account_id,name)
-          VALUES(?,?,?)
-        `).run(localId, localAccountId, name)
-
-        this.identities.insertMapping({
-          syncSpaceId,
-          entityType: 'group',
-          localId,
-          syncId: entitySyncId,
-          canonicalKey: null,
-          generation,
-          createdAt: now,
-          updatedAt: now
-        })
-      }
+      const mapping = this.snapshotMapping(syncSpaceId, { type: entityType, id: entitySyncId, generation }, now)
+      const localId = mapping?.localId ?? randomUUID()
+      // Group 只同步名称；未删除的本机默认标志及顺序不随快照重置。
+      const result = this.database.prepare(`INSERT INTO groups(id,account_id,name) VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name WHERE groups.account_id=excluded.account_id`)
+        .run(localId, localAccountId, String(fields.name ?? 'Group'))
+      if (!result.changes) throw new SnapshotCorruptedError('Group belongs to another account')
+      if (!mapping) this.identities.insertMapping({ syncSpaceId, entityType, localId, syncId: entitySyncId,
+        canonicalKey: null, generation, createdAt: now, updatedAt: now })
     } else if (entityType === 'feed') {
-      let mapping = this.aliases.resolveMapping(syncSpaceId, 'feed', entitySyncId, generation)
-      const groupSyncId = fields.groupSyncId ? String(fields.groupSyncId) : (fields.groupId ? String(fields.groupId) : null)
-      const groupGeneration = fields.groupGeneration == null ? null : Number(fields.groupGeneration)
-      if (!groupSyncId?.trim()) {
-        throw new SnapshotCorruptedError('Feed ' + entitySyncId + ' has no groupSyncId')
-      }
-      if (groupGeneration != null && (!Number.isSafeInteger(groupGeneration) || groupGeneration < 0)) {
-        throw new SnapshotCorruptedError('Feed ' + entitySyncId + ' has invalid groupGeneration')
-      }
-      let groupLocalId = 'DEFAULT_GROUP_ID'
-      if (groupSyncId) {
-        const groupMapping = this.identities.findBySyncId(syncSpaceId, 'group', groupSyncId)
-        if (!groupMapping) {
-          throw new SnapshotDependencyMissingError(`Missing group dependency ${groupSyncId} for feed ${entitySyncId}`)
-        }
-        if (groupGeneration != null) {
-          if (!Number.isSafeInteger(groupGeneration) || groupGeneration < 0) {
-            throw new SnapshotCorruptedError(`Feed ${entitySyncId} has invalid groupGeneration`)
-          }
-          if (groupMapping.generation !== groupGeneration) {
-            throw new SnapshotCorruptedError(
-              `Feed ${entitySyncId} references group ${groupSyncId} generation ${groupGeneration}, but mapping is generation ${groupMapping.generation}`
-            )
-          }
-        } else if (groupMapping.generation > 0) {
-          throw new SnapshotCorruptedError(
-            `Feed ${entitySyncId} omits groupGeneration for revived group ${groupSyncId}`
-          )
-        }
-        groupLocalId = groupMapping.localId
-      }
+      let mapping = this.snapshotMapping(syncSpaceId, { type: entityType, id: entitySyncId, generation }, now)
+      const groupLocalId = this.snapshotGroup({ localAccountId, syncSpaceId }, entitySyncId, fields)
 
       const name = String(fields.name ?? 'Feed')
       const url = String(fields.url ?? '')
@@ -2449,53 +2312,24 @@ export class DesktopSnapshotInstallService {
           this.identities.insertMapping(mapping)
         }
       }
-      if (mapping && generation < mapping.generation) {
-        throw new SyncLocalRecoverySnapshotRequiredError(
-          `LOCAL_RECOVERY_REQUIRED: Snapshot feed ${entitySyncId} generation ${generation} is behind local generation ${mapping.generation}`
-        )
-      }
-      if (mapping && generation > mapping.generation) {
-        mapping = { ...mapping, generation, updatedAt: now }
-        this.identities.updateMappings([mapping])
-      }
 
-      if (mapping) {
-        // URL 是可变业务字段，既有候选键随持久身份保留。
-        this.database.prepare(`
-          UPDATE feeds SET group_id=?,name=?,url=?,source_page_url=?,source_type=?,icon=?,is_notification=?,
-                          is_full_content=?,is_browser=?,dynamic_rendering=?,updated_at=?
-          WHERE id=? AND account_id=?
-        `).run(groupLocalId, name, url, sourcePageUrl, sourceType, icon, isNotification, isFullContent, isBrowser, dynamicRendering, updatedAt, mapping.localId, localAccountId)
-      } else {
-        const localId = randomUUID()
-        this.database.prepare(`
-          INSERT INTO feeds(id,account_id,group_id,name,url,source_page_url,source_type,icon,is_notification,
-                           is_full_content,is_browser,dynamic_rendering,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        `).run(localId, localAccountId, groupLocalId, name, url, sourcePageUrl, sourceType, icon, isNotification, isFullContent, isBrowser, dynamicRendering, createdAt, updatedAt)
-
-        this.identities.insertMapping({
-          syncSpaceId,
-          entityType: 'feed',
-          localId,
-          syncId: entitySyncId,
-          canonicalKey: canonicalFeedKey,
-          generation,
-          createdAt: now,
-          updatedAt: now
-        })
-      }
+      // 删除保留映射；UPSERT 既可重建原行，也保留存量行的候选键和创建时间。
+      const localId = mapping?.localId ?? randomUUID()
+      const result = this.database.prepare(`INSERT INTO feeds(id,account_id,group_id,name,url,source_page_url,source_type,icon,
+          is_notification,is_full_content,is_browser,dynamic_rendering,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET group_id=excluded.group_id,name=excluded.name,url=excluded.url,
+          source_page_url=excluded.source_page_url,source_type=excluded.source_type,icon=excluded.icon,
+          is_notification=excluded.is_notification,is_full_content=excluded.is_full_content,is_browser=excluded.is_browser,
+          dynamic_rendering=excluded.dynamic_rendering,updated_at=excluded.updated_at
+        WHERE feeds.account_id=excluded.account_id`)
+        .run(localId, localAccountId, groupLocalId, name, url, sourcePageUrl, sourceType, icon, isNotification,
+          isFullContent, isBrowser, dynamicRendering, createdAt, updatedAt)
+      if (!result.changes) throw new SnapshotCorruptedError('Feed belongs to another account')
+      if (!mapping) this.identities.insertMapping({ syncSpaceId, entityType, localId, syncId: entitySyncId,
+        canonicalKey: canonicalFeedKey, generation, createdAt: now, updatedAt: now })
     } else if (entityType === 'article') {
-      let mapping = this.aliases.resolveMapping(syncSpaceId, 'article', entitySyncId, generation)
-      if (mapping && generation < mapping.generation) {
-        throw new SyncLocalRecoverySnapshotRequiredError(
-          `LOCAL_RECOVERY_REQUIRED: Snapshot article ${entitySyncId} generation ${generation} is behind local generation ${mapping.generation}`
-        )
-      }
-      if (mapping && generation > mapping.generation) {
-        mapping = { ...mapping, generation, updatedAt: now }
-        this.identities.updateMappings([mapping])
-      }
+      const mapping = this.snapshotMapping(syncSpaceId, { type: entityType, id: entitySyncId, generation }, now)
       const feedSyncId = fields.feedSyncId ? String(fields.feedSyncId) : (fields.feedId ? String(fields.feedId) : null)
       const feedGeneration = fields.feedGeneration == null ? null : Number(fields.feedGeneration)
       if (!feedSyncId) {
@@ -2546,59 +2380,26 @@ export class DesktopSnapshotInstallService {
       const createdAt = Number(fields.createdAt ?? now)
       const updatedAt = Number(fields.updatedAt ?? now)
 
-      let localArticleId: string
-      if (mapping) {
-        this.database.prepare(`
-          UPDATE articles SET
-            feed_id=?,title=?,url=?,author=?,published_at=?,description=?,content_html=?,image_url=?,
-            is_unread=?,is_starred=?,is_read_later=?,updated_at=?
-          WHERE id=? AND account_id=?
-        `).run(
-          feedLocalId,
-          title,
-          url,
-          author,
-          publishedAt,
-          description,
-          contentHtml,
-          imageUrl,
-          isUnread,
-          isStarred,
-          isReadLater,
-          updatedAt,
-          mapping.localId,
-          localAccountId
-        )
-        localArticleId = mapping.localId
-      } else {
-        const localId = randomUUID()
-        this.database.prepare(`
-          INSERT INTO articles(id,account_id,feed_id,title,url,author,published_at,description,
-                              content_html,full_content_html,image_url,is_unread,is_starred,is_read_later,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        `).run(localId, localAccountId, feedLocalId, title, url, author, publishedAt, description, contentHtml, null, imageUrl, isUnread, isStarred, isReadLater, createdAt, updatedAt)
-
-        this.identities.insertMapping({
-          syncSpaceId,
-          entityType: 'article',
-          localId,
-          syncId: entitySyncId,
-          canonicalKey: canonicalArticleKey,
-          generation,
-          createdAt: now,
-          updatedAt: now
-        })
-        localArticleId = localId
-      }
+      // 只有真实新建的行初始化空正文；既有行的本地正文由经验证的 Blob 引用单独管理。
+      const localArticleId = mapping?.localId ?? randomUUID()
+      const result = this.database.prepare(`INSERT INTO articles(id,account_id,feed_id,title,url,author,published_at,description,
+          content_html,full_content_html,image_url,is_unread,is_starred,is_read_later,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET feed_id=excluded.feed_id,title=excluded.title,url=excluded.url,
+          author=excluded.author,published_at=excluded.published_at,description=excluded.description,
+          content_html=excluded.content_html,image_url=excluded.image_url,is_unread=excluded.is_unread,
+          is_starred=excluded.is_starred,is_read_later=excluded.is_read_later,updated_at=excluded.updated_at
+        WHERE articles.account_id=excluded.account_id`)
+        .run(localArticleId, localAccountId, feedLocalId, title, url, author, publishedAt, description, contentHtml,
+          imageUrl, isUnread, isStarred, isReadLater, createdAt, updatedAt)
+      if (!result.changes) throw new SnapshotCorruptedError('Article belongs to another account')
+      if (!mapping) this.identities.insertMapping({ syncSpaceId, entityType, localId: localArticleId, syncId: entitySyncId,
+        canonicalKey: canonicalArticleKey, generation, createdAt: now, updatedAt: now })
       if (fullContentHash) {
-        this.businessApplier?.materializeSnapshotArticleFullContent(
-          syncSpaceId,
-          entitySyncId,
-          generation,
-          localAccountId,
-          localArticleId,
-          fullContentHash
-        )
+        this.businessApplier?.blobs.materializeSnapshot({
+          space: syncSpaceId, id: entitySyncId, generation,
+          account: localAccountId, localId: localArticleId, hash: fullContentHash
+        })
       }
     } else if (entityType === 'filter_rule') {
       throw new SyncRebaseUnsafeError(

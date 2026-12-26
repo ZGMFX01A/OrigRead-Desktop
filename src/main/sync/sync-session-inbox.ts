@@ -1,4 +1,4 @@
-import type { SyncOperationEnvelope, SyncPolicyByLane } from '../../shared/sync-protocol'
+import type { SyncBlobUploadReservation, SyncOperationEnvelope, SyncPolicyByLane } from '../../shared/sync-protocol'
 import type { SyncApplyCoordinator } from './sync-apply-coordinator'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncInboxRecord, SyncStateRepository } from './sync-state-repository'
@@ -66,19 +66,24 @@ export class SessionInbox {
   /** 按当前批量为遗留待处理日志预取必需附件。 */
   pending(paused: string[]): SyncOperationEnvelope[] {
     return this.deps.state.listPendingInbox(this.round.space, this.round.limits.maxOperations, paused)
+      .filter(row => row.replicationLaneId !== 'ARTICLE_STATE' || !row.lastError?.startsWith('BLOB_MISSING:'))
       .map(row => pendingGenesis(row).operation)
   }
 
   /** 旧收件箱和刚持久化的页必须经过同一依赖判断，Received 不能直接推进 Applied。 */
-  drain(policy: SyncPolicyByLane): void {
-    if (this.hasMissingGenesis(policy)) return
+  drain(policy: SyncPolicyByLane): Map<string, SyncBlobUploadReservation> {
+    const bodies = new Map<string, SyncBlobUploadReservation>()
+    if (this.hasMissingGenesis(policy)) return bodies
     const { space, now, limits } = this.round
     for (let batch = 0; batch < limits.maxBatches; batch++) {
       const result = this.deps.apply.applyPending(space, limits.maxOperations, now, policy)
       this.deps.progress.applied(result)
       if (result.failedOperationIds.length) throw new Error('Sync business application failed: ' + result.failedOperationIds.join(', '))
-      if (!result.appliedOperationIds.length) return
+      for (const [id, request] of result.bodies) bodies.set(id, request)
+      for (const id of result.appliedOperationIds) bodies.delete(id)
+      if (!result.appliedOperationIds.length) break
     }
+    return bodies
   }
 }
 

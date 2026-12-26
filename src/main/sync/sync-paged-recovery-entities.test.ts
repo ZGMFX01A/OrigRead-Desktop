@@ -1,3 +1,5 @@
+import { pagedAliasProjection } from './sync-paged-alias-projection'
+import { requirePagedEntityGraph } from './sync-paged-entity-graph'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -390,4 +392,38 @@ it('同名捕获初始化中断时回滚占位与旧进度，重入前没有可�
   expect(observer.find(snapshotBundleId)?.state).toBe('CAPTURING')
   expect(progress({ ...index, database: second, workId: snapshotBundleId })).toEqual([])
   expect([...observer.records({ snapshotBundleId })]).toEqual([])
+})
+
+/** 每个父引用都由独立操作写入；后到的关系只有新组 ID，没有携带旧关系的代次。 */
+function moveFeed(index: RecoveryIndex, bundle: string, input: { id: string; group: string; clock: number; generation?: number }) {
+  const lane = 'LIBRARY'
+  const identity = { entityType: 'feed', entitySyncId: input.id }
+  const fields = { groupSyncId: input.group, ...(input.generation == null ? {} : { groupGeneration: input.generation }) }
+  const writer = new SyncSnapshotPageWriter({ snapshotBundleId: bundle, storage: index.store })
+  writer.append({ lane, kind: 'ENTITY', value: { ...identity, generation: 0, fields } })
+  writer.append({ lane, kind: 'ENTITY', value: { entityType: 'group', entitySyncId: input.group, generation: input.generation ?? 0, fields: {} } })
+  for (const [fieldId, value] of Object.entries(fields)) {
+    writer.append({ lane, kind: 'FIELD_VERSION', value: { ...identity, entityGeneration: 0, fieldId, valueJson: JSON.stringify(value),
+      versionToken: SyncVersionToken.operation('writer', lane, input.clock), logicalClock: input.clock, causalContextJson: '{"lanes":[],"schemaVersion":1}' } })
+  }
+  writer.flushCapture()
+}
+
+it.each([false, true])('旧关系代次不借给无配对代次的新组；分页合并和别名物化一致：alias=%s', alias => {
+  const index = { ...fixture(), lanes: ['LIBRARY'] }
+  const second = alias ? 'Y' : 'X'
+  moveFeed(index, index.localId, { id: 'X', group: 'G1', clock: 1, generation: 2 })
+  moveFeed(index, index.targetId, { id: second, group: 'G2', clock: 2 })
+  mergePagedEntities(index)
+  requirePagedEntityGraph(index.store, index.workId)
+  const filter = { snapshotBundleId: index.workId, lane: 'LIBRARY', entityType: 'feed' }
+  const entity = index.store.records({ ...filter, kind: 'ENTITY', entitySyncId: second }).next().value!
+  expect(entity.value.fields).toEqual({ groupSyncId: 'G2' })
+  const metadata = index.store.derived.entities({ ...filter, entitySyncId: second }).next().value!
+  expect(metadata.parents).toEqual([{ entityType: 'group', entitySyncId: 'G2', generation: 0 }])
+  const projected = pagedAliasProjection({ store: index.store, bundleId: index.workId, lane: 'LIBRARY',
+    entity, members: new Set(['X', second]) })
+  expect(projected.fields).toEqual({ groupSyncId: 'G2' })
+  const original = [...index.store.records({ ...filter, kind: 'FIELD_VERSION', fieldId: 'groupGeneration' })]
+  expect(original.map(record => record.value.valueJson)).toEqual(['2'])
 })

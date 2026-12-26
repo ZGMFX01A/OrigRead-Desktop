@@ -1,7 +1,7 @@
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import { fieldVersionStatements } from './sync-field-version-statements'
-import { contiguousPrefix as advancePrefix } from './sync-coverage-progress'
-import { markInboxAppliedBatch } from './sync-inbox-applied-batch'
+import { acceptedPrefix, contiguousPrefix } from './sync-coverage-progress'
+import { markInboxAppliedBatch, type AppliedInboxScope } from './sync-inbox-applied-batch'
 import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
@@ -45,6 +45,13 @@ export interface SyncInboxRecord {
   authorizationState: 'PROVISIONAL_AUTHORIZED' | 'STABLE_AUTHORIZED' | 'REVOKED'
   stabilizedByAuthObjectId: string | null
 }
+
+export type RevocationCut = { coverage: SyncCoverage } & ({ deviceId: string } | { newEpoch: number })
+
+export type AppliedEffect = Pick<SyncOperationRecord,
+  'operationId' | 'actorIncarnationId' | 'replicationLaneId' | 'sequence' | 'operationType' | 'authorDeviceId' | 'authEpoch'>
+
+type FieldSubject = Pick<SyncFieldVersionRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
 
 export interface SyncPeerIdentityRecord {
   syncSpaceId: string
@@ -140,7 +147,7 @@ export class SyncStateRepository {
       null,
       receivedAt
     )
-    this.advanceReceivedCoverage(operation.syncSpaceId, operation.replicationLaneId, operation.actorIncarnationId, receivedAt)
+    this.advanceReceivedCoverage(writerScope(operation), receivedAt)
     return 'INSERTED'
   }
 
@@ -183,13 +190,13 @@ export class SyncStateRepository {
       SET state='APPLIED',applied_at=?,last_error=NULL
       WHERE operation_id=? AND state='PENDING'
     `).run(completedAt, operationId)
-    this.advanceAppliedCoverage(inbox.syncSpaceId, inbox.replicationLaneId, inbox.actorIncarnationId, completedAt)
+    this.advanceAppliedCoverage(writerScope(inbox), completedAt)
   }
 
   /** 同库批次完成后按作者/域推进一次真实连续前缀，不按来源条数推算 Applied。 */
   markAppliedBatch(input: { readonly operationIds: readonly string[]; readonly completedAt: number }): void {
     for (const scope of markInboxAppliedBatch(this.database, input)) {
-      this.advanceAppliedCoverage(scope.space, scope.lane, scope.actor, input.completedAt)
+      this.advanceAppliedCoverage(scope, input.completedAt)
     }
   }
 
@@ -202,7 +209,7 @@ export class SyncStateRepository {
       WHERE operation_id=? AND state='PENDING'
     `).run(reason.slice(0, 1_000), rejectionDigest, receivedAt, operationId)
     // Recalculate from actual inbox state; a rejected dot is never business Applied.
-    this.advanceAppliedCoverage(inbox.syncSpaceId, inbox.replicationLaneId, inbox.actorIncarnationId, receivedAt)
+    this.advanceAppliedCoverage(writerScope(inbox), receivedAt)
   }
 
   markRevoked(operationId: string, now = Date.now()): void {
@@ -246,17 +253,22 @@ export class SyncStateRepository {
     return this.getCoverage(syncSpaceId)[kind]
   }
 
-  upsertCoverage(syncSpaceId: string, lane: string, actor: string, update: SyncCoverageUpdate, now = Date.now()): void {
+  /** 接收进度只增不减，恢复声明的业务和保留前缀必须尊重本机的终态拒绝。 */
+  upsertCoverage(scope: AppliedInboxScope, update: SyncCoverageUpdate, now = Date.now()): void {
+    const { space: syncSpaceId, lane, actor } = scope
     const previous = this.database.prepare(`
       SELECT received_prefix,applied_prefix,retained_prefix,snapshot_prefix,stable_gc_prefix
       FROM sync_coverage WHERE sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?
     `).get(syncSpaceId, lane, actor) as Record<string, unknown> | undefined
+    const stableGcPrefix = Math.max(Number(previous?.stable_gc_prefix ?? 0), update.stableGcPrefix ?? 0)
+    // 安装 journal 可能在撤销前截取。恢复旧进度时不能重新认领已拒绝的应用或可转发日志。
+    const restored = restoredPrefixes(this.database, scope, { stableGcPrefix, update })
     const value = {
       receivedPrefix: Math.max(Number(previous?.received_prefix ?? 0), update.receivedPrefix ?? 0),
-      appliedPrefix: Math.max(Number(previous?.applied_prefix ?? 0), update.appliedPrefix ?? 0),
-      retainedPrefix: Math.max(Number(previous?.retained_prefix ?? 0), update.retainedPrefix ?? 0),
+      appliedPrefix: Math.max(Number(previous?.applied_prefix ?? 0), restored.applied),
+      retainedPrefix: Math.max(Number(previous?.retained_prefix ?? 0), restored.retained),
       snapshotPrefix: Math.max(Number(previous?.snapshot_prefix ?? 0), update.snapshotPrefix ?? 0),
-      stableGcPrefix: Math.max(Number(previous?.stable_gc_prefix ?? 0), update.stableGcPrefix ?? 0)
+      stableGcPrefix
     }
     this.database.prepare(`
       INSERT INTO sync_coverage(
@@ -275,7 +287,7 @@ export class SyncStateRepository {
 
   /**
    * 将本地覆盖度对齐至 Snapshot 边界（用于 Snapshot 安装与 GC baseline 恢复）。
-   * 遵循 R10/R12 规范：applied 与 snapshot 前缀对齐快照边界；严禁将 retainedPrefix 虚高覆盖为快照前缀。
+   * 遵循 R10/R12 规范：快照记录原始边界，Applied 不越过拒绝，Retained 不能凭快照虚增。
    */
   rebaseSnapshotCoverage(syncSpaceId: string, snapshotCoverage: SyncCoverage, now = Date.now()): void {
     for (const [lane, actors] of Object.entries(snapshotCoverage)) {
@@ -291,7 +303,7 @@ export class SyncStateRepository {
 
         const value = {
           receivedPrefix: Math.max(prevReceived, prefix),
-          appliedPrefix: prefix,
+          appliedPrefix: acceptedPrefix(this.database, { space: syncSpaceId, lane, actor }, { after: prevGc, through: prefix }),
           retainedPrefix: prevRetained,
           snapshotPrefix: prefix,
           stableGcPrefix: prevGc
@@ -481,6 +493,24 @@ export class SyncStateRepository {
     )
   }
 
+  /** 只查找同空间、同代、同字段、同 token 且原操作 ID 和旧值都一致的历史转换。 */
+  hasConvertedField(row: SyncFieldVersionRecord, old: string): boolean {
+    const key = convertedFieldKey(row, old)
+    const sql = `SELECT 1 FROM sync_field_candidate WHERE ${CONVERTED_FIELD}
+      UNION ALL SELECT 1 FROM sync_field_version WHERE ${CONVERTED_FIELD} LIMIT 1`
+    return Boolean(this.database.prepare(sql).get(...key, ...key))
+  }
+
+  /** 仅捕获路径可携带经原作者验签的转换证据；普通候选冲突仍不得覆盖旧值。 */
+  retainCapturedField(row: SyncFieldVersionRecord & { readonly convertedValueJson?: string }): void {
+    if (row.convertedValueJson !== undefined) {
+      const key = convertedFieldKey(row, row.convertedValueJson)
+      this.database.prepare(`UPDATE sync_field_candidate SET value_json=? WHERE ${CONVERTED_FIELD}`).run(row.valueJson, ...key)
+      this.database.prepare(`UPDATE sync_field_version SET value_json=? WHERE ${CONVERTED_FIELD}`).run(row.valueJson, ...key)
+    }
+    this.retainFieldCandidate(row)
+  }
+
   retainFieldCandidate(value: SyncFieldVersionRecord): void {
     this.fieldStatements.retain.run(value.syncSpaceId,value.entityType,value.entitySyncId,value.fieldId,value.entityGeneration,
         value.versionToken,value.sourceOperationId,value.valueJson,value.updatedAt,
@@ -495,17 +525,30 @@ export class SyncStateRepository {
       .all(syncSpaceId) as Array<Record<string, unknown>>).map(toFieldVersion)
   }
 
-  /** 单字段合并与关系回滚只需要同一代次的可见候选，不应每次加载整个空间。 */
-  fieldCandidates(
-    entity: Pick<SyncFieldVersionRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
-    fieldId: string
-  ): SyncFieldVersionRecord[] {
-    const rows = this.database.prepare(`SELECT c.* FROM sync_field_candidate c
-      LEFT JOIN sync_inbox_operation i ON i.operation_id=c.source_operation_id
-      WHERE c.sync_space_id=? AND c.entity_type=? AND c.entity_sync_id=? AND c.entity_generation=?
-        AND c.field_id=? AND (i.operation_id IS NULL OR i.state='APPLIED') ORDER BY c.version_token`)
-      .all(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, fieldId)
-    return rows.map(toFieldVersion)
+  /** 单个实体只取本次需要的寄存器，旧代次字段不能污染已复活的同名实体。 */
+  currentFields(entity: FieldSubject, fields: readonly string[]): Map<string, SyncFieldVersionRecord> {
+    const rows = this.fieldStatements.current
+      .iterate(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, JSON.stringify(fields))
+    const result = new Map<string, SyncFieldVersionRecord>()
+    for (const row of rows) {
+      const version = toFieldVersion(row)
+      result.set(version.fieldId, row.source_context == null ? version : {
+        ...version, causalContextJson: String(row.source_context), logicalClock: Number(row.source_clock)
+      })
+    }
+    return result
+  }
+
+  /** 多字段 UPSERT 共用一次候选读取；当前尚在 PENDING 的新值由本次应用单独提供。 */
+  *visibleFieldCandidates(entity: FieldSubject, fields: readonly string[]): Generator<SyncFieldVersionRecord> {
+    const rows = this.fieldStatements.visible
+      .iterate(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, JSON.stringify(fields))
+    for (const row of rows) yield toFieldVersion(row)
+  }
+
+  /** 关系代次只取同一代的可见来源。 */
+  fieldCandidates(entity: FieldSubject, fieldId: string): SyncFieldVersionRecord[] {
+    return [...this.visibleFieldCandidates(entity, [fieldId])]
   }
 
   /** 按当前实体代次读取完整候选，分页捕获和安装不能扫描整库候选再筛选。 */
@@ -518,12 +561,48 @@ export class SyncStateRepository {
     for (const row of rows) yield toFieldVersion(row)
   }
 
-  findFieldVersionsBySourceOperation(syncSpaceId: string, sourceOperationId: string): SyncFieldVersionRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_field_version
-      WHERE sync_space_id=? AND source_operation_id=?
-    `).all(syncSpaceId, sourceOperationId) as unknown as Array<Record<string, unknown>>
+  /** 一次扫描定位整段受影响字段，并按原操作顺序恢复，不能对每个撤销 Dot 扫描整个空间。 */
+  fieldsBySources(space: string, ids: readonly string[]): SyncFieldVersionRecord[] {
+    const rows = this.database.prepare(`SELECT v.* FROM sync_field_version v
+      WHERE v.sync_space_id=? AND v.source_operation_id IN (SELECT value FROM json_each(?)) AND ${LIVE_VERSION}`)
+      .iterate(space, JSON.stringify(ids))
+    const grouped = new Map<string, SyncFieldVersionRecord[]>()
+    for (const row of rows) {
+      const source = String(row.source_operation_id)
+      const bucket = grouped.get(source) ?? []
+      bucket.push(toFieldVersion(row))
+      grouped.set(source, bucket)
+    }
+    return ids.flatMap(id => grouped.get(id) ?? [])
+  }
+
+  /** 败选操作也可能消解其他并发候选；按实体代次和字段定位所有受影响的当前寄存器。 */
+  revocationFields(space: string, ids: readonly string[]): SyncFieldVersionRecord[] {
+    // 物化撤销集合以建立临时索引；先按来源匹配，再定位寄存器，避免对每个候选展开一次 JSON。
+    const rows = this.database.prepare(`WITH revoked AS MATERIALIZED (
+        SELECT value AS id, key AS ordinal FROM json_each(?)
+      ), affected AS (
+        SELECT v.rowid AS target, r.ordinal FROM sync_field_version v
+        JOIN revoked r ON r.id=v.source_operation_id WHERE v.sync_space_id=?
+        UNION ALL
+        SELECT v.rowid,r.ordinal FROM revoked r CROSS JOIN sync_operation_log o ON o.operation_id=r.id
+        JOIN sync_field_version v ON v.sync_space_id=o.sync_space_id AND v.entity_type=o.entity_type
+          AND v.entity_sync_id=o.entity_sync_id AND v.entity_generation=o.entity_generation
+          AND v.field_id=json_extract(o.payload_json,'$.field')
+        WHERE o.sync_space_id=? AND o.operation_type='FIELD_SET'
+        UNION ALL
+        SELECT v.rowid,r.ordinal FROM sync_field_candidate c JOIN revoked r ON r.id=c.source_operation_id
+        CROSS JOIN sync_field_version v USING(sync_space_id,entity_type,entity_sync_id,entity_generation,field_id)
+        WHERE c.sync_space_id=?
+      )
+      SELECT v.* FROM affected a CROSS JOIN sync_field_version v ON v.rowid=a.target
+      WHERE ${LIVE_VERSION}
+      GROUP BY v.rowid ORDER BY MIN(a.ordinal),v.rowid`).all(JSON.stringify(ids), space, space, space)
     return rows.map(toFieldVersion)
+  }
+
+  findFieldVersionsBySourceOperation(syncSpaceId: string, sourceOperationId: string): SyncFieldVersionRecord[] {
+    return this.fieldsBySources(syncSpaceId, [sourceOperationId])
   }
 
   deleteFieldVersion(syncSpaceId: string, entityType: string, entitySyncId: string, fieldId: string): void {
@@ -542,22 +621,31 @@ export class SyncStateRepository {
     return rows.map(toInbox)
   }
 
-  listAppliedProvisionalInbox(syncSpaceId: string): SyncInboxRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_inbox_operation
-      WHERE sync_space_id=? AND state='APPLIED' AND authorization_state='PROVISIONAL_AUTHORIZED'
-      ORDER BY received_at ASC
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toInbox)
+  /** 撤销只需作者、代次和 Dot；不用反序列化 Inbox 和操作日志中的两份完整正文。 */
+  provisionalEffects(space: string, cut: RevocationCut): AppliedEffect[] {
+    const rows = this.database.prepare(`SELECT o.operation_id AS operationId, o.actor_incarnation_id AS actorIncarnationId,
+      o.replication_lane_id AS replicationLaneId, o.sequence, o.operation_type AS operationType,
+      o.author_device_id AS authorDeviceId, o.auth_epoch AS authEpoch
+      FROM sync_inbox_operation i JOIN sync_operation_log o ON o.operation_id=i.operation_id
+      WHERE i.sync_space_id=? AND i.state='APPLIED' AND i.authorization_state='PROVISIONAL_AUTHORIZED'
+      ORDER BY i.received_at ASC`).all(space) as unknown as AppliedEffect[]
+    return rows.filter(row => {
+      const affected = 'deviceId' in cut ? row.authorDeviceId === cut.deviceId : (row.authEpoch ?? -1) < cut.newEpoch
+      return affected && row.sequence > (cut.coverage[row.replicationLaneId]?.[row.actorIncarnationId] ?? 0)
+    })
   }
 
-  listRevokedRejectedInbox(syncSpaceId: string): SyncInboxRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_inbox_operation
-      WHERE sync_space_id=? AND state='REJECTED' AND authorization_state='REVOKED'
-      ORDER BY replication_lane_id,actor_incarnation_id,sequence
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toInbox)
+  /** 所有终态拒绝都能截断旧进度；只有 REVOKED 可能还需要恢复业务字段。已纠正的直接拒绝不重复触发写事务。 */
+  rejectedForRecovery(space: string) {
+    return this.database.prepare(`SELECT i.operation_id AS operationId,i.replication_lane_id AS replicationLaneId,
+      i.actor_incarnation_id AS actorIncarnationId,i.sequence,i.authorization_state AS authorizationState
+      FROM sync_inbox_operation i LEFT JOIN sync_coverage c
+        USING(sync_space_id,replication_lane_id,actor_incarnation_id)
+      WHERE i.sync_space_id=? AND i.state='REJECTED'
+        AND (i.authorization_state='REVOKED'
+          OR (i.sequence>c.stable_gc_prefix AND i.sequence<=MAX(c.applied_prefix,c.retained_prefix)))
+      ORDER BY i.replication_lane_id,i.actor_incarnation_id,i.sequence`).all(space) as unknown as
+      Pick<SyncInboxRecord, 'operationId' | 'replicationLaneId' | 'actorIncarnationId' | 'sequence' | 'authorizationState'>[]
   }
 
   markAuthorizationStable(operationId: string, checkpointId: string): void {
@@ -581,8 +669,9 @@ export class SyncStateRepository {
     }
   }
 
-  recalculateAppliedCoverage(syncSpaceId: string, lane: string, actor: string, now = Date.now()): void {
-    this.advanceAppliedCoverage(syncSpaceId, lane, actor, now)
+  /** 按作者和域纠正已越过拒绝点的旧前缀，不能只依赖本次 SQL 触发器。 */
+  recalculateAppliedCoverage(scope: AppliedInboxScope, firstRejected: number, now = Date.now()): void {
+    this.advanceAppliedCoverage(scope, now, firstRejected)
   }
 
   upsertAlias(syncSpaceId: string, entityType: string, aliasSyncId: string, canonicalSyncId: string, generation: number, now = Date.now()): void {
@@ -645,33 +734,38 @@ export class SyncStateRepository {
     `).run(value.hash, value.totalBytes, value.mediaType, value.durability, value.referenceCount, now, now)
   }
 
-  private advanceReceivedCoverage(syncSpaceId: string, lane: string, actor: string, now: number): void {
-    const prefix = this.contiguousPrefix(syncSpaceId, lane, actor, '1=1')
-    const retained = this.contiguousPrefix(syncSpaceId, lane, actor, "state != 'REJECTED'")
-    this.upsertCoverage(syncSpaceId, lane, actor, { receivedPrefix: prefix }, now)
+  /** Received 可跨终态拒绝，Retained 只能沿实际保留的有效日志前进。 */
+  private advanceReceivedCoverage(scope: AppliedInboxScope, now: number, firstRejected?: number): void {
+    const prefix = contiguousPrefix(this.database, { ...scope, kind: 'received' })
+    const retained = contiguousPrefix(this.database, { ...scope, kind: 'retained', firstRejected })
+    this.upsertCoverage(scope, { receivedPrefix: prefix }, now)
     this.database.prepare('UPDATE sync_coverage SET retained_prefix=? WHERE sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?')
-      .run(retained, syncSpaceId, lane, actor)
+      .run(retained, scope.space, scope.lane, scope.actor)
   }
 
-  private advanceAppliedCoverage(syncSpaceId: string, lane: string, actor: string, now: number): void {
-    // appliedCoverage 必须严格代表业务数据库真实成功应用的连续前缀，严禁将 REJECTED 伪装成业务 Applied
-    const prefix = this.contiguousPrefix(syncSpaceId, lane, actor, "state = 'APPLIED'")
-    this.upsertCoverage(syncSpaceId, lane, actor, { appliedPrefix: prefix }, now)
+  /** Applied 可因撤销回退，必须直接写回重算结果，不再走单调递增的进度合并。 */
+  private advanceAppliedCoverage(scope: AppliedInboxScope, now: number, firstRejected?: number): void {
+    const prefix = contiguousPrefix(this.database, { ...scope, kind: 'applied', firstRejected })
+    this.advanceReceivedCoverage(scope, now, firstRejected)
     this.database.prepare('UPDATE sync_coverage SET applied_prefix=? WHERE sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?')
-      .run(prefix, syncSpaceId, lane, actor)
-    this.advanceReceivedCoverage(syncSpaceId, lane, actor, now)
+      .run(prefix, scope.space, scope.lane, scope.actor)
   }
 
-  processedPrefix(syncSpaceId: string, lane: string, actor: string): number {
-    return this.contiguousPrefix(syncSpaceId, lane, actor, "state IN ('APPLIED','REJECTED')")
+  processedPrefix(space: string, lane: string, actor: string): number {
+    return contiguousPrefix(this.database, { space, lane, actor, kind: 'processed' })
   }
+}
 
-  /** 原谓词只映射为封闭进度类别；拒绝触发器负责必要回退。 */
-  private contiguousPrefix(syncSpaceId: string, lane: string, actor: string, predicate: string): number {
-    const kind = predicate === '1=1' ? 'received' : predicate === "state != 'REJECTED'" ? 'retained'
-      : predicate === "state = 'APPLIED'" ? 'applied' : 'processed'
-    return advancePrefix(this.database, { space: syncSpaceId, lane, actor, kind })
-  }
+/** 同一写入者在不同同步域独立推进。 */
+function writerScope(row: Pick<SyncInboxRecord, 'syncSpaceId' | 'replicationLaneId' | 'actorIncarnationId'>): AppliedInboxScope {
+  return { space: row.syncSpaceId, lane: row.replicationLaneId, actor: row.actorIncarnationId }
+}
+
+/** 只在外部恢复声明有新增应用或保留进度时核对拒绝边界，正常增量沿持久游标推进。 */
+function restoredPrefixes(database: DatabaseSync, scope: AppliedInboxScope, input: { stableGcPrefix: number; update: SyncCoverageUpdate }) {
+  const { appliedPrefix = 0, retainedPrefix = 0 } = input.update
+  const limit = acceptedPrefix(database, scope, { after: input.stableGcPrefix, through: Math.max(appliedPrefix, retainedPrefix) })
+  return { applied: Math.min(appliedPrefix, limit), retained: Math.min(retainedPrefix, limit) }
 }
 
 export class SyncBlobStore {
@@ -764,3 +858,19 @@ function toFieldVersion(row: Record<string, unknown>): SyncFieldVersionRecord {
     updatedAt: Number(row.updated_at)
   }
 }
+
+/** 修复只命中旧转换留下的确切值；字段前任、其它来源、不同代次均不受影响。 */
+const CONVERTED_FIELD = `sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
+  AND field_id=? AND version_token=? AND source_operation_id=? AND value_json=?`
+
+/** 预检与事务内更新采用完全相同的来源键及值条件。 */
+function convertedFieldKey(row: SyncFieldVersionRecord, old: string) {
+  return [row.syncSpaceId, row.entityType, row.entitySyncId, row.entityGeneration, row.fieldId,
+    row.versionToken, row.sourceOperationId, old]
+}
+
+/** 覆盖墓碑和已复活的新代次均不能因首次撤销或重新启动而写回旧字段。 */
+const LIVE_VERSION = `NOT EXISTS(SELECT 1 FROM sync_entity_tombstone t WHERE t.sync_space_id=v.sync_space_id
+        AND t.entity_type=v.entity_type AND t.entity_sync_id=v.entity_sync_id AND t.generation>=v.entity_generation)
+        AND NOT EXISTS(SELECT 1 FROM sync_identity_mapping m WHERE m.sync_space_id=v.sync_space_id
+        AND m.entity_type=v.entity_type AND m.sync_id=v.entity_sync_id AND m.generation>v.entity_generation)`

@@ -374,7 +374,7 @@ function blobFixture(directory: string) {
   const { database, service, runtime, signer, apply, state } = fixture()
   const blobs = new DesktopSyncBlobStateService(database)
   const store = new DesktopSyncLocalBlobStore(directory)
-  const business = new DesktopSyncBusinessApplier(database, state, undefined, store)
+  const business = new DesktopSyncBusinessApplier(database, state, { files: store }).blobs
   vi.spyOn(business, 'shouldRefillReferencedBlob').mockReturnValue(true)
   const sessions = new SyncSessionCoordinator({
     runtime,

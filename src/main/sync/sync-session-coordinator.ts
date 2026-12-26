@@ -63,7 +63,7 @@ export class SyncSessionCoordinator {
   private async synchronize(round: {
     connection: Connection; scope: SessionScope; preflight: ReturnType<SessionFactory['preflight']>
   }, exchange: ReturnType<SessionFactory['exchange']>): Promise<SyncSessionRunResult> {
-    const { connection: { contract, options, now }, scope, preflight: { progress, inbox, auth } } = round
+    const { connection: { contract, options, now }, scope, preflight: { progress, auth } } = round
     const { push, pull, recovery, channel, blobs, io } = exchange
     await push.send()
     await recovery.bootstrapServer()
@@ -78,7 +78,7 @@ export class SyncSessionCoordinator {
     await blobs.flush('send')
     if (channel.kind === 'paged') await channel.snapshots.flushLazyBlobs()
     await blobs.flush('receive')
-    inbox.drain(scope.policy)
+    await pull.drain()
     await io.refill(contract.limits.maxOperations)
     await progress.stage('FINALIZING')
 

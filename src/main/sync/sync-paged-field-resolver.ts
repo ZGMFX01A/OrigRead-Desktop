@@ -1,3 +1,6 @@
+import { sameRelationOrigin } from './sync-signed-fields'
+import { projectParentGeneration } from './sync-paged-entity-dependencies'
+import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import type { SyncSnapshotRecord } from '../../shared/sync-paged-snapshot'
 import { createHash } from 'node:crypto'
 import { SyncVersionResolver, SyncVersionToken, type SyncFieldCandidate, type SyncGenesisMergePolicy } from './sync-version-token'
@@ -49,11 +52,16 @@ function selectFieldWinner<T>(fieldId: string, entries: Iterable<FieldDecision<T
     index.add(light, facts)
   }
   const maximal = [...candidates.values()].filter(candidate => !index.dominated(candidate))
+  return locations.get(resolveMaximalField(fieldId, maximal).versionToken)!
+}
+
+/** 已由因果索引消解的极大候选只需线性决胜；Genesis 偏好由全体而非局部候选决定。 */
+export function resolveMaximalField(fieldId: string, maximal: readonly SyncFieldCandidate[]): SyncFieldCandidate {
   const policy = maximal.every(candidate => SyncVersionToken.source(candidate.versionToken) === 'GENESIS') ? fieldPolicy(fieldId) : 'DETERMINISTIC'
   let winner: SyncFieldCandidate | undefined
   for (const candidate of maximal) winner = winner ? SyncVersionResolver.resolve([winner, candidate], policy) : candidate
   if (!winner) throw new Error('SNAPSHOT_CORRUPTED: field has no causally maximal candidate')
-  return locations.get(winner.versionToken)!
+  return winner
 }
 
 /** wire 候选只恢复作者已承诺的因果证据，不添加推测的 observation。 */
@@ -70,3 +78,29 @@ function fieldCandidate(record: SyncSnapshotRecord, facts?: SnapshotCausalFacts)
 
 /** 已读/收藏的 Genesis 并发值使用产品偏好，其余字段使用确定性全序。 */
 function fieldPolicy(field: string): SyncGenesisMergePolicy { return field === 'isUnread' ? 'READ_WINS' : field === 'isStarred' ? 'STARRED_WINS' : 'DETERMINISTIC' }
+
+/** 阅读库关系的 ID 及其父代次必须来自同一个 Dot 或同一实体的同一 Genesis。 */
+export function parentRelation(type: string) {
+  if (type === 'feed') return { id: 'groupSyncId', generation: 'groupGeneration' }
+  if (type === 'article' || type === 'filter_rule') return { id: 'feedSyncId', generation: 'feedGeneration' }
+  return null
+}
+
+/** 只查胜出 ID 所属成员。无配对代次保留旧协议缺省语义，不用其他作者或旧关系的代次补齐。 */
+export function relationGeneration(store: SyncPagedSnapshotStore, scope: { snapshotBundleId: string; lane: string },
+  winner: SyncSnapshotRecord): number | undefined {
+  const value = winner.value
+  const entityType = String(value.entityType)
+  const fieldId = parentRelation(entityType)!.generation
+  const candidates = store.derived.fields({ snapshotBundleId: scope.snapshotBundleId, lane: scope.lane, fieldId, entityType,
+    entitySyncId: String(value.entitySyncId), generation: Number(value.entityGeneration) })
+  for (const row of candidates) {
+    if (!sameRelationOrigin(row.versionToken, String(value.versionToken))) continue
+    const raw = JSON.parse(String(store.fieldRecord(row).value.valueJson))
+    const generation = projectParentGeneration(entityType, fieldId, raw)
+    if (generation == null) return undefined
+    if (!Number.isSafeInteger(generation) || Number(generation) < 0) throw new Error('SNAPSHOT_CORRUPTED: invalid parent generation')
+    return Number(generation)
+  }
+  return undefined
+}
