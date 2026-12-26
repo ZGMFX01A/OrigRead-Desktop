@@ -1,3 +1,5 @@
+import type { LegacyRecoveryTarget } from './sync-legacy-genesis-merge'
+import { describeLegacy } from './sync-legacy-genesis-export'
 import type { SnapshotInstallReady } from './sync-snapshot-install-journal'
 import {
   coverageDominates, type SyncCoverage, type SyncEndpointSession, type SyncSnapshotBundleWire,
@@ -27,7 +29,7 @@ interface LegacySources {
 interface RecoveryInput extends RecoveryActions {
   localAccountId: number
   lanes: Lanes
-  target?: SyncSnapshotBundleWire
+  target?: LegacyRecoveryTarget
 }
 
 /** Cloud 和旧端点保留独立的流式、整包能力协商，不参与 LAN 分页恢复。 */
@@ -113,7 +115,8 @@ export class LegacySessionSnapshots {
       if (!(cause instanceof SyncLocalRecoverySnapshotRequiredError)) {
         throw new Error('REBASE_UNSAFE: baseline Snapshot installation failed: ' + cause, { cause })
       }
-      await this.recover({ ...input, target: await this.exactTarget(target, input.lanes) })
+      await this.recover({ ...input, target: this.exactTarget(target) })
+      if ('shardDescriptors' in target) this.deps.runtime.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
       return
     }
     await this.deps.report()
@@ -144,17 +147,15 @@ export class LegacySessionSnapshots {
     return installer.install(account, target, { now: this.round.now, selectedLanes: lanes }).snapshotBundleId
   }
 
-  /** 旧合并器依赖整包，重新取包必须与刚刚验证的流式根完全对应。 */
-  private async exactTarget(target: LegacyTarget, lanes: Lanes): Promise<SyncSnapshotBundleWire> {
-    if ('shards' in target) return target
-    const { session } = this.deps
-    if (!session.getLatestSnapshot) throw new Error('REBASE_UNSAFE: recovery merge requires the exact target Snapshot payload')
-    const bundle = await session.getLatestSnapshot({ class: target.snapshotClass, lanes: [...lanes] })
-    if (!bundle || bundle.snapshotBundleId !== target.snapshotBundleId || bundle.rootHash !== target.rootHash ||
-      bundle.syncSpaceId !== target.syncSpaceId) {
-      throw new Error('REBASE_UNSAFE: recovery target changed while streamed baseline was staged')
-    }
-    return bundle
+  /** 已由安装器验过的分片就是合并输入，不能按 latest 重取同名目录或另一份正文。 */
+  private exactTarget(target: LegacyTarget): LegacyRecoveryTarget {
+    if ('shardDescriptors' in target) return { manifest: target, load: new StreamStage(this.deps, target).loader() }
+    const shards = new Map(target.shards.map(shard => [shard.replicationLaneId, shard]))
+    return { manifest: target, load: lane => {
+      const shard = shards.get(lane)
+      if (!shard) throw new Error('SNAPSHOT_CORRUPTED: recovery target lacks ' + lane)
+      return shard
+    } }
   }
 
   /** 先补签并提交 cut 后尾部。只有日志覆盖不足才允许 OWNER 接受恢复变体。 */
@@ -171,7 +172,8 @@ export class LegacySessionSnapshots {
     }
     if (!this.round.acceptsRecovery) throw new Error('REBASE_UNSAFE: endpoint cannot accept a recovery Snapshot for rewound history')
     const proof = await input.accept(preview.snapshotBundleId, verified)
-    const finalId = genesis.promoteToBootstrapRecoveryPersisted(sourceId, proof.authObjectId, this.round.now, input.lanes)
+    const finalId = genesis.promoteLegacy({ snapshotBundleId: sourceId, checkpointId: proof.authObjectId,
+      now: this.round.now, selectedLanes: input.lanes, snapshotClass: 'BOOTSTRAP_RECOVERY' })
     const published = await this.push(finalId, input.lanes)
     await session.acceptRecoverySnapshot(published, proof)
   }
@@ -180,15 +182,14 @@ export class LegacySessionSnapshots {
   private preview(genesis: DesktopGenesisSnapshotService, input: RecoveryInput) {
     const { lanes, localAccountId, target } = input
     const { space, now } = this.round
-    let sourceId = genesis.run(localAccountId, space, undefined, now).snapshotBundleId
-    let preview = genesis.exportStreamManifest(sourceId, lanes)
+    const localSnapshotBundleId = genesis.run({ localAccountId, syncSpaceId: space, now }).snapshotBundleId
+    // 安装器已确认需要反向恢复。前缀只覆盖操作，无法证明零 Dot 订阅和旧 Genesis 已在本机。
+    const sourceId = target ? genesis.mergeRecoverySnapshot({ localSnapshotBundleId, target, selectedLanes: lanes, now })
+      : localSnapshotBundleId
+    const preview = describeLegacy(this.deps.runtime, { snapshotBundleId: sourceId, selectedLanes: lanes }).manifest
     if (!target) return { sourceId, preview }
-    const verified: SyncCoverage = Object.fromEntries(Object.entries(target.coverage)
+    const verified: SyncCoverage = Object.fromEntries(Object.entries(target.manifest.coverage)
       .filter(([lane]) => lanes.has(lane as SyncReplicationLane)))
-    if (!coverageDominates(preview.coverage, verified)) {
-      sourceId = genesis.mergeRecoverySnapshot(sourceId, target, lanes, now).snapshotBundleId
-      preview = genesis.exportStreamManifest(sourceId, lanes)
-    }
     if (!coverageDominates(preview.coverage, verified)) {
       throw new Error('REBASE_UNSAFE: causal LocalRecoverySnapshot merge did not dominate the target Snapshot')
     }

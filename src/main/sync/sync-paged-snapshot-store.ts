@@ -36,6 +36,7 @@ export class SyncPagedSnapshotStore {
   private readonly pageStorage: ReturnType<typeof snapshotPageStorage>
   private readonly recordReader: SyncSnapshotRecordReader
   private readonly findSnapshot: ReturnType<DatabaseSync['prepare']>
+  private readonly verifiedSnapshot: ReturnType<DatabaseSync['prepare']>
   private readonly candidateCopier: SyncSnapshotCandidateCopier
   readonly derived: SyncSnapshotDerivedIndex
   private readonly readField: ReturnType<DatabaseSync['prepare']>
@@ -52,14 +53,14 @@ export class SyncPagedSnapshotStore {
     this.readField = database.prepare(`SELECT record_json FROM sync_paged_snapshot_record
       WHERE snapshot_bundle_id=? AND replication_lane_id=? AND kind='FIELD_VERSION' AND record_key=?`)
     this.findSnapshot = database.prepare('SELECT manifest_json,state,sync_space_id FROM sync_paged_snapshot WHERE snapshot_bundle_id=?')
+    this.verifiedSnapshot = database.prepare("SELECT 1 FROM sync_paged_snapshot WHERE snapshot_bundle_id=? AND state='VERIFIED'")
     this.candidateCopier = new SyncSnapshotCandidateCopier({ database, store: this, sources: this.sources, derived: this.derived })
     this.scopeCopier = new SyncSnapshotScopeCopier({ database, store: this, derived: this.derived })
   }
 
   /** 固定清单、页和业务索引均未变化时复用验证；与安装/授权状态分离。 */
   reusable(manifest: SyncPagedSnapshotManifest): boolean {
-    const stored = this.findSnapshot.get(manifest.snapshotBundleId)
-    return stored?.state === 'VERIFIED' &&
+    return Boolean(this.verifiedSnapshot.get(manifest.snapshotBundleId)) &&
       this.validation.reusable(manifest.snapshotBundleId, manifest.rootHash)
   }
 

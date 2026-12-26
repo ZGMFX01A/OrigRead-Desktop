@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { coverageDominates, type SyncCoverage } from '../../shared/sync-protocol'
 import { SNAPSHOT_INDEX_VERSION } from './sync-snapshot-validation-cache'
+import { EXPORTABLE_PAGED_HEAD, INSTALLED_PAGED_HEAD, PAGED_HEAD_ORDER, PAGED_HEAD_ORIGIN, pagedMergeRoot } from './sync-paged-export-catalog'
 
 interface Head {
   bundle: string
@@ -10,6 +11,7 @@ interface Head {
   observations: Set<string>
   installed: boolean
   exportable: boolean
+  publicationRank: number
   revision: number
 }
 export interface Retirement { bundle: string; revision: number }
@@ -20,23 +22,18 @@ function verifiedHeads(database: DatabaseSync, space: string): Map<string, Head>
   const rows = database.prepare(`SELECT p.snapshot_bundle_id AS bundle,p.updated_at,r.revision,
       json_extract(p.manifest_json,'$.coverage') AS coverage,
       json_extract(p.manifest_json,'$.snapshotClass') AS class,json_extract(p.manifest_json,'$.policyHash') AS policy,
-      g.genesis_session_id IS NOT NULL AS exportable,
-      (g.genesis_baseline_id=b.genesis_baseline_id AND p.snapshot_bundle_id NOT LIKE 'snapshot:merge:%'
-        OR c.capsule_id IS NOT NULL) AS installed
+      ${EXPORTABLE_PAGED_HEAD} AS exportable, ${INSTALLED_PAGED_HEAD} AS installed,
+      row_number() OVER (ORDER BY ${PAGED_HEAD_ORDER},b.rowid DESC) AS publication_rank
     FROM sync_paged_snapshot p
     JOIN sync_snapshot_revision r ON r.bundle_id=p.snapshot_bundle_id
     JOIN sync_snapshot_index_receipt i ON i.bundle=r.bundle_id AND i.revision=r.revision
     LEFT JOIN sync_snapshot_bundle b ON b.snapshot_bundle_id=p.snapshot_bundle_id AND b.sync_space_id=p.sync_space_id
       AND b.root_hash=i.root
-    LEFT JOIN sync_genesis_session g ON g.genesis_session_id=b.genesis_session_id AND g.sync_space_id=b.sync_space_id
-      AND g.genesis_baseline_id=b.genesis_baseline_id
-    LEFT JOIN sync_recovery_capsule c ON c.capsule_id='paged-install:'||p.sync_space_id||':'||p.snapshot_bundle_id
-      AND c.sync_space_id=b.sync_space_id AND c.target_snapshot_bundle_id=b.snapshot_bundle_id
-      AND c.reason='SNAPSHOT_INSTALL_READY' AND json_extract(c.recovery_state_json,'$.rootHash')=i.root
+    ${PAGED_HEAD_ORIGIN}
     WHERE p.sync_space_id=? AND p.state='VERIFIED' AND i.index_version=? AND i.root=json_extract(p.manifest_json,'$.rootHash')
       AND p.snapshot_bundle_id=json_extract(p.manifest_json,'$.snapshotBundleId')
       AND p.sync_space_id=json_extract(p.manifest_json,'$.syncSpaceId')
-    ORDER BY p.updated_at DESC,p.snapshot_bundle_id DESC`).all(space, SNAPSHOT_INDEX_VERSION)
+    ORDER BY p.updated_at DESC,publication_rank`).all(space, SNAPSHOT_INDEX_VERSION)
   const heads = new Map<string, Head>()
   for (const row of rows) {
     const coverage = JSON.parse(String(row.coverage)) as SyncCoverage
@@ -44,7 +41,8 @@ function verifiedHeads(database: DatabaseSync, space: string): Map<string, Head>
     const group = JSON.stringify([row.class, row.policy, Object.keys(coverage).sort()])
     const bundle = String(row.bundle)
     heads.set(bundle, { bundle, group, updated: Number(row.updated_at), coverage, observations: new Set(),
-      installed: !!row.installed, exportable: !!row.exportable, revision: Number(row.revision) })
+      installed: !!row.installed, exportable: !!row.exportable, publicationRank: Number(row.publication_rank),
+      revision: Number(row.revision) })
   }
   return heads
 }
@@ -62,8 +60,12 @@ function addObservations(database: DatabaseSync, space: string, heads: Map<strin
 
 /** 只有同样可导出、同样已安装的后继才能替代原角色。不可比较的头各自保留。 */
 function covers(next: Head, previous: Head): boolean {
-  if (next.updated <= previous.updated || (previous.installed && !next.installed) ||
-    (previous.exportable && !next.exportable) || !coverageDominates(next.coverage, previous.coverage)) return false
+  // 已发布的头按 LAN 公告顺序比较。外来根或后来重接收的旧页不能取代本机最新可转发头。
+  if (previous.exportable) {
+    if (!next.exportable || next.publicationRank >= previous.publicationRank) return false
+  } else if (next.updated <= previous.updated) return false
+  if (previous.installed && !next.installed) return false
+  if (!coverageDominates(next.coverage, previous.coverage)) return false
   for (const id of previous.observations) if (!next.observations.has(id)) return false
   return true
 }
@@ -72,6 +74,12 @@ function covers(next: Head, previous: Head): boolean {
 export function dominatedSnapshots(database: DatabaseSync, input: Collection): Retirement[] {
   const heads = verifiedHeads(database, input.space)
   addObservations(database, input.space, heads)
+  // GET 仅续期正在消费的签名视图。保护它依赖的合并回执也只需遍历现有租约和作业，不新增永久依赖。
+  const retained = new Set(input.protected)
+  for (const bundle of input.protected) {
+    const root = pagedMergeRoot(bundle)
+    if (root) retained.add(root)
+  }
   const frontier = new Map<string, Head[]>()
   const retirements: Retirement[] = []
   for (const head of heads.values()) {
@@ -81,7 +89,7 @@ export function dominatedSnapshots(database: DatabaseSync, input: Collection): R
       frontier.set(head.group, group)
       continue
     }
-    if (head.updated <= input.cutoff && !input.protected.has(head.bundle)) retirements.push(head)
+    if (head.updated <= input.cutoff && !retained.has(head.bundle)) retirements.push(head)
   }
   return retirements
 }
@@ -94,10 +102,6 @@ export function snapshotDependencies(database: DatabaseSync, space: string, cuto
       (created_at>? OR reason<>'SNAPSHOT_INSTALL_READY' OR capsule_id<>'paged-install:'||sync_space_id||':'||target_snapshot_bundle_id)
     UNION SELECT snapshot_bundle_id FROM sync_snapshot_stream_stage WHERE sync_space_id=? AND state='COMMITTING'
     UNION SELECT 'snapshot:'||g.genesis_baseline_id FROM sync_local_space_binding b
-      JOIN sync_genesis_session g USING(genesis_session_id) WHERE b.sync_space_id=?
-    UNION SELECT snapshot_bundle_id FROM (
-      SELECT b.snapshot_bundle_id,row_number() OVER (PARTITION BY b.snapshot_class ORDER BY b.created_at DESC,b.snapshot_bundle_id DESC) AS rank
-      FROM sync_snapshot_bundle b JOIN sync_genesis_session g USING(genesis_session_id) WHERE b.sync_space_id=?
-    ) WHERE rank=1`).all(space, cutoff, space, space, space)
+      JOIN sync_genesis_session g USING(genesis_session_id) WHERE b.sync_space_id=?`).all(space, cutoff, space, space)
   return new Set(rows.map(row => String(row.bundle_id)))
 }

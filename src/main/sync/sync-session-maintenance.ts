@@ -108,7 +108,7 @@ export class SessionMaintenance {
     const { channel, space, now, lanes } = round
     const working = channel.kind === 'paged'
       ? await genesis.runPagedAsync({ localAccountId, syncSpaceId: space, now })
-      : genesis.run(localAccountId, space, undefined, now)
+      : genesis.run({ localAccountId, syncSpaceId: space, now })
     await round.pushTail()
     const checkpointId = this.checkpoint(space)
     if (!checkpointId || !round.isOwner() || round.moreWork()) return
@@ -117,7 +117,7 @@ export class SessionMaintenance {
     const publishScope = async (selectedLanes: ReadonlySet<SyncReplicationLane>): Promise<string> => {
       const bundle = channel.kind === 'paged'
         ? genesis.promotePaged({ snapshotBundleId, selectedLanes, snapshotClass: 'GC_BASELINE', checkpointId, now })
-        : genesis.promoteToGcBaselinePersisted(snapshotBundleId, checkpointId, now, selectedLanes)
+        : genesis.promoteLegacy({ snapshotBundleId, checkpointId, now, selectedLanes, snapshotClass: 'GC_BASELINE' })
       return channel.snapshots.push(bundle, selectedLanes)
     }
     if (lanes.size > CORE_LANES.size) await publishScope(CORE_LANES)

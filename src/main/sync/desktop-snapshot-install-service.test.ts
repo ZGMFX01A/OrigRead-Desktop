@@ -1,3 +1,4 @@
+import { DesktopOperationBuilder } from './sync-operation-builder'
 import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { articleCandidateKey, feedCanonicalKey } from './sync-canonical-identity'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -169,22 +170,14 @@ describe('DesktopSnapshotInstallService', () => {
         originalInput: 'rsshub://new/route', routePath: '/new/route', preferredInstance: null,
         lastResolvedInstance: null, lastResolvedUrl: null
       })
-      const genesisService = new DesktopGenesisSnapshotService(
-        sourceDb,
-        sourceRuntime,
-        sourceCoord,
-        sourceFilter,
-        undefined,
-        undefined,
-        sourceKeys,
-        undefined,
-        undefined,
-        undefined,
-        sourceRssHub
-      )
+      const genesisService = new DesktopGenesisSnapshotService({
+        runtime: sourceRuntime, coordinator: sourceCoord, articleFilters: sourceFilter, rssHubSettings: sourceRssHub,
+        signingKeys: sourceKeys, signer: new DesktopSyncOperationSigner(sourceRuntime, sourceKeys),
+        operationBuilder: new DesktopOperationBuilder(sourceRuntime)
+      })
 
       // 生成创世快照
-      const cutover = genesisService.run(1, 'space-snap-test', undefined, 100)
+      const cutover = genesisService.run({ localAccountId: 1, syncSpaceId: 'space-snap-test', now: 100 })
       expect(cutover.snapshotBundleId).toBeTruthy()
 
       let bundleWire = genesisService.exportWire(cutover.snapshotBundleId)

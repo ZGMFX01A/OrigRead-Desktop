@@ -1,3 +1,4 @@
+import { grantMemberAuth, type TestOwner } from './sync-member-grant-fixture'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { applyMigrations } from '../database/migrations'
@@ -23,12 +24,6 @@ function localOperation() {
   database.exec('PRAGMA foreign_keys=ON')
   applyMigrations(database)
   return database
-}
-
-interface TestOwner {
-  runtime: SyncRuntimeRepository
-  state: SyncStateRepository
-  keys: DesktopSyncDeviceSigningKeyStore
 }
 
 /** 在独立内存库建立真实签名的 OWNER 根，避免测试绕过正式授权校验。 */
@@ -87,36 +82,6 @@ function trustAuthHistory(target: Pick<TestOwner, 'runtime' | 'state'>, source: 
     updatedAt: now
   })
   new DesktopAuthLedgerService(targetRuntime, targetState).append(syncSpaceId, history, now)
-}
-
-/** 由当前 OWNER 签发对端成员证明，供历史回退后的中继验证使用。 */
-function grantMemberAuth(owner: TestOwner, input: {
-  syncSpaceId: string; memberDeviceId: string; memberPublicKeySpkiBase64: string; now: number
-}): void {
-  const { runtime: ownerRuntime, state: ownerState, keys: ownerKeys } = owner
-  const { syncSpaceId, memberDeviceId, memberPublicKeySpkiBase64, now } = input
-  const ownerDeviceId = ownerRuntime.findDeviceIdentity()?.deviceId
-  if (!ownerDeviceId) throw new Error('Test owner device identity is missing')
-  const head = ownerRuntime.listAuthObjects(syncSpaceId).at(-1)
-  if (!head) throw new Error('Test owner AUTH ledger is empty')
-  const grant = new DesktopSyncOperationSigner(ownerRuntime, ownerKeys).signAuth({
-    protocolVersion: 1,
-    authObjectId: 'pending',
-    syncSpaceId,
-    authEpoch: head.authEpoch,
-    authSequence: (head.authSequence ?? 0) + 1,
-    objectType: 'MEMBER_GRANT',
-    authorDeviceId: ownerDeviceId,
-    ownerDeviceId,
-    targetDeviceId: memberDeviceId,
-    previousEpochFinalAcceptedPrefixByActorLane: {},
-    revokeCutoffByActorLane: null,
-    payloadJson: JSON.stringify({ publicKeySpkiBase64: memberPublicKeySpkiBase64 }),
-    payloadHash: 'pending',
-    signingDigest: 'pending',
-    authorSignature: 'pending'
-  })
-  new DesktopAuthLedgerService(ownerRuntime, ownerState).append(syncSpaceId, [grant], now)
 }
 
 describe('R10/R11/R12 anti-entropy session', () => {

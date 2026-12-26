@@ -79,7 +79,8 @@ function fixture(realClock = false) {
     signer,
     apply
   })
-  const genesis = new DesktopGenesisSnapshotService(database, runtime, coordinator, new ArticleFilterRepository('unused'))
+  const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator, articleFilters: new ArticleFilterRepository('unused'),
+    operationBuilder: new DesktopOperationBuilder(runtime), signer, signingKeys: keys })
   const accounts = new AccountRepository(database, secrets)
   const service = new DesktopSyncService(runtime, state, identity, sessions, keys, secrets, () => accounts.currentId(), genesis,
     undefined, undefined, { signer, apply })

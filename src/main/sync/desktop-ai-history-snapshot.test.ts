@@ -1,3 +1,5 @@
+import { grantMemberAuth } from './sync-member-grant-fixture'
+import { DesktopOperationBuilder } from './sync-operation-builder'
 import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,13 +24,11 @@ import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
-import { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
 import { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { snapshotInstallRuntime } from './sync-snapshot-install-runtime'
-import { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
 import { SyncStateRepository } from './sync-state-repository'
 
 /** 两端使用独立真实库与附件目录，快照来源只共享已签名授权。 */
@@ -48,18 +48,9 @@ function device() {
   const store = new SyncPagedSnapshotStore(database)
   const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
   const signer = new DesktopSyncOperationSigner(runtime, keys)
-  const genesis = new DesktopGenesisSnapshotService(database, runtime, coordinator,
-    new ArticleFilterRepository(join(userData, 'filters.json'), database), undefined, undefined, keys, blobs,
-    undefined, undefined, new RssHubSettingsRepository(database), undefined, {
-      store,
-      prepareCapture(space) { while (signer.signPending(space) > 0) { /* 所有来源必须先签名。 */ } },
-      // 原生页写入器按真实领域索引和前缀生成签名清单。
-      createCapture({ cut, snapshotBundleId }) {
-        const writer = new SyncSnapshotPageWriter({ snapshotBundleId, storage: store })
-        const capture = new SyncPagedSnapshotCapture({ database, runtime, state, cut, writer, store, snapshotBundleId })
-        return { capture, finish: frontiers => writer.finish(frontiers) }
-      }
-    })
+  const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator, articleFilters: new ArticleFilterRepository(join(userData, 'filters.json'), database),
+    signingKeys: keys, signer, operationBuilder: new DesktopOperationBuilder(runtime), localBlobStore: blobs,
+    rssHubSettings: new RssHubSettingsRepository(database), pagedGenesis: { store } })
   const installer = snapshotInstallRuntime({ database, userData, blobRoot })
   const capture = new DesktopLlmSyncMutationCapture(database, runtime, coordinator,
     new DesktopSyncOutboxAllocator(runtime, witness), blobs)
@@ -78,7 +69,7 @@ function seedRelation(source: Device) {
     INSERT INTO articles(id,account_id,feed_id,title,url,description,is_unread,is_starred,created_at,updated_at)
       VALUES('article',1,'feed','News','https://example.org/news','Content',1,0,100,100);
   `)
-  source.genesis.run(1, 'space')
+  source.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
   const conversation = source.repository.createConversation({ id: 'chat' })
   const record = { conversationId: conversation.id, articleId: 'article', title: 'Original', link: null,
     originalContent: 'Old body', summary: null, position: 1, createdAt: 100 }
@@ -121,7 +112,7 @@ function transferHistory(source: Device, target: Device, syncSpaceId: string) {
 
 /** 使用双方独立的安装入口接收签名快照；分页路径完整传输并发布每一页。 */
 function prepareInstall(source: Device, target: Device, paged: boolean) {
-  const cut = paged ? source.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space' }) : source.genesis.run(1, 'space')
+  const cut = paged ? source.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space' }) : source.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
   const { snapshotBundleId, syncSpaceId } = cut
   const deviceId = source.runtime.findDeviceIdentity()!.deviceId
   target.coordinator.prepareSpace(1, syncSpaceId)
@@ -209,8 +200,17 @@ it.each([true, false])('re-exports the winning attachment timestamp after replay
   expect(target.repository.getConversationArticles(conversation.id))
     .toMatchObject([{ title: 'Reattached', originalContent: 'New body', position: 0, createdAt: 200 }])
 
+  // 仅收到来源设备的授权历史并不意味着接收端可以重新签发快照。
+  expect(() => target.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })).toThrow('AUTH_REVOKED')
+  const memberDeviceId = target.runtime.findDeviceIdentity()!.deviceId
+  grantMemberAuth(source, {
+    syncSpaceId: 'space', memberDeviceId, memberPublicKeySpkiBase64: target.keys.publicKeySpkiBase64(memberDeviceId),
+    now: Date.now()
+  })
+  transferHistory(source, target, 'space')
+
   // 再次导出的实体和版本令牌必须同时指向新代，不能因旧时间戳生成新的 Genesis 候选。
-  const cut = target.genesis.run(1, 'space')
+  const cut = target.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
   const shard = target.genesis.exportWire(cut.snapshotBundleId).shards.find(row => row.replicationLaneId === 'AI_HISTORY')!
   expect(JSON.parse(shard.entityStateJson).entities).toContainEqual(expect.objectContaining({
     entityType: 'conversation_article', entitySyncId: recreate.entitySyncId, generation: 1,

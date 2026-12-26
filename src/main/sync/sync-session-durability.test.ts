@@ -8,8 +8,6 @@ import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { canonicalJsonValue, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 import { makeAuth } from './server/server-auth-fixture'
-import { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
-import { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
 import { SyncVersionToken } from './sync-version-token'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -39,6 +37,9 @@ import { DesktopSyncStableGcCoordinator } from './sync-stable-gc-coordinator'
 import { articleFullContentBlobRef, utf8TextBlobRef } from './sync-blob-payload'
 import { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { SessionMaintenance } from './sync-session-maintenance'
+import { LegacySessionSnapshots } from './sync-session-legacy-snapshots'
+import { SyncRawSnapshotFreeze } from './sync-raw-snapshot-freeze'
+import { freezeObservations } from './sync-genesis-observations'
 import { SessionFactory } from './sync-session-factory'
 import { SessionScope, negotiate } from './sync-session-scope'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
@@ -75,12 +76,9 @@ function profile() {
     const builder = new DesktopOperationBuilder(runtime)
     const signer = new DesktopSyncOperationSigner(runtime, keys)
     const installer = createSnapshotInstaller({ database: sql, runtime, state })
-    const genesis = new DesktopGenesisSnapshotService(sql, runtime, control,
-      new ArticleFilterRepository(join(dir, 'filters.json')), undefined, builder, keys, blobs,
-      undefined, undefined, undefined, undefined, {
-        store: new SyncPagedSnapshotStore(sql),
-        createCapture: () => { throw new Error('Legacy capture must not use paged writer') }
-      })
+    const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator: control,
+      articleFilters: new ArticleFilterRepository(join(dir, 'filters.json')), operationBuilder: builder,
+      signingKeys: keys, signer, localBlobStore: blobs, pagedGenesis: { store: new SyncPagedSnapshotStore(sql) } })
     const gc = new DesktopSyncStableGcCoordinator({ runtime, state, blobs, blobState, genesis, installer })
     const maintenance = new SessionMaintenance({ runtime, gc, genesis })
     return { db, sql, state, runtime, control, identity, builder, signer, blobs, blobState, genesis, maintenance, witness, keys, dir }
@@ -92,7 +90,7 @@ type Local = ReturnType<ReturnType<typeof profile>>
 /** 一条真实签名日志，因果上下文引用序号为零的首次 Genesis。 */
 function signedTail(local: Local) {
   const { control, runtime, builder, signer, genesis, witness } = local
-  genesis.run(1, 'space', 'initial', 1)
+  genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'initial', now: 1 })
   const context = control.currentWritableContext(1, 2)!
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
   runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
@@ -112,8 +110,9 @@ function promote(local: Local) {
   blobState.registerManifest(ref.manifest, 'READY')
   blobState.addReference('space', 'AI_HISTORY', 'evidence_block', 'evidence', 0, ref.referenceKind, ref.manifest.hash)
   const checkpoint = new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, 6)!
-  const cut = genesis.run(1, 'space', 'second', 7)
-  const bundle = genesis.promoteToGcBaselinePersisted(cut.snapshotBundleId, checkpoint.authObjectId, 8)
+  const cut = genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'second', now: 7 })
+  const bundle = genesis.promoteLegacy({ snapshotBundleId: cut.snapshotBundleId, checkpointId: checkpoint.authObjectId,
+    snapshotClass: 'GC_BASELINE', now: 8 })
   return { operation, bundle, ref }
 }
 
@@ -334,16 +333,9 @@ it('正文历史胜者缺件时不确认应用，重开文件库后按真实胜�
 function aliasCapture(local: Local) {
   const { sql, runtime, control, dir, keys, blobs, state, builder } = local
   const store = new SyncPagedSnapshotStore(sql)
-  const genesis = new DesktopGenesisSnapshotService(sql, runtime, control,
-    new ArticleFilterRepository(join(dir, 'filters.json'), sql), undefined, builder, keys, blobs,
-    undefined, undefined, undefined, undefined, {
-      store,
-      createCapture({ cut, snapshotBundleId }) {
-        const writer = new SyncSnapshotPageWriter({ snapshotBundleId, storage: store })
-        const capture = new SyncPagedSnapshotCapture({ database: sql, runtime, state, cut, writer, store, snapshotBundleId })
-        return { capture, finish: frontiers => writer.finish(frontiers) }
-      }
-    })
+  const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator: control,
+    articleFilters: new ArticleFilterRepository(join(dir, 'filters.json'), sql), operationBuilder: builder,
+    signingKeys: keys, signer: local.signer, localBlobStore: blobs, pagedGenesis: { store } })
   const cut = genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'alias-capture', now: 10 })
   return { store, snapshotBundleId: cut.snapshotBundleId }
 }
@@ -354,7 +346,7 @@ function provisionalStar(local: Local, aliasAuthor = false) {
   sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
     VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1);
     INSERT INTO articles(id,account_id,feed_id,title,is_starred,created_at,updated_at) VALUES('article',1,'feed','Title',0,1,1)`)
-  const first = local.genesis.run(1, 'space', 'initial-alias', 1)
+  const first = local.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'initial-alias', now: 1 })
   const id = identity.findByLocalId('space', 'article', 'article')!.syncId
   const alias = 'alias-article'
   new DesktopSyncAliasResolver(sql, state).applyEdge('space', { targetEntityType: 'article',
@@ -405,6 +397,83 @@ it('WORKING 捕获保留同代各身份原始寄存器，不把临时收藏变�
 // WORKING 安装仅选择本例真实存在的阅读库及两个必需的核心域。
 const READER_LANES = new Set(['CORE_META', 'AUTH', 'LIBRARY', 'ARTICLE_STATE'])
 
+it('旧 raw 只恢复切点时同根实际安装过的域，不借当前回执扩域', () => {
+  const source = profile()()
+  const remote = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space' })
+  const target = legacyReader(source)
+  const bundle = source.genesis.exportWire(remote.snapshotBundleId)
+  target.installer.install(1, bundle, { selectedLanes: READER_LANES })
+  target.control.beginGenesisCapture(1, 'old')
+  const cut = target.control.captureGenesisCut(1)
+  const previous = new SyncRawSnapshotFreeze(target.sql)
+  previous.capture(cut.crossDbCutId)
+  target.sql.exec(`UPDATE sync_recovery_capsule SET recovery_state_json=json_set(recovery_state_json,'$.installedLanes',json('["CONFIG"]'))
+    WHERE capsule_id='snapshot-install:space'`)
+  const store = target.genesis.pagedSnapshotStore
+  const bundleId = 'snapshot:' + cut.genesisBaselineId
+  target.runtime.writeTransaction(() => freezeObservations(target, store, { previous, account: 1, cut, bundleId, now: 12 }))
+  const ids = (lane: string) => [...store.records({ snapshotBundleId: bundleId, lane, kind: 'GENESIS' })].map(row => row.value.genesisBaselineId)
+  expect(ids('AUTH')).toEqual([remote.genesisBaselineId])
+  expect(ids('CONFIG')).toEqual([])
+})
+
+it('旧端安装因更高本机代次拒绝后，空前缀的远端订阅也必须合并到反向发布', async () => {
+  const local = profile()()
+  const { genesis, runtime, identity, sql, state, signer } = local
+  sql.exec(`INSERT INTO groups(id,account_id,name,sort_order,is_default) VALUES('revive',1,'Revived',1,0);
+    INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('remote',1,'1$origread_app_default_group','Remote','https://example.org/feed','rss',1,1)`)
+  const first = genesis.run({ localAccountId: 1, syncSpaceId: 'space', now: 1 })
+  const lanes = new Set(['CORE_META', 'AUTH', 'LIBRARY'] as const)
+  const older = genesis.exportWire(first.snapshotBundleId, lanes)
+  expect(older.coverage).toEqual({})
+  const id = identity.findByLocalId('space', 'feed', 'remote')!.syncId
+  sql.prepare('DELETE FROM feeds WHERE id=?').run('remote')
+  const group = identity.findByLocalId('space', 'group', 'revive')!
+  identity.updateMappings([{ ...group, generation: 1 }])
+  const { session, blobs, scope, push } = await exchange(local)
+  await session.pushSnapshot!(older)
+  const installer = createSnapshotInstaller({ database: sql, runtime, state })
+  const snapshots = new LegacySessionSnapshots({ runtime, genesis, installer, blobs, session, peer: 'cloud',
+    report: async () => { await scope.refresh() } }, { space: 'space', now: 10, streaming: false, acceptsRecovery: true })
+  await snapshots.restore({ lanes, localAccountId: 1, pushOperations: () => push.send(),
+    retained: async () => { await scope.refresh(); return scope.coverage.retained },
+    accept: async bundle => new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, 10, bundle)! })
+  const published = await session.getLatestSnapshot({ lanes: [...lanes] })
+  expect(published?.snapshotBundleId).toContain(':merge:')
+  const library = published!.shards.find(shard => shard.replicationLaneId === 'LIBRARY')!
+  expect(JSON.parse(library.entityStateJson).entities).toContainEqual(expect.objectContaining({ entitySyncId: id }))
+})
+
+it('订阅删除与对端新增正文并发，复活订阅不能继承旧代文章、字段和 Blob', () => {
+  const { sql, identity, genesis, state } = profile()()
+  const input = { localAccountId: 1, syncSpaceId: 'space' }
+  sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+    VALUES('parent',1,'1$origread_app_default_group','Parent','https://example.org/feed','rss',1,1);
+    INSERT INTO articles(id,account_id,feed_id,title,full_content_html,created_at,updated_at)
+    VALUES('child',1,'parent','New article','article body',1,1)`)
+  const first = genesis.run({ ...input, now: 1 })
+  const selectedLanes = new Set(['CORE_META','AUTH','LIBRARY','ARTICLE_STATE'] as const)
+  const remote = genesis.exportWire(first.snapshotBundleId, selectedLanes)
+  const feed = identity.findByLocalId('space', 'feed', 'parent')!
+  const article = identity.findByLocalId('space', 'article', 'child')!
+  const versionToken = SyncVersionToken.operation('writer', 'LIBRARY', 1)
+  state.recordTombstone('space', 'feed', feed.syncId, 0, versionToken, 2)
+  identity.updateMappings([{ ...feed, generation: 1 }])
+  sql.prepare('DELETE FROM articles WHERE id=?').run('child')
+  const local = genesis.run({ ...input, now: 3 })
+  const merged = genesis.mergeRecoverySnapshot({ localSnapshotBundleId: local.snapshotBundleId, selectedLanes, now: 4,
+    target: { manifest: remote, load: lane => remote.shards.find(shard => shard.replicationLaneId === lane)! } })
+  const shard = genesis.exportStreamShard(merged, 'ARTICLE_STATE')
+  expect(JSON.parse(shard.entityStateJson).entities).toEqual([])
+  expect(JSON.parse(shard.fieldVersionStateJson)).toEqual([])
+  expect(JSON.parse(shard.blobReferenceIndexJson!)).toEqual([])
+  expect(JSON.parse(shard.blobManifestIndexJson!)).toEqual([])
+  expect(JSON.parse(shard.deletionSummaryJson!)).toContainEqual({
+    entityType: 'article', entitySyncId: article.syncId, generation: 0, versionToken, deletedAt: 2
+  })
+})
+
 /** 新库按签名历史建立信任；安装和撤销均使用正式 apply，快照签名本身不代替原操作。 */
 function legacyReader(source: Local) {
   const target = profile()()
@@ -445,7 +514,7 @@ it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临
     new DesktopAuthLedgerService(source.runtime, source.state).issueStabilityCheckpoint('space', source.signer, 5)
     expect(source.state.findInbox(envelope.operationId)?.authorizationState).toBe('STABLE_AUTHORIZED')
   }
-  const cut = source.genesis.run(1, 'space', 'legacy-alias', 10)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'legacy-alias', now: 10 })
   const bundle = source.genesis.exportWire(cut.snapshotBundleId)
   const shard = bundle.shards.find(item => item.replicationLaneId === 'ARTICLE_STATE')!
   const versions = JSON.parse(shard.fieldVersionStateJson) as Array<Record<string, unknown>>
@@ -489,7 +558,7 @@ it('旧包缺同代真实前任时不借用兄弟身份的值，也不消耗 PEN
   const source = profile()()
   const { id, envelope } = provisionalStar(source)
   source.sql.prepare("DELETE FROM sync_field_candidate WHERE entity_sync_id=? AND field_id='isStarred' AND source_operation_id IS NULL").run(id)
-  const cut = source.genesis.run(1, 'space', 'legacy-no-prior', 10)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'legacy-no-prior', now: 10 })
   const target = legacyReader(source)
   receiveStar(target, envelope)
   expect(() => target.installer.install(1, source.genesis.exportWire(cut.snapshotBundleId), { now: 12, selectedLanes: READER_LANES })).toThrow('lacks predecessor evidence')
@@ -503,7 +572,7 @@ function ownerRevival(source: Local) {
   sql.exec(`INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
     VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1);
     INSERT INTO articles(id,account_id,feed_id,title,is_starred,created_at,updated_at) VALUES('article',1,'feed','Title',0,1,1)`)
-  const initial = genesis.run(1, 'space', 'owner-first', 1)
+  const initial = genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'owner-first', now: 1 })
   const feed = identity.findByLocalId('space', 'feed', 'feed')!
   const article = identity.findByLocalId('space', 'article', 'article')!
   for (const row of [feed, article]) {
@@ -520,7 +589,7 @@ function ownerRevival(source: Local) {
   signer.signPending('space', 1, 7)
   const op = runtime.listSignedOperations('space')[0]!
   new DesktopSyncBusinessApplier(sql, state, {}).apply(op)
-  const revived = genesis.run(1, 'space', 'owner-revived', 10)
+  const revived = genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'owner-revived', now: 10 })
   return { feed, article, initial: genesis.exportWire(initial.snapshotBundleId), revived: genesis.exportWire(revived.snapshotBundleId) }
 }
 
@@ -588,7 +657,7 @@ it.each(['bundle', 'stream'])('Android 旧列表按原身份重建订阅、文�
   const body = '<p>Android 正文</p>'
   source.sql.prepare("UPDATE articles SET url=?,published_at=?,full_content_html=? WHERE id='article'")
     .run('https://example.com/item', 123, body)
-  const cut = source.genesis.run(1, 'space', 'android-revived', 16)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'android-revived', now: 16 })
   const original = source.genesis.exportWire(cut.snapshotBundleId)
   const target = legacyReader(source)
   const options = { selectedLanes: READER_LANES, now: 17 }
@@ -746,7 +815,7 @@ async function resumeLegacySession(target: ReturnType<typeof legacyReader>, bund
 
 it.each(['bundle', 'stream'])('跨版本旧 STAGING 只用同根原签名恢复作者，不重装基线：%s', async mode => {
   const source = profile()()
-  const cut = source.genesis.run(1, 'space', 'upgrade', 1)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'upgrade', now: 1 })
   const target = legacyReader(source)
   const bundle = source.genesis.exportWire(cut.snapshotBundleId)
   target.installer.install(1, bundle, { selectedLanes: READER_LANES, now: 13 })
@@ -767,7 +836,7 @@ it.each(['bundle', 'stream'])('跨版本旧 STAGING 只用同根原签名恢复�
 
 it.each(['bundle', 'stream'])('旧快照作者授权撤销后，即使本机公钥仍为 ACTIVE，也不能激活或重装：%s', async mode => {
   const source = profile()()
-  const cut = source.genesis.run(1, 'space', 'author-grant', 1)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'author-grant', now: 1 })
   const target = legacyReader(source)
   const authorDeviceId = 'author'
   const owner = { syncSpaceId: 'space', authEpoch: 0, authorDeviceId: target.deviceId, ownerDeviceId: target.deviceId,

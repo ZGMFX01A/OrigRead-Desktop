@@ -1,3 +1,4 @@
+import { liveMembers, memberStatement } from './sync-business-components'
 import { sharedCaptureFields } from './sync-genesis-field-capture'
 import { capturedFields, type CapturedField } from './sync-captured-field'
 import type { DatabaseSync } from 'node:sqlite'
@@ -14,7 +15,8 @@ import { SyncVersionToken } from './sync-version-token'
 import { feedConfigCaptureVariants, type FeedConfigVariant } from './sync-paged-feed-config'
 import { captureFieldOperationEvidence } from './sync-paged-operation-evidence'
 import { snapshotRollbackCandidate } from './sync-snapshot-rollback-candidate'
-import { requireExportableConfig, requireExportableConfigField } from './sync-config-export'
+import type { SyncOperationEnvelope } from '../../shared/sync-protocol'
+import { requireExportableConfig, requireExportableConfigField, requireExportableOperation } from './sync-config-export'
 import { commitSnapshotBatch } from './sync-snapshot-batch-progress'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
 
@@ -30,7 +32,12 @@ interface CaptureOptions {
 
 /** 捕获期间直接写记录索引与字节页，历史候选和关联元数据不汇总为 lane 数组。 */
 export class SyncPagedSnapshotCapture {
-  constructor(private readonly options: CaptureOptions) {}
+  private readonly members: ReturnType<typeof memberStatement>
+
+  /** 同一固定来源复用成员查询，已删除与旧代别名不进入当前映射。 */
+  constructor(private readonly options: CaptureOptions) {
+    this.members = memberStatement(options.database)
+  }
 
   /** 生产分阶段捕获将 Blob I/O 留在 barrier 外。 */
   get deferBlobIO(): boolean { return this.options.writer.deferred }
@@ -76,13 +83,8 @@ export class SyncPagedSnapshotCapture {
   }
 
   /** 同一业务行的每个逻辑身份都进入后续快照，避免压缩后遗失别名的候选历史。 */
-  entityMembers(input: { entityType: string; entitySyncId: string; generation: number }): string[] {
-    const rows = this.options.database.prepare(`SELECT alias_sync_id FROM sync_entity_alias
-      WHERE sync_space_id=? AND entity_type=? AND generation=? AND canonical_sync_id=(
-        SELECT canonical_sync_id FROM sync_entity_alias WHERE sync_space_id=? AND entity_type=? AND generation=? AND alias_sync_id=?)
-      ORDER BY alias_sync_id`).all(this.options.cut.syncSpaceId, input.entityType, input.generation,
-        this.options.cut.syncSpaceId, input.entityType, input.generation, input.entitySyncId)
-    return rows.length ? rows.map(row => String(row.alias_sync_id)) : [input.entitySyncId]
+  entityMembers(input: { entityType: string; entitySyncId: string; generation: number }): readonly string[] {
+    return liveMembers(this.members, { ...input, syncSpaceId: this.options.cut.syncSpaceId, entityGeneration: input.generation })
   }
 
   /** 逐条保留已生效历史的全部字段候选，不能只保留 winner 后进行 GC。 */
@@ -121,8 +123,6 @@ export class SyncPagedSnapshotCapture {
   private *historyCandidates(): Generator<CapturedField> {
     const { runtime, state, cut } = this.options
     for (const operation of runtime.iterateOperationsForSnapshot(cut.syncSpaceId)) {
-      const inboxState = state.findInboxState(operation.operationId)
-      if (operation.buildStatus === 'REJECTED' || (inboxState != null && inboxState !== 'APPLIED')) continue
       yield* capturedFields(state, operation, cut.capturedAt)
     }
   }
@@ -169,7 +169,7 @@ export class SyncPagedSnapshotCapture {
   }
 
   /** 删除、别名和正文引用逐条落盘；只导出已捕获实体的当前有效引用。 */
-  appendLaneMetadata(input: { lane: SyncReplicationLane; entityTypes: readonly string[] }): void {
+  appendLaneMetadata(input: { lane: SyncReplicationLane; entityTypes: readonly string[]; observed: readonly string[] }): void {
     const { database, cut } = this.options
     for (const type of input.entityTypes) {
       const rows = database.prepare(`SELECT entity_type,entity_sync_id,generation,version_token,deleted_at
@@ -180,8 +180,8 @@ export class SyncPagedSnapshotCapture {
     }
     if (input.lane === 'CORE_META') this.appendAliases()
     this.appendBlobs(input.lane)
-    // 新固定视图已经包含以前发布/安装的 Genesis 知识，不能只携带本次新基线身份。
-    for (const baseline of this.options.runtime.observedGenesisBaselinesByLane(cut.syncSpaceId)[input.lane] ?? []) {
+    // Worker 的历史观察已在 raw cut 事务内写入同一私有索引，不能回查后来的活库。
+    for (const baseline of input.observed) {
       this.append({ lane: input.lane, kind: 'GENESIS', value: { genesisBaselineId: baseline } })
     }
     this.append({ lane: input.lane, kind: 'GENESIS', value: { genesisBaselineId: cut.genesisBaselineId } })
@@ -200,16 +200,23 @@ export class SyncPagedSnapshotCapture {
   private appendBlobs(lane: string): void {
     this.options.writer.flushCapture()
     const { database, cut, snapshotBundleId } = this.options
-    const rows = database.prepare(`SELECT r.*,e.entity_sync_id AS captured_owner FROM sync_blob_reference r
-      JOIN ${snapshotCaptureRecordTable()} e ON e.snapshot_bundle_id=? AND e.replication_lane_id=r.replication_lane_id
-        AND e.kind='ENTITY' AND e.entity_type=r.owner_entity_type AND e.generation=r.owner_entity_generation
-        AND (e.entity_sync_id=r.owner_entity_sync_id OR EXISTS(
-          SELECT 1 FROM sync_entity_alias a JOIN sync_entity_alias b ON a.sync_space_id=b.sync_space_id
-            AND a.entity_type=b.entity_type AND a.generation=b.generation AND a.canonical_sync_id=b.canonical_sync_id
-          WHERE a.sync_space_id=r.sync_space_id AND a.entity_type=r.owner_entity_type AND a.generation=r.owner_entity_generation
-            AND a.alias_sync_id=r.owner_entity_sync_id AND b.alias_sync_id=e.entity_sync_id))
-      WHERE r.sync_space_id=? AND r.replication_lane_id=? ORDER BY r.hash,r.reference_kind,e.entity_sync_id`)
-      .iterate(snapshotBundleId, cut.syncSpaceId, lane)
+    // 先按同代别名展开真实 owner，再以完整业务键匹配记录，避免每个 Blob 和域内所有实体做 OR 连接。
+    const rows = database.prepare(`WITH refs AS (
+        SELECT sync_space_id,replication_lane_id,owner_entity_type,owner_entity_sync_id,owner_entity_generation,reference_kind,hash
+        FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=?
+      ), owners AS (
+        SELECT r.*,r.owner_entity_sync_id AS captured_owner FROM refs r
+        UNION ALL
+        SELECT r.*,b.alias_sync_id AS captured_owner FROM refs r
+        JOIN sync_entity_alias a ON a.sync_space_id=r.sync_space_id AND a.entity_type=r.owner_entity_type
+          AND a.alias_sync_id=r.owner_entity_sync_id AND a.generation=r.owner_entity_generation
+        JOIN sync_entity_alias b ON a.sync_space_id=b.sync_space_id AND a.entity_type=b.entity_type
+          AND a.generation=b.generation AND a.canonical_sync_id=b.canonical_sync_id AND a.alias_sync_id<>b.alias_sync_id
+      )
+      SELECT r.* FROM owners r JOIN ${snapshotCaptureRecordTable()} e
+        ON e.snapshot_bundle_id=? AND e.replication_lane_id=r.replication_lane_id AND e.kind='ENTITY'
+        AND e.entity_type=r.owner_entity_type AND e.entity_sync_id=r.captured_owner AND e.generation=r.owner_entity_generation
+      ORDER BY r.hash,r.reference_kind,r.captured_owner`).iterate(cut.syncSpaceId, lane, snapshotBundleId)
     for (const row of rows) this.append({ lane, kind: 'BLOB_REFERENCE', value: { replicationLaneId: lane,
       ownerEntityType: row.owner_entity_type, ownerEntitySyncId: row.captured_owner,
       ownerEntityGeneration: row.owner_entity_generation, referenceKind: row.reference_kind, hash: row.hash } })
@@ -229,6 +236,7 @@ export class SyncPagedSnapshotCapture {
     if (input.kind === 'ENTITY') requireExportableConfig(String(input.value.entityType), input.value.fields)
     if (input.kind === 'FIELD_VERSION') requireExportableConfigField({ type: String(input.value.entityType),
       field: String(input.value.fieldId), valueJson: String(input.value.valueJson) })
+    if (input.value.sourceOperation) requireExportableOperation(input.value.sourceOperation as SyncOperationEnvelope)
     this.options.writer.append(input)
   }
 }

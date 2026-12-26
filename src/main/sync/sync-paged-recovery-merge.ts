@@ -1,3 +1,4 @@
+import { inspectConfigLane } from './sync-genesis-config-proof'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { SyncCoverage } from '../../shared/sync-protocol'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
@@ -5,7 +6,7 @@ import type { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import { canonicalJson, sha256Hex } from './sync-operation-canonicalizer'
 import { encodeGenesisFrontiers } from './sync-genesis-codec'
-import { pagedSnapshotRoot, pagedSnapshotSigningMaterial } from './sync-paged-snapshot-wire'
+import { pagedSnapshotRoot } from './sync-paged-snapshot-wire'
 import { mergePagedEntities, type RecoveryIndex } from './sync-paged-recovery-entities'
 import { mergePagedBlobs } from './sync-paged-recovery-blobs'
 import { reconcilePagedRecoveryGraph } from './sync-paged-recovery-graph'
@@ -23,7 +24,6 @@ interface Dependencies {
   store: SyncPagedSnapshotStore
   validate(manifest: SyncPagedSnapshotManifest): void
   createWriter(bundleId: string): SyncSnapshotPageWriter
-  sign(deviceId: string, material: string): string
   requirePrepared?(manifest: SyncPagedSnapshotManifest): void
 }
 interface Input { local: SyncPagedSnapshotManifest; target: SyncPagedSnapshotManifest; now: number }
@@ -36,15 +36,6 @@ export function recoveryBundle(localRootHash: string, targetRootHash: string, la
   const identity = sha256Hex(canonicalJson(JSON.stringify({ localRootHash, targetRootHash,
     pipelineRevision: PIPELINE_VERSION, lanes: [...lanes].sort() })))
   return MERGE_BUNDLE_PREFIX + identity
-}
-
-/** 恢复在磁盘索引中合并两个完整固定视图，不把任一 lane 读成业务数组。 */
-export function mergePagedRecovery(deps: Dependencies, input: Input): SyncPagedSnapshotManifest {
-  deps.validate(input.local); deps.validate(input.target)
-  const prepared = preparePagedRecovery(deps, input)
-  const manifest = prepared.authorSignature ? prepared : { ...prepared,
-    authorSignature: deps.sign(prepared.authorDeviceId, pagedSnapshotSigningMaterial(prepared)) }
-  return publishPagedRecovery(deps, { ...input, manifest })
 }
 
 /** Worker 私有计算只产生真实 unsigned commitment，设备私钥留在主进程签名边界。 */
@@ -67,6 +58,8 @@ export function preparePagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
     // 恢复输出保留已提交记录与复制断点；完整页重写由既有摘要相等检查保证幂等。
     deps.store.beginCapture({ snapshotBundleId: bundleId, syncSpaceId: input.local.syncSpaceId, now: input.now })
     deps.store.copyIndex({ source: index.workId, target: bundleId, lanes: index.lanes })
+    // 远端候选可能带入旧版配置凭据，签名之前只复核合并输出的配置域与原操作。
+    for (const lane of index.lanes) inspectConfigLane(deps.store, bundleId, lane)
     const writer = deps.createWriter(bundleId)
     for (const lane of index.lanes) for (const fragments of deps.store.canonicalRecordFragments({ snapshotBundleId: bundleId, lane })) {
       snapshotCheckpoint()
@@ -131,7 +124,7 @@ function copySharedRecords(input: RecoveryIndex): void {
     // 共享本机权限/核心事实只来自 AUTH 与 CORE，其他域已由实体及候选合并负责。
     const shared = lane === 'AUTH' || lane === 'CORE_META' ? input.store.records({ snapshotBundleId: input.localId, lane }) : []
     for (const record of shared) {
-      if (lane === 'AUTH' || !['ALIAS_EDGE','GENESIS','TOMBSTONE'].includes(record.kind)) {
+      if (!['ALIAS_EDGE','GENESIS','TOMBSTONE'].includes(record.kind)) {
         buffered.writeRecord({ snapshotBundleId: input.workId, lane, record })
       }
     }

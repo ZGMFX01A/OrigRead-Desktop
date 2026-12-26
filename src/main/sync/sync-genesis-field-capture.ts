@@ -18,9 +18,9 @@ interface CaptureContext { database: DatabaseSync; state: SyncStateRepository; c
 interface CausalMetadata { causalContextJson: string | null; logicalClock: number | null }
 
 /** 当前字段保留原 token 和原值编码；只在代次、值与完整因果证据一致时复用。 */
-export function captureGenesisFieldVersion(context: CaptureContext, input: GenesisFieldCaptureInput): GenesisFieldVersionSnapshot {
+export function captureGenesisFieldVersion(context: CaptureContext, input: GenesisFieldCaptureInput,
+  current: SyncFieldVersionRecord | undefined): GenesisFieldVersionSnapshot {
   const valueJson = fieldValueJson(input.value)
-  const current = context.state.findFieldVersion(context.cut.syncSpaceId, input.entityType, input.entitySyncId, input.fieldId)
   const causal = current ? causalMetadata(context, current) : { causalContextJson: null, logicalClock: null }
   // 已规范且逐字相同的值无需再次解析；旧同义 JSON 仍按原规范算法比较。
   const reusable = current && current.entityGeneration === input.entityGeneration &&

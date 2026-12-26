@@ -1,5 +1,5 @@
 import type { SyncPagedSnapshotManifest, SyncSnapshotBytePage } from '../../shared/sync-paged-snapshot'
-import type { SyncSnapshotClass } from '../../shared/sync-runtime'
+import { SYNC_REPLICATION_LANES } from '../../shared/sync-runtime'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncStateRepository } from './sync-state-repository'
 import type { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
@@ -7,6 +7,7 @@ import type { DesktopSnapshotInstallService } from './desktop-snapshot-install-s
 import { canonicalJson } from './sync-operation-canonicalizer'
 import { parseSyncJson } from './sync-strict-json'
 import { verifyPagedSnapshotManifest } from './sync-paged-snapshot-wire'
+import { pagedMergeRoot } from './sync-paged-export-catalog'
 
 interface Dependencies {
   runtime: SyncRuntimeRepository
@@ -53,15 +54,16 @@ function pageStatus(dependencies: Dependencies, request: RouteRequest): RouteRes
 function latest(dependencies: Dependencies, request: RouteRequest): RouteResponse {
   const snapshotClass = request.url.searchParams.get('class')
   if (snapshotClass && !['WORKING', 'GC_BASELINE', 'BOOTSTRAP_RECOVERY'].includes(snapshotClass)) throw new Error('REQUEST_ERROR: unknown Snapshot class')
-  const bundle = dependencies.runtime.findLatestExportableSnapshotBundle(request.syncSpaceId, snapshotClass as SyncSnapshotClass | undefined)
-  if (!bundle) return { status: 200, body: null }
-  const manifest = dependencies.genesis.exportPagedManifest({ snapshotBundleId: bundle.snapshotBundleId })
   const requested = request.url.searchParams.get('lanes')?.split(',').filter(Boolean)
   const policy = dependencies.policy(request.syncSpaceId)
-  const lanes = new Set(manifest.lanes.filter(lane => enabled(policy, lane.replicationLaneId) &&
-    (!requested?.length || requested.includes(lane.replicationLaneId))).map(lane => lane.replicationLaneId))
-  if (!lanes.has('AUTH') || !lanes.has('CORE_META') || requested?.some(lane => !lanes.has(lane))) return { status: 200, body: null }
-  const selected = dependencies.genesis.exportPagedManifest({ snapshotBundleId: bundle.snapshotBundleId, selectedLanes: lanes })
+  const available: string[] = SYNC_REPLICATION_LANES.filter(lane => enabled(policy, lane))
+  const lanes = requested?.length ? requested : available
+  if (!lanes.includes('AUTH') || !lanes.includes('CORE_META') || lanes.some(lane => !available.includes(lane))) {
+    return { status: 200, body: null }
+  }
+  const selected = dependencies.genesis.pagedExport.latest({ space: request.syncSpaceId, snapshotClass,
+    enabled: available, requested: requested?.length ? requested : undefined })
+  if (!selected) return { status: 200, body: null }
   // 拉取没有显式 commit，签名清单与后续每页请求都只续期当前 transport peer 的租约。
   dependencies.genesis.pagedSnapshotStore.lifecycle.pin(selected.snapshotBundleId, request.remoteDeviceId)
   return { status: 200, body: selected }
@@ -104,14 +106,11 @@ function page(dependencies: Dependencies, request: RouteRequest): RouteResponse 
   if (!/^(0|[1-9][0-9]*)$/.test(indexText)) throw new Error('REQUEST_ERROR: invalid Snapshot page index')
   const pageIndex = Number(indexText)
   if (request.method === 'GET') {
-    const manifest = dependencies.genesis.exportPagedManifest({ snapshotBundleId: bundleId })
-    if (manifest.syncSpaceId !== request.syncSpaceId) throw new Error('SPACE_MISMATCH: Snapshot is outside requested Space')
-    const origin = dependencies.runtime.findSnapshotBundle(manifest.sourceSnapshotBundleId)
-    if (!origin || origin.syncSpaceId !== request.syncSpaceId || !dependencies.runtime.findGenesisSession(origin.genesisSessionId)) {
-      throw new Error('SNAPSHOT_INCOMPATIBLE: Snapshot source is not exportable')
-    }
-    requirePolicy(dependencies, { ...manifest, lanes: manifest.lanes.filter(item => item.replicationLaneId === lane) })
-    const body = dependencies.genesis.exportPagedPage({ snapshotBundleId: bundleId, lane, pageIndex })
+    const body = dependencies.genesis.pagedExport.page({ snapshotBundleId: bundleId, lane, pageIndex }, manifest => {
+      if (manifest.syncSpaceId !== request.syncSpaceId) throw new Error('SPACE_MISMATCH: Snapshot is outside requested Space')
+      requirePageOrigin(dependencies.runtime, manifest)
+      requirePolicy(dependencies, { ...manifest, lanes: manifest.lanes.filter(item => item.replicationLaneId === lane) })
+    })
     dependencies.genesis.pagedSnapshotStore.lifecycle.pin(bundleId, request.remoteDeviceId)
     return { status: 200, body }
   }
@@ -122,6 +121,22 @@ function page(dependencies: Dependencies, request: RouteRequest): RouteResponse 
   if (value.replicationLaneId !== lane || value.pageIndex !== pageIndex) throw new Error('SNAPSHOT_CORRUPTED: Snapshot page URL and body disagree')
   dependencies.genesis.pagedSnapshotStore.receivePage(manifest, value)
   return { status: 200, body: { accepted: true, pageIndex } }
+}
+
+/** 收窄不会改变原始切点；仅持有清单 ID 不能让未安装的本机合并预览变成对外快照。 */
+function requirePageOrigin(runtime: SyncRuntimeRepository, manifest: SyncPagedSnapshotManifest): void {
+  const { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId } = manifest
+  const origin = runtime.findSnapshotBundle(sourceSnapshotBundleId)
+  const session = origin && runtime.findGenesisSession(origin.genesisSessionId)
+  if (session?.stage !== 'ACTIVE' || session.syncSpaceId !== syncSpaceId || origin?.syncSpaceId !== syncSpaceId ||
+      origin.genesisBaselineId !== manifest.genesisBaselineId || session.genesisBaselineId !== manifest.genesisBaselineId ||
+      session.crossDbCutId !== manifest.crossDbCutId) {
+    throw new Error('SNAPSHOT_INCOMPATIBLE: Snapshot source is not exportable')
+  }
+  const merge = pagedMergeRoot(snapshotBundleId)
+  if (merge && !runtime.installedMerge(syncSpaceId, merge)) {
+    throw new Error('SNAPSHOT_INCOMPATIBLE: merge has no matching installation receipt')
+  }
 }
 
 /** 提交前再次验证授权/策略及全部页面，错误不允许进入业务安装事务。 */

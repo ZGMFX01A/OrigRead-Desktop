@@ -29,20 +29,43 @@ export class SyncRawSnapshotFreeze {
         if (Number(result.changes) === 0) break
       }
     }
-    this.database.prepare('DELETE FROM sync_snapshot_raw_table WHERE cut=?').run(cut)
-    this.database.prepare('DELETE FROM sync_snapshot_raw_cut WHERE cut=?').run(cut)
     const path = String(this.database.prepare('PRAGMA database_list').all().find(row => row.name === 'main')!.file)
-    for (const suffix of ['', '-wal', '-shm']) {
+    // 私有副本删完才清理断点，不能在重启时复用一个只删了部分表的旧来源。
+    if (path) for (const suffix of ['', '-wal', '-shm']) {
       const source = `${path}.snapshot-source-${sha256Hex(cut)}${suffix}`
       if (existsSync(source)) unlinkSync(source)
     }
+    this.database.prepare('DELETE FROM sync_snapshot_raw_table WHERE cut=?').run(cut)
+    this.database.prepare('DELETE FROM sync_snapshot_raw_cut WHERE cut=?').run(cut)
+  }
+
+  /** 只有转换明确拒绝的未发布源允许失效。回收跨批次中断时，旧切点不能再被打开。 */
+  reject(cut: string): void {
+    const changed = this.database.prepare("UPDATE sync_snapshot_raw_cut SET state='DISCARDING' WHERE cut=? AND state='COMPLETE'").run(cut)
+    if (!changed.changes) throw new Error('SNAPSHOT_RAW_INCOMPLETE')
+  }
+
+  /** 重启时先完成已开始的拒绝回收，暂停或普通故障仍保留原始输入。 */
+  discarding(cut: string): boolean {
+    return this.database.prepare('SELECT state FROM sync_snapshot_raw_cut WHERE cut=?').get(cut)?.state === 'DISCARDING'
+  }
+
+  /** 已转换的旧 raw 只读原版会话和回执，不能改用升级后的业务表或按新 schema 再转换一次。 */
+  historyTables(cut: string) {
+    const receipt = this.database.prepare('SELECT version,state FROM sync_snapshot_raw_cut WHERE cut=?').get(cut)
+    if (!receipt) return null
+    if (receipt.state !== 'COMPLETE') throw new Error('SNAPSHOT_RAW_INCOMPLETE')
+    const prefix = `sync_raw_v${receipt.version}_`
+    return { sessions: quote(prefix + 'sync_genesis_session'), receipts: quote(prefix + 'sync_recovery_capsule') }
   }
 
   /** 源事实与完成回执同事务提交，既有完整 cut 不读取当前活表补齐。 */
   capture(cut: string): void {
     if (this.complete(cut)) return
     const version = this.version()
-    this.database.exec('BEGIN IMMEDIATE')
+    // Genesis 持有前沿与 typed staging 的共同事务；独立冻结仍自行获取写锁。
+    const owns = !this.database.isTransaction
+    if (owns) this.database.exec('BEGIN IMMEDIATE')
     try {
       for (const table of this.tables()) {
         snapshotCheckpoint()
@@ -53,10 +76,11 @@ export class SyncRawSnapshotFreeze {
         this.database.prepare('INSERT INTO sync_snapshot_raw_table VALUES(?,?,?)').run(cut, table.name, table.sql)
       }
       this.database.prepare("INSERT INTO sync_snapshot_raw_cut VALUES(?,?,'COMPLETE')").run(cut, version)
-      this.database.exec('COMMIT')
+      if (owns) this.database.exec('COMMIT')
     } catch (error) {
       // 唯一源库中数据与回执一起回滚，不发布没有真实冻结事实的切点。
-      this.database.exec('ROLLBACK'); throw error
+      if (owns && this.database.isTransaction) this.database.exec('ROLLBACK')
+      throw error
     }
   }
 

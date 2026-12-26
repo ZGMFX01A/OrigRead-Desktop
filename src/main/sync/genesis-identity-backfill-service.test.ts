@@ -1,3 +1,4 @@
+import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -53,7 +54,7 @@ describe('GenesisIdentityBackfillService', () => {
     tempDirs.push(dir)
     const filters = new ArticleFilterRepository(join(dir, 'filters.json'))
     filters.add('blocked')
-    const service = new GenesisIdentityBackfillService(db, filters)
+    const service = new GenesisIdentityBackfillService(new SyncRuntimeRepository(db), { articleFilters: filters })
     const identities = new SyncIdentityRepository(db)
 
     const first = service.backfill('space-1', 2, 100)
@@ -100,7 +101,8 @@ describe('GenesisIdentityBackfillService', () => {
     db.exec("INSERT INTO accounts(id,name,type,created_at) VALUES(2,'Remote','fresh_rss',1)")
     const dir = mkdtempSync(join(tmpdir(), 'origread-genesis-'))
     tempDirs.push(dir)
-    const service = new GenesisIdentityBackfillService(db, new ArticleFilterRepository(join(dir, 'filters.json')))
+    const service = new GenesisIdentityBackfillService(new SyncRuntimeRepository(db),
+      { articleFilters: new ArticleFilterRepository(join(dir, 'filters.json')) })
     expect(() => service.backfill('space-1', 2)).toThrow(/only supports Local Account/)
     db.close()
   })

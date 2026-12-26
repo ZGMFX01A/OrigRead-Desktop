@@ -198,7 +198,7 @@ describe('分页安装和稳定发布', () => {
       const promote = vi.fn().mockReturnValueOnce('core').mockImplementationOnce(() => { throw new Error('promotion failed') })
         .mockReturnValueOnce('core').mockReturnValueOnce('full')
       source.genesis.run = vi.fn().mockReturnValue({ snapshotBundleId: 'working' })
-      source.genesis.promoteToGcBaselinePersisted = promote
+      source.genesis.promoteLegacy = promote
       const legacy = { push: vi.fn(async (id: string) => id) } as unknown as LegacySessionSnapshots
       const request = { ...round, channel: { kind: 'legacy', snapshots: legacy } as const }
       await expect(service.finish(request)).rejects.toThrow('promotion failed')

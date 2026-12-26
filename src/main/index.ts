@@ -89,12 +89,8 @@ import { withRelease } from './sync/sync-session-release'
 import { SyncSnapshotJobs } from './sync/sync-snapshot-jobs'
 import { convertFrozenSnapshotSource } from './sync/sync-snapshot-capture-executor'
 import { mergeSnapshotInWorker } from './sync/sync-snapshot-merge-executor'
-import { frozenSnapshotDatabase } from './sync/sync-frozen-database-context'
-import { SyncBufferedSnapshotCapture } from './sync/sync-buffered-snapshot-capture'
 import { createWorkerSnapshotTransfer } from './sync/sync-snapshot-publication-executor'
 import { SyncPagedSessionSnapshots } from './sync/sync-paged-session-snapshots'
-import { SyncSnapshotPageWriter } from './sync/sync-snapshot-page-writer'
-import { SyncPagedSnapshotCapture } from './sync/sync-paged-snapshot-capture'
 import { createSnapshotInstaller } from './sync/sync-snapshot-install-runtime'
 import { DesktopSyncRunHistory } from './sync/sync-run-history'
 import { DesktopSyncService } from './sync/desktop-sync-service'
@@ -3148,41 +3144,21 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
     })
   }
   recoverInterruptedChats()
-  const syncGenesisService = new DesktopGenesisSnapshotService(
-    desktopDatabase.connection,
-    syncRuntimeRepository,
-    syncRuntimeCoordinator,
-    articleFilterRepository,
-    undefined,
-    syncOperationBuilder,
-    syncSigningKeys,
-    syncLocalBlobStore,
-    websiteRuleRepository,
-    jsonRuleRepository,
-    rssHubSettingsRepository,
-    websitePreferenceRepository,
-    {
+  const syncGenesisService = new DesktopGenesisSnapshotService({
+    runtime: syncRuntimeRepository, coordinator: syncRuntimeCoordinator, snapshotOwners: jobs.spaceOwner,
+    operationBuilder: syncOperationBuilder, signer: syncOperationSigner, signingKeys: syncSigningKeys,
+    articleFilters: articleFilterRepository, localBlobStore: syncLocalBlobStore,
+    websiteRules: websiteRuleRepository, jsonRules: jsonRuleRepository, rssHubSettings: rssHubSettingsRepository,
+    websiteParsePreferences: websitePreferenceRepository,
+    pagedGenesis: {
       store: syncPagedSnapshotStore,
+      // 两个 Worker 只接收固定输入及真实存储路径；签名始终在主进程完成。
       mergeRecovery: (input, sign) => mergeSnapshotInWorker({ ...input, path: snapshotDatabasePath,
         userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() }, sign, new URL('./sync-snapshot-merge-worker.js', import.meta.url)),
       convertCapture: input => convertFrozenSnapshotSource({ ...input, path: snapshotDatabasePath,
-        userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() }),
-      prepareCapture: space => { while (syncOperationSigner.signPending(space) > 0) { /* 本机原签名先于 raw cut。 */ } },
-      createWriter: (snapshotBundleId) => new SyncSnapshotPageWriter({ snapshotBundleId, storage: syncPagedSnapshotStore }),
-      // 分页捕获与 Reader 固定视图共享主库，页面发布参与同一次 Genesis 事务。
-      createCapture: ({ cut, snapshotBundleId, deferPages }) => {
-        // 分批签完本机已构建操作，快照不能重签其他设备的原始历史。
-        if (!deferPages) while (syncOperationSigner.signPending(cut.syncSpaceId) > 0) { /* 旧显式同步工具保持原签名流程。 */ }
-        const storage = deferPages ? new SyncBufferedSnapshotCapture(desktopDatabase!.connection, syncPagedSnapshotStore) : syncPagedSnapshotStore
-        const writer = new SyncSnapshotPageWriter({ snapshotBundleId, storage, deferPages })
-        const capture = new SyncPagedSnapshotCapture({ database: frozenSnapshotDatabase(desktopDatabase!.connection),
-          runtime: syncRuntimeRepository, state: syncStateRepository, cut, writer,
-          store: syncPagedSnapshotStore, snapshotBundleId })
-        return { capture, finish: (frontiers) => writer.finish(frontiers) }
-      }
+        userData: userDataPath, blobRoot: syncLocalBlobStore.getRoot() })
     }
-  )
-  syncGenesisService.snapshotOwners = syncSnapshotInstaller.snapshotJobs.spaceOwner
+  })
   const syncStableGcCoordinator = new DesktopSyncStableGcCoordinator({
     runtime: syncRuntimeRepository, state: syncStateRepository, blobs: syncLocalBlobStore, blobState: syncBlobState,
     genesis: syncGenesisService, installer: syncSnapshotInstaller

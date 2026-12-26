@@ -7,7 +7,7 @@ interface Input { path: string; userData: string; blobRoot: string; cut: Desktop
   bundleId: string; account: number; now: number; signal?: AbortSignal }
 
 /** 请求等待者不会代替工作线程退出；取消先通知实际循环，再等待 SQLite 连接关闭。 */
-export function convertFrozenSnapshotSource(input: Input): Promise<void> {
+export function convertFrozenSnapshotSource(input: Input, workerUrl = new URL('./sync-snapshot-capture-worker.js', import.meta.url)): Promise<void> {
   return new Promise((resolve, reject) => {
     const cancellation = snapshotCancellationBuffer() ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
     snapshotCheckpoint()
@@ -17,7 +17,7 @@ export function convertFrozenSnapshotSource(input: Input): Promise<void> {
     let worker: Worker
     try {
       const { signal: _signal, ...source } = input
-      worker = new Worker(new URL('./sync-snapshot-capture-worker.js', import.meta.url), { workerData: { ...source, cancellation, trace: snapshotTraceIdentity() } })
+      worker = new Worker(workerUrl, { workerData: { ...source, cancellation, trace: snapshotTraceIdentity() } })
     } catch (error) {
       // 启动失败没有执行器可等待，移除当前监听后暴露原始失败。
       input.signal?.removeEventListener('abort', cancel); reject(error); return

@@ -11,22 +11,26 @@ interface Input { database: DatabaseSync; bundle: string; frontiers: Readonly<Re
 interface Result extends SnapshotPublicationReceipt { manifest: SyncPagedSnapshotManifest }
 type Message = { type: 'PAGES'; lanes: SyncSnapshotLanePages[] } | { type: 'PUBLISHED'; receipt: SnapshotPublicationReceipt }
 
-/** Worker 消费已提交固定记录；主进程签名后仍由同一执行器校验/发布，私钥不越界。 */
-export function buildFrozenSnapshotPages(input: Input): Promise<Result> {
+/** 独立写页连接必须重开原始业务库，沿用该连接的锁等待和所属作业取消令牌。 */
+function pageWorkerInput(input: Input) {
   const location = input.database.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file
   if (typeof location !== 'string' || !location) throw new Error('SNAPSHOT_WORKER_REQUIRED: fixed Snapshot needs an on-disk database')
+  return { trace: snapshotTraceIdentity(), path: location, bundle: input.bundle, frontiers: input.frontiers,
+    pageBytes: SNAPSHOT_PAGE_BYTES, blobRoot: input.blobRoot, now: input.now,
+    cancellation: snapshotCancellationBuffer() ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+    busyTimeout: Number(input.database.prepare('PRAGMA busy_timeout').get()!.timeout) }
+}
+
+/** Worker 消费已提交固定记录；主进程签名后仍由同一执行器校验/发布，私钥不越界。 */
+export function buildFrozenSnapshotPages(input: Input, workerUrl = new URL('./sync-frozen-snapshot-worker.js', import.meta.url)): Promise<Result> {
+  const workerData = pageWorkerInput(input)
   return new Promise((resolve, reject) => {
-    const cancellation = snapshotCancellationBuffer() ?? new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
     snapshotCheckpoint()
-    const flag = new Int32Array(cancellation)
+    const flag = new Int32Array(workerData.cancellation)
     const cancel = () => Atomics.store(flag, 0, 1)
-    input.signal?.addEventListener('abort', cancel)
     if (input.signal?.aborted) cancel()
-    const worker = new Worker(new URL('./sync-frozen-snapshot-worker.js', import.meta.url), { workerData: { trace: snapshotTraceIdentity(),
-      path: location, bundle: input.bundle, frontiers: input.frontiers, pageBytes: SNAPSHOT_PAGE_BYTES,
-      blobRoot: input.blobRoot, now: input.now,
-      cancellation,
-      busyTimeout: Number(input.database.prepare('PRAGMA busy_timeout').get()!.timeout) } })
+    const worker = new Worker(workerUrl, { workerData })
+    input.signal?.addEventListener('abort', cancel)
     let manifest: SyncPagedSnapshotManifest | undefined
     let receipt: SnapshotPublicationReceipt | undefined
     let failure: unknown
@@ -42,7 +46,8 @@ export function buildFrozenSnapshotPages(input: Input): Promise<Result> {
         worker.postMessage({ type: 'FAILED' })
       }
     })
-    worker.once('error', error => { failure = error })
+    // 签名方拒绝后，Worker 也会报告未获得清单；不能用后者覆盖原始失败或取消原因。
+    worker.once('error', error => { failure ??= error })
     worker.once('exit', code => {
       input.signal?.removeEventListener('abort', cancel)
       // 收到结果还不是退出回执；等 Worker 关闭 SQL 连接和端口后才解除拥有者。

@@ -107,20 +107,25 @@ export class LlmChatRepository {
   }
 
   /** Genesis 固定视图按行读取终态 AI 图，payload 转换沿用正式增量契约。 */
-  *iterateGenesisPayloads(blobStore: DesktopSyncLocalBlobStore): Generator<LlmSnapshotSeed> {
+  *iterateGenesisPayloads(blobStore?: DesktopSyncLocalBlobStore): Generator<LlmSnapshotSeed> {
+    // 旧单包允许只导出普通消息，只有附件记录需要真实的本地 Blob 存储。
+    const attachments = () => {
+      if (!blobStore) throw new Error('AI_HISTORY Genesis requires the local Blob store')
+      return blobStore
+    }
     const simple = <T extends { id: string }>(read: (row: Row) => T, payload: (record: T) => string) =>
       (row: Record<string, unknown>) => { const record = read(row as Row); return { localId: record.id, payloadJson: payload(record) } }
     yield* iterateLlmSnapshotSeeds({ database: this.database, converters: {
       conversation: simple(conversationFromRow, conversationSyncPayload),
       message: simple(messageFromRow, messageSyncPayload),
-      tool_call: simple(toolCallFromRow, record => toolCallSyncPayload(record, blobStore)),
-      context_ref: simple(contextRefFromRow, record => contextRefSyncPayload(record, blobStore)),
-      evidence_block: simple(evidenceBlockFromRow, record => evidenceBlockSyncPayload(record, blobStore)),
-      citation_ref: simple(citationRefFromRow, record => citationRefSyncPayload(record, blobStore)),
+      tool_call: simple(toolCallFromRow, record => toolCallSyncPayload(record, attachments())),
+      context_ref: simple(contextRefFromRow, record => contextRefSyncPayload(record, attachments())),
+      evidence_block: simple(evidenceBlockFromRow, record => evidenceBlockSyncPayload(record, attachments())),
+      citation_ref: simple(citationRefFromRow, record => citationRefSyncPayload(record, attachments())),
       citation_annotation: simple(citationAnnotationFromRow, citationAnnotationSyncPayload),
       conversation_article: row => {
         const record = conversationArticleFromRow(row as Row)
-        return { localId: relationLocalId('conversation_article', record.conversationId, record.articleId), payloadJson: conversationArticleSyncPayload(record, blobStore) }
+        return { localId: relationLocalId('conversation_article', record.conversationId, record.articleId), payloadJson: conversationArticleSyncPayload(record, attachments()) }
       },
       citation_annotation_ref: row => {
         const record = citationAnnotationRefFromRow(row as Row)

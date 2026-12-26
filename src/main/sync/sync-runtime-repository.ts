@@ -1,4 +1,5 @@
 import { legacyGenesisObservations } from './sync-legacy-genesis'
+import { EXPORTABLE_PAGED_HEAD, PAGED_HEAD_ORDER, PAGED_HEAD_ORIGIN } from './sync-paged-export-catalog'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
@@ -349,17 +350,6 @@ export class SyncRuntimeRepository {
     return rows.map(toOutbox)
   }
 
-  listGenesisCandidates(syncSpaceId: string): SyncOutboxRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_outbox
-      WHERE sync_space_id=?
-        AND status IN ('PENDING_BUILD','BUILT')
-        AND genesis_included_at IS NULL
-      ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toOutbox)
-  }
-
   /** 字段合并只需要当前实体代次尚未纳入 Genesis 的本地候选。 */
   listGenesisCandidatesForEntity(
     input: Pick<SyncOutboxRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
@@ -381,13 +371,25 @@ export class SyncRuntimeRepository {
     return Number(result.changes) === 1
   }
 
-  markOutboxGenesisIncluded(outboxId: string, includedAt: number): boolean {
-    const result = this.database.prepare(`
-      UPDATE sync_outbox
-      SET status='BUILT',genesis_included_at=?,updated_at=?
-      WHERE outbox_id=? AND status IN ('PENDING_BUILD','BUILT') AND genesis_included_at IS NULL
-    `).run(includedAt, includedAt, outboxId)
-    return Number(result.changes) === 1
+  /** 和快照登记共用提交边界。按 Dot 范围批量写入已签日志证据，缺失或未构建时整笔回滚。 */
+  includeGenesisCut(cut: { syncSpaceId: string; genesisSessionId: string; laneFrontiers: SyncCoverage }, now: number): void {
+    const eligible = `sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?
+      AND sequence<=? AND genesis_included_at IS NULL`
+    const record = this.database.prepare(`INSERT INTO sync_genesis_operation_coverage(operation_id,genesis_session_id,included_at)
+      SELECT log.operation_id,?,? FROM (SELECT actor_incarnation_id,replication_lane_id,sequence,sync_space_id
+        FROM sync_outbox WHERE ${eligible} AND status='BUILT') box
+      JOIN sync_operation_log log USING(sync_space_id,actor_incarnation_id,replication_lane_id,sequence)
+      WHERE log.build_status='SIGNED' AND log.author_signature IS NOT NULL AND log.author_signature<>''
+      ON CONFLICT(operation_id) DO UPDATE SET genesis_session_id=excluded.genesis_session_id,included_at=excluded.included_at`)
+    const include = this.database.prepare(`UPDATE sync_outbox SET genesis_included_at=?,updated_at=? WHERE ${eligible}`)
+    for (const [lane, actors] of Object.entries(cut.laneFrontiers)) {
+      for (const [actor, prefix] of Object.entries(actors)) {
+        const range = [cut.syncSpaceId, lane, actor, prefix] as const
+        const logged = record.run(cut.genesisSessionId, now, ...range)
+        const included = include.run(now, now, ...range)
+        if (included.changes !== logged.changes) throw new Error(`Genesis cut has no signed operation for ${lane}/${actor}<=${prefix}`)
+      }
+    }
   }
 
   upsertGenesisSession(value: SyncGenesisSessionRecord): void {
@@ -553,6 +555,42 @@ export class SyncRuntimeRepository {
     return row ? toSnapshotBundle(row) : null
   }
 
+  /** LAN 只从本机已发布的同根分页目录选头。先匹配协商域再排序，避免旧分片或同刻的核心变体遮挡完整包。 */
+  latestPagedExport(input: { space: string; snapshotClass: string | null; required: readonly string[];
+    enabled: readonly string[] }): string | null {
+    const row = this.database.prepare(`SELECT p.manifest_json FROM sync_snapshot_bundle b
+      JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=b.snapshot_bundle_id AND p.sync_space_id=b.sync_space_id
+        AND p.state='VERIFIED' AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash
+      ${PAGED_HEAD_ORIGIN}
+      WHERE b.sync_space_id=? AND (? IS NULL OR b.snapshot_class=?)
+        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
+        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id
+        AND ${EXPORTABLE_PAGED_HEAD}
+        AND NOT EXISTS(SELECT value FROM json_each(?)
+          EXCEPT SELECT json_extract(value,'$.replicationLaneId') FROM json_each(p.manifest_json,'$.lanes'))
+        AND (b.snapshot_class<>'BOOTSTRAP_RECOVERY' OR NOT EXISTS(
+          SELECT json_extract(value,'$.replicationLaneId') FROM json_each(p.manifest_json,'$.lanes')
+          EXCEPT SELECT value FROM json_each(?)))
+      ORDER BY ${PAGED_HEAD_ORDER},
+        (json_array_length(p.manifest_json,'$.lanes')=?) DESC,
+        json_array_length(p.manifest_json,'$.lanes') DESC,b.rowid DESC LIMIT 1`)
+      .get(input.space, input.snapshotClass, input.snapshotClass, JSON.stringify(input.required), JSON.stringify(input.enabled),
+        input.enabled.length)
+    return row ? String(row.manifest_json) : null
+  }
+
+  /** 按 ID 请求也不得绕过最新头的安装证明；派生范围引用的是收窄前已安装的原始合并根。 */
+  installedMerge(space: string, bundleId: string): boolean {
+    const row = this.database.prepare(`SELECT 1 FROM sync_snapshot_bundle b JOIN sync_paged_snapshot p
+      ON p.snapshot_bundle_id=b.snapshot_bundle_id AND p.sync_space_id=b.sync_space_id AND p.state='VERIFIED'
+        AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash
+      ${PAGED_HEAD_ORIGIN}
+      WHERE b.sync_space_id=? AND b.snapshot_bundle_id=? AND ${EXPORTABLE_PAGED_HEAD}
+        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
+        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id`).get(space, bundleId)
+    return Boolean(row)
+  }
+
   upsertSnapshotShard(value: SyncSnapshotShardRecord): void {
     this.database.prepare(`
       INSERT INTO sync_snapshot_shard(
@@ -587,6 +625,20 @@ export class SyncRuntimeRepository {
       value.contentHash,
       value.createdAt
     )
+  }
+
+  /** 收窄的旧分片直接在 SQLite 内复制，晋升事务不把文章正文搬回主进程。 */
+  copySnapshotShards(source: string, target: string, lanes: string[]): void {
+    const result = this.database.prepare(`INSERT OR REPLACE INTO sync_snapshot_shard(
+        snapshot_bundle_id,sync_space_id,replication_lane_id,frontier_json,entity_state_json,
+        field_version_state_json,causal_metadata_json,genesis_coverage_json,deletion_generation_summary_json,
+        blob_manifest_index_json,blob_reference_index_json,content_hash,created_at)
+      SELECT ?,sync_space_id,replication_lane_id,frontier_json,entity_state_json,
+        field_version_state_json,causal_metadata_json,genesis_coverage_json,deletion_generation_summary_json,
+        blob_manifest_index_json,blob_reference_index_json,content_hash,created_at
+      FROM sync_snapshot_shard WHERE snapshot_bundle_id=? AND replication_lane_id IN (SELECT value FROM json_each(?))`)
+      .run(target, source, JSON.stringify(lanes))
+    if (Number(result.changes) !== lanes.length) throw new Error('SNAPSHOT_CORRUPTED: promotion source shard disappeared')
   }
 
   listSnapshotShards(snapshotBundleId: string): SyncSnapshotShardRecord[] {
@@ -770,16 +822,6 @@ export class SyncRuntimeRepository {
     })
   }
 
-  upsertGenesisOperationCoverage(operationId: string, genesisSessionId: string, includedAt: number): void {
-    this.database.prepare(`
-      INSERT INTO sync_genesis_operation_coverage(operation_id,genesis_session_id,included_at)
-      VALUES(?,?,?)
-      ON CONFLICT(operation_id) DO UPDATE SET
-        genesis_session_id=excluded.genesis_session_id,
-        included_at=excluded.included_at
-    `).run(operationId, genesisSessionId, includedAt)
-  }
-
   insertOperationIgnore(value: SyncOperationRecord): boolean {
     const result = this.database.prepare(`
       INSERT OR IGNORE INTO sync_operation_log(
@@ -870,8 +912,10 @@ export class SyncRuntimeRepository {
 
   /** 固定视图捕获按游标读取历史，避免一次装载全部 operation payload。 */
   *iterateOperationsForSnapshot(syncSpaceId: string): Generator<SyncOperationRecord> {
-    const rows = this.database.prepare(`SELECT * FROM sync_operation_log WHERE sync_space_id=?
-      ORDER BY replication_lane_id,actor_incarnation_id,sequence`).iterate(syncSpaceId)
+    const rows = this.database.prepare(`SELECT log.* FROM sync_operation_log log
+      LEFT JOIN sync_inbox_operation i ON i.operation_id=log.operation_id
+      WHERE log.sync_space_id=? AND log.build_status<>'REJECTED' AND (i.operation_id IS NULL OR i.state='APPLIED')
+      ORDER BY log.replication_lane_id,log.actor_incarnation_id,log.sequence`).iterate(syncSpaceId)
     for (const row of rows) yield toOperation(row)
   }
 

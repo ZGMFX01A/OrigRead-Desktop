@@ -1,4 +1,4 @@
-import { coverageDominates, type SyncCoverage } from '../../shared/sync-protocol'
+import { requirePromotionProof } from './sync-genesis-authority'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
@@ -29,7 +29,7 @@ export function pagedPromotionId(source: SyncPagedSnapshotManifest, snapshotClas
 export function promotePagedSnapshot(deps: Dependencies, input: Promotion): SyncPagedSnapshotManifest {
   if (input.source.snapshotClass !== 'WORKING') throw new Error('REBASE_UNSAFE: promotion requires an immutable WORKING source')
   const bundleId = pagedPromotionId(input.source, input.snapshotClass)
-  verifyCheckpoint(deps, { ...input, bundleId })
+  requirePromotionProof(deps.runtime, { ...input, bundleId })
   const unsigned = { ...input.source, snapshotBundleId: bundleId, snapshotClass: input.snapshotClass,
     authStabilityCheckpoint: input.checkpointId,
     coverageCommitment: input.snapshotClass === 'BOOTSTRAP_RECOVERY' ? snapshotCoverageCommitment(input.source.coverage) : null,
@@ -44,29 +44,9 @@ export function promotePagedSnapshot(deps: Dependencies, input: Promotion): Sync
   // 私有复制先按批完成；即使在登记前中断，也能从已验证的不可变页恢复。
   deps.store.copyScope({ sourceBundleId: input.source.snapshotBundleId, manifest, now: input.now })
   deps.runtime.transaction(() => {
-    verifyCheckpoint(deps, { ...input, bundleId })
+    requirePromotionProof(deps.runtime, { ...input, bundleId })
     deps.runtime.upsertSnapshotBundle({ ...origin, snapshotBundleId: bundleId, snapshotClass: input.snapshotClass,
       authStabilityCheckpointId: input.checkpointId, rootHash: manifest.rootHash, policyHash: manifest.policyHash, createdAt: input.now })
   })
   return manifest
-}
-
-/** 只有当前 verified checkpoint 支配的稳定 effect 才能成为 GC 或恢复基线。 */
-function verifyCheckpoint(deps: Dependencies, input: Promotion & { bundleId: string }): void {
-  const latest = deps.runtime.listAuthObjects(input.source.syncSpaceId).filter(value => value.objectType === 'AUTH_STABILITY_CHECKPOINT').at(-1)
-  if (!latest || latest.authObjectId !== input.checkpointId) throw new Error('REBASE_UNSAFE: promotion requires the current verified checkpoint')
-  const payload = JSON.parse(latest.payloadJson) as { acceptedPrefixByActorLane?: SyncCoverage; acceptedSnapshotBundleId?: string }
-  if (!payload.acceptedPrefixByActorLane || !coverageDominates(payload.acceptedPrefixByActorLane, input.source.coverage)) {
-    throw new Error('REBASE_UNSAFE: paged Snapshot exceeds accepted coverage')
-  }
-  if (input.snapshotClass === 'BOOTSTRAP_RECOVERY' && payload.acceptedSnapshotBundleId !== input.bundleId) {
-    throw new Error('REBASE_UNSAFE: OWNER acceptance does not name the final recovery identity')
-  }
-  for (const [lane, actors] of Object.entries(input.source.coverage)) for (const [actor, prefix] of Object.entries(actors)) {
-    if (deps.runtime.databaseHandle().prepare(`SELECT 1 FROM sync_inbox_operation WHERE sync_space_id=?
-      AND replication_lane_id=? AND actor_incarnation_id=? AND sequence<=? AND state='APPLIED'
-      AND authorization_state='PROVISIONAL_AUTHORIZED' LIMIT 1`).get(input.source.syncSpaceId, lane, actor, prefix)) {
-      throw new Error('REBASE_UNSAFE: paged Snapshot contains provisional effects')
-    }
-  }
 }
