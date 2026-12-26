@@ -397,7 +397,9 @@ export class DesktopSyncService {
   /** 撤销对象已落账，更新本地信任投影和对应端点，不误停其他设备。 */
   private async disableRevokedPeer(revoke: SyncAuthProtocolObject, deviceId: string, endpointId: string): Promise<void> {
     const { syncSpaceId, authEpoch } = revoke
-    this.deps.state.updateTrustedDeviceState(syncSpaceId, deviceId, 'REVOKED', authEpoch, Date.now())
+    this.deps.state.updateTrustedDeviceState({
+      syncSpaceId, deviceId, trustState: 'REVOKED', authEpoch, lastSeenAt: Date.now()
+    })
     this.deps.state.registerPeer({
       syncSpaceId, deviceId, authEpoch, status: 'REVOKED', updatedAt: Date.now(),
       publicKeySpkiBase64: this.deps.state.findPeer(syncSpaceId, deviceId)?.publicKeySpkiBase64 ?? ''

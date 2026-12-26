@@ -287,7 +287,9 @@ describe('持久安装恢复', () => {
       await expect(resumePagedInstall(sources, round)).rejects.toThrow('AUTH_REVOKED')
       expect(jobs.status(input).generation).toBe(1)
       expect(jobs.isInstalling()).toBe(true)
-      f.state.updateTrustedDeviceState(input.space, peer, 'TRUSTED', 0, input.now)
+      f.state.updateTrustedDeviceState({
+        syncSpaceId: input.space, deviceId: peer, trustState: 'TRUSTED', authEpoch: 0, lastSeenAt: input.now
+      })
       await resumePagedInstall(sources, round)
       expect(jobs.status(input)).toMatchObject({ state: 'COMPLETED', generation: 2 })
       expect(f.completed).toHaveBeenCalledWith(expect.objectContaining({ peer, account: 1 }))

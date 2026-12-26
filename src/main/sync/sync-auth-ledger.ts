@@ -199,7 +199,9 @@ export class DesktopAuthLedgerService {
           if (trusted) {
             const nextState = object.objectType === 'MEMBER_REVOKE' ? 'REVOKED' : 'TRUSTED'
             if (trusted.trustState !== nextState || trusted.authEpoch !== object.authEpoch) {
-              this.state.updateTrustedDeviceState(space, trustedDeviceId, nextState, object.authEpoch, now)
+              this.state.updateTrustedDeviceState({
+                syncSpaceId: space, deviceId: trustedDeviceId, trustState: nextState, authEpoch: object.authEpoch, lastSeenAt: now
+              })
             }
             if (nextState === 'REVOKED') {
               const endpoint = this.state.findEndpoint(lanEndpointId(this.state, space, trustedDeviceId))

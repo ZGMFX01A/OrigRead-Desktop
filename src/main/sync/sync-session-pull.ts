@@ -161,7 +161,7 @@ export class SessionPull {
   private save(cursor: SyncCursor | null): void {
     this.cursor = cursor
     const { endpointId, space, now } = this.round
-    if (endpointId) this.deps.state.saveCursor(endpointId, space, cursor, now)
+    if (endpointId) this.deps.state.saveCursor({ endpointId, syncSpaceId: space }, cursor, now)
   }
 }
 

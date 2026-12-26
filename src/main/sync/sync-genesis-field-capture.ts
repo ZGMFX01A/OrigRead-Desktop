@@ -86,7 +86,7 @@ export function sharedCaptureFields(context: CaptureContext, input: {
   if (!reversible || members.length === 1) return input.fields
   const subject = { syncSpaceId: context.cut.syncSpaceId, entityType: input.entityType,
     entitySyncId: input.entitySyncId, entityGeneration: input.generation }
-  const current = context.state.currentFields(subject, reversible)
+  const current = context.state.fields.current(subject, reversible)
   const result = { ...input.fields }
   const original = firstSharedValues(context.database, subject, members)
   const affected = sourcedFields(context.database, subject, members)
@@ -138,7 +138,7 @@ export function legacyCaptureVariants(context: CaptureContext, input: LegacyVari
   for (const entitySyncId of members) {
     if (mapped.has(entitySyncId)) continue
     const subject = { syncSpaceId, entityType: input.entityType, entitySyncId, entityGeneration: input.generation }
-    const evidence = context.state.currentFields(subject, reversible)
+    const evidence = context.state.fields.current(subject, reversible)
     if (!evidence.size) continue
     // 归属、显示元数据沿用同一行，不能将它们解释成兄弟成员的字段版本或正文持有权。
     const fields = { ...input.fields }

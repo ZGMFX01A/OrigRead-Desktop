@@ -51,7 +51,7 @@ export class SessionInbox {
     let after: SyncInboxRecord | undefined
     let known: Record<string, string[]> | undefined
     for (;;) {
-      const rows = this.deps.state.listPendingInbox(space, limits.maxOperations, paused, after)
+      const rows = this.deps.state.listPendingInbox(space, { limit: limits.maxOperations, pausedLanes: paused, after })
       for (const row of rows) {
         const { observed } = pendingGenesis(row)
         if (!Object.keys(observed).length) continue
@@ -65,7 +65,7 @@ export class SessionInbox {
 
   /** 按当前批量为遗留待处理日志预取必需附件。 */
   pending(paused: string[]): SyncOperationEnvelope[] {
-    return this.deps.state.listPendingInbox(this.round.space, this.round.limits.maxOperations, paused)
+    return this.deps.state.listPendingInbox(this.round.space, { limit: this.round.limits.maxOperations, pausedLanes: paused })
       .filter(row => row.replicationLaneId !== 'ARTICLE_STATE' || !row.lastError?.startsWith('BLOB_MISSING:'))
       .map(row => pendingGenesis(row).operation)
   }

@@ -192,7 +192,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       bootstrapOwnerAuth({ runtime, state, keys }, 'paused-space', 3)
       new SyncLocalLanePolicy(db).set('paused-space', 'AI_HISTORY', 'PAUSED')
       state.upsertEndpoint({ endpointId: 'shared-endpoint', syncSpaceId: 'other-space', kind: 'SERVER', url: 'http://localhost', displayName: 'Test', enabled: true, createdAt: 1, updatedAt: 1, lastError: null })
-      state.saveCursor('shared-endpoint', 'other-space', { serverEpoch: 'old', logOffset: 1, checkpointHash: 'old' })
+      state.saveCursor({ endpointId: 'shared-endpoint', syncSpaceId: 'other-space' }, { serverEpoch: 'old', logOffset: 1, checkpointHash: 'old' })
       expect(state.readCursor('shared-endpoint', 'paused-space')).toBeNull()
       const coordinator = new SyncSessionCoordinator({
         runtime,
@@ -598,7 +598,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
         endpointId: 'ep-1', syncSpaceId: 'space-baseline', kind: 'SERVER', url: 'http://localhost',
         displayName: 'Test Server', enabled: true, createdAt: 1, updatedAt: 1, lastError: null
       })
-      state.saveCursor('ep-1', 'space-baseline', { serverEpoch: 'epoch-0', logOffset: 1, checkpointHash: 'h' }, 10)
+      state.saveCursor({ endpointId: 'ep-1', syncSpaceId: 'space-baseline' }, { serverEpoch: 'epoch-0', logOffset: 1, checkpointHash: 'h' }, 10)
       expect(state.readCursor('ep-1')).not.toBeNull()
 
       const result = await sessionCoordinator.run('space-baseline', mockSession, {

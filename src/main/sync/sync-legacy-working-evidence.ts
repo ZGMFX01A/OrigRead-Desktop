@@ -60,7 +60,7 @@ function stableVersion(token: string, stable: SyncCoverage): boolean {
 /** 已正常应用过的原操作也可使用本机保留的同身份、同代、同字段基线。 */
 function localPredecessor(scope: Scope, row: Version): boolean {
   const { state, runtime } = scope.deps
-  if (state.fieldCandidates(row, row.fieldId).some(item => stableVersion(item.versionToken, scope.stable))) return true
+  if (state.fields.candidates(row, row.fieldId).some(item => stableVersion(item.versionToken, scope.stable))) return true
   const previous = runtime.databaseHandle().prepare(`SELECT value_json FROM sync_field_rollback_baseline
     WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=? AND field_id=?`)
     .get(row.syncSpaceId, row.entityType, row.entitySyncId, row.entityGeneration, row.fieldId)

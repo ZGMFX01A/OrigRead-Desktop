@@ -54,7 +54,7 @@ export class BusinessRegisters {
   merge(op: SyncOperationRecord, changes: Changes, plan: MergePlan = {}): FieldPatch {
     const fields = Object.keys(changes)
     const selected = [...new Set([...fields, ...(plan.include ?? [])])]
-    const current = this.state.currentFields(op, selected)
+    const current = this.state.fields.current(op, selected)
     const members = this.history.members(op)
     if (plan.baseline) this.capture(op, current, { fields, members, read: plan.baseline })
     const merged = this.history.merge(op, changes, current)
@@ -109,12 +109,12 @@ export class BusinessRegisters {
     })
     const { syncSpaceId, entityType, entitySyncId, fieldId } = current
     if (!restored.versionToken) {
-      this.state.deleteFieldVersion(syncSpaceId, entityType, entitySyncId, fieldId)
+      this.state.fields.remove({ syncSpaceId, entityType, entitySyncId, fieldId })
       return
     }
     const previous = winner ?? { ...subjectOf(current), fieldId, sourceOperationId: null,
       versionToken: restored.versionToken, valueJson: restored.valueJson }
-    this.state.upsertFieldVersion({ ...previous, updatedAt: Date.now() })
+    this.state.fields.upsert({ ...previous, updatedAt: Date.now() })
   }
 
   /** 已发布版本可能未给没有直接映射的别名保存基线；只能恢复同代同物理行的首个真实旧值。 */
@@ -127,7 +127,7 @@ export class BusinessRegisters {
 
   /** 旧版无父代次时只允许零代映射；同代新旧两个实体的同名字段不可混用。 */
   private pairedGeneration(id: Version, field: string, restoring: boolean): number | null {
-    const match = this.state.fieldCandidates(id, field).find(row => sameRelationOrigin(row.versionToken, id.versionToken))
+    const match = this.state.fields.candidates(id, field).find(row => sameRelationOrigin(row.versionToken, id.versionToken))
     return match ? this.generation(JSON.parse(match.valueJson), field, restoring) : null
   }
 

@@ -323,11 +323,15 @@ describe('Local mutation identity and rollback boundaries', () => {
     activate()
     capture.library.bootstrapCurrentLibraryState(1)
     const article = identities.findByLocalId(SPACE, 'article', 'article-force')!
-    const parent = state.findFieldVersion(SPACE, 'article', article.syncId, 'feedSyncId')!
-    const generation = state.findFieldVersion(SPACE, 'article', article.syncId, 'feedGeneration')!
+    const parent = state.fields.find({
+      syncSpaceId: SPACE, entityType: 'article', entitySyncId: article.syncId, fieldId: 'feedSyncId'
+    })!
+    const generation = state.fields.find({
+      syncSpaceId: SPACE, entityType: 'article', entitySyncId: article.syncId, fieldId: 'feedGeneration'
+    })!
     identities.insertMapping({ ...article, syncId: 'different-parent-generation', localId: 'missing-older' })
-    state.upsertFieldVersion({ ...parent, entitySyncId: 'different-parent-generation' })
-    state.upsertFieldVersion({ ...generation, entitySyncId: 'different-parent-generation', valueJson: '1' })
+    state.fields.upsert({ ...parent, entitySyncId: 'different-parent-generation' })
+    state.fields.upsert({ ...generation, entitySyncId: 'different-parent-generation', valueJson: '1' })
     library.deleteArticlesByFeed('feed-force')
     expect(sql.prepare('SELECT 1 FROM articles').get()).toBeUndefined()
     expect(runtime.listPendingOutbox(SPACE).some(row => row.mutationType === 'GLOBAL_DELETE')).toBe(false)
@@ -370,7 +374,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     const version = (feedSyncId: string, sequence: number, fields: object) => {
       const entitySyncId = configRuleSyncId(type, feedSyncId)
       if (sequence <= 2) identities.insertMapping({ ...feed, entityType: type, syncId: entitySyncId, localId: feedSyncId, canonicalKey: null })
-      state.upsertFieldVersion({
+      state.fields.upsert({
         syncSpaceId: SPACE, entityType: type, entitySyncId, entityGeneration: 0, fieldId: 'preference',
         valueJson: JSON.stringify({ feedSyncId, feedGeneration: feed.generation, ...fields }),
         versionToken: SyncVersionToken.operation('remote', 'CONFIG', sequence),
@@ -438,7 +442,7 @@ describe('Article relation evidence after local cleanup', () => {
     if (mode === 'paged') service.runPaged(input)
     else service.run(input)
     const id = identities.findByLocalId(SPACE, 'article', 'article-force')!.syncId
-    expect(state.findFieldVersion(SPACE, 'article', id, 'feedSyncId')).toBeNull()
+    expect(state.fields.find({ syncSpaceId: SPACE, entityType: 'article', entitySyncId: id, fieldId: 'feedSyncId' })).toBeNull()
     // 复现旧版已经清空缓存、无私有见证的存量库。
     sql.prepare('DELETE FROM articles WHERE feed_id=? AND account_id=1').run('feed-force')
     expect(runtime.listPendingOutbox(SPACE)).toEqual([])
@@ -524,9 +528,9 @@ describe('Article relation evidence after local cleanup', () => {
         { replicationLaneId: 'ARTICLE_STATE', actors: [{ actorIncarnationId, prefix: 1 }] }
       ] }), logicalClock: 1, updatedAt: 1
     }
-    state.upsertFieldVersion({ ...relation, fieldId: 'feedSyncId', valueJson: JSON.stringify(target.syncId) })
-    state.upsertFieldVersion({ ...relation, fieldId: 'feedGeneration', valueJson: '"0"' })
-    state.upsertFieldVersion({ ...relation, fieldId: 'feedGeneration', valueJson: '3',
+    state.fields.upsert({ ...relation, fieldId: 'feedSyncId', valueJson: JSON.stringify(target.syncId) })
+    state.fields.upsert({ ...relation, fieldId: 'feedGeneration', valueJson: '"0"' })
+    state.fields.upsert({ ...relation, fieldId: 'feedGeneration', valueJson: '3',
       versionToken: SyncVersionToken.operation('remote', 'ARTICLE_STATE', 2) })
     sql.exec("UPDATE articles SET feed_id='target' WHERE id='article-force'")
     library.deleteArticlesByFeed('target')

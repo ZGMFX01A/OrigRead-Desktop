@@ -48,8 +48,8 @@ export function installPagedRegisters(deps: InstallRepositories, input: PagedSou
       snapshotCheckpoint()
       const sourceOperationId = sources.get(String(item.value.versionToken)) ?? null
       const row = { ...item.value, syncSpaceId, sourceOperationId, updatedAt: now } as unknown as SyncFieldVersionRecord
-      if (item.winner) deps.state.upsertFieldVersion(row)
-      else deps.state.retainFieldCandidate(row)
+      if (item.winner) deps.state.fields.upsert(row)
+      else deps.state.fields.retain(row)
     }
   } })
 }

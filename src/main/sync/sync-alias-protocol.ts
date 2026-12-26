@@ -185,7 +185,7 @@ export class DesktopSyncAliasResolver {
         sourceOperationId: source
       })
       if (type === 'article') {
-        this.state.forgetArticleParent(space, member, generation)
+        this.state.fields.forgetArticleParent(space, member, generation)
         this.blobs.removeOwnerReferences(space, 'ARTICLE_STATE', type, member, generation)
       }
       const mapping = this.identities.findBySyncId(space, type, member)

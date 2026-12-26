@@ -1,14 +1,10 @@
-import { EVICTED_PARENT_PREFIX } from './sync-evicted-article-parent'
+import { SyncFieldRegisterStore } from './sync-field-register-store'
+export type { SyncFieldVersionRecord } from './sync-field-register-store'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
-import { fieldVersionStatements } from './sync-field-version-statements'
 import { acceptedPrefix, contiguousPrefix } from './sync-coverage-progress'
 import { markInboxAppliedBatch, type AppliedInboxScope } from './sync-inbox-applied-batch'
-import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs'
-import { createHash } from 'node:crypto'
-import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
-  SyncBlobManifest,
   SyncCoverage,
   SyncCoverageVector,
   SyncCursor,
@@ -52,8 +48,6 @@ export type RevocationCut = { coverage: SyncCoverage } & ({ deviceId: string } |
 export type AppliedEffect = Pick<SyncOperationRecord,
   'operationId' | 'actorIncarnationId' | 'replicationLaneId' | 'sequence' | 'operationType' | 'authorDeviceId' | 'authEpoch'>
 
-type FieldSubject = Pick<SyncFieldVersionRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
-
 export interface SyncPeerIdentityRecord {
   syncSpaceId: string
   deviceId: string
@@ -90,36 +84,23 @@ export interface SyncEndpointConfigRecord {
   lastError: string | null
 }
 
-export interface SyncFieldVersionRecord {
-  syncSpaceId: string
-  entityType: string
-  entitySyncId: string
-  fieldId: string
-  entityGeneration: number
-  versionToken: string
-  sourceOperationId: string | null
-  valueJson: string
-  causalContextJson?: string | null
-  logicalClock?: number | null
-  updatedAt: number
-}
+/** 待办按既有稳定顺序分页，不改变一轮同步中的处理总量。 */
+const DEFAULT_INBOX_PAGE = 100
+/** 沿用现有本机拒绝详情存储长度，不裁剪操作或协议证据。 */
+const REJECTION_REASON_LENGTH = 1_000
 
+/** 本机收件、连续前缀、信任目录与端点游标。字段版本按同一连接上下文独立维护。 */
 export class SyncStateRepository {
   /** 冻结转换只读取当前 cut 的副本，正常业务使用注入的数据库。 */
   private readonly liveDatabase: DatabaseSync
-  private readonly fieldStatementCache = new WeakMap<DatabaseSync, ReturnType<typeof fieldVersionStatements>>()
+  readonly fields: SyncFieldRegisterStore
   private readonly inboxStateStatements = new WeakMap<DatabaseSync, ReturnType<DatabaseSync['prepare']>>()
   private get database(): DatabaseSync { return frozenSnapshotDatabase(this.liveDatabase) }
-  /** 先选择当前 cut 连接再复用语句，缓存不能绕过固定来源或执行时 fence。 */
-  private get fieldStatements(): ReturnType<typeof fieldVersionStatements> {
-    const database = this.database
-    let statements = this.fieldStatementCache.get(database)
-    if (!statements) { statements = fieldVersionStatements(database); this.fieldStatementCache.set(database, statements) }
-    return statements
-  }
+
   constructor(database: DatabaseSync) {
     this.liveDatabase = database
-}
+    this.fields = new SyncFieldRegisterStore(() => this.database)
+  }
 
   insertInbox(operation: SyncOperationRecord, operationJson: string, receivedAt = Date.now()): 'INSERTED' | 'DUPLICATE' | 'DOT_COLLISION' {
     const existingById = this.database.prepare(
@@ -170,7 +151,11 @@ export class SyncStateRepository {
     return row ? String(row.state) as SyncInboxState : null
   }
 
-  listPendingInbox(syncSpaceId: string, limit = 100, pausedLanes: string[] = [], after?: SyncInboxRecord): SyncInboxRecord[] {
+  /** 越过本次已延期的操作继续按 Dot 分页，暂停域不参与本批读取。 */
+  listPendingInbox(syncSpaceId: string, options: {
+    readonly limit?: number; readonly pausedLanes?: readonly string[]; readonly after?: SyncInboxRecord
+  } = {}): SyncInboxRecord[] {
+    const { limit = DEFAULT_INBOX_PAGE, pausedLanes = [], after } = options
     const rows = this.database.prepare(`
       SELECT * FROM sync_inbox_operation
       WHERE sync_space_id=? AND state='PENDING'
@@ -201,15 +186,16 @@ export class SyncStateRepository {
     }
   }
 
-  markRejected(operationId: string, reason: string, rejectionDigest: string | null, receivedAt = Date.now()): void {
+  /** 终态拒绝写入完成事实，但不能将其视作已经应用的增量。 */
+  markRejected(operationId: string, evidence: { readonly reason: string; readonly digest: string | null }, receivedAt = Date.now()): void {
+    const { reason, digest: rejectionDigest } = evidence
     const inbox = this.findInbox(operationId)
     if (!inbox) throw new Error(`Inbox operation ${operationId} is missing`)
     this.database.prepare(`
       UPDATE sync_inbox_operation
       SET state='REJECTED',rejection_reason=?,rejection_digest=?,applied_at=?,last_error=NULL
       WHERE operation_id=? AND state='PENDING'
-    `).run(reason.slice(0, 1_000), rejectionDigest, receivedAt, operationId)
-    // Recalculate from actual inbox state; a rejected dot is never business Applied.
+    `).run(reason.slice(0, REJECTION_REASON_LENGTH), rejectionDigest, receivedAt, operationId)
     this.advanceAppliedCoverage(writerScope(inbox), receivedAt)
   }
 
@@ -403,7 +389,9 @@ export class SyncStateRepository {
     } : null
   }
 
-  updateTrustedDeviceState(syncSpaceId: string, deviceId: string, state: 'TRUSTED' | 'REVOKED' | 'PROVISIONAL', authEpoch: number, lastSeenAt: number): void {
+  /** 设备状态、授权代次和最后一次观察时刻必须在同一语句写回。 */
+  updateTrustedDeviceState(change: Pick<SyncTrustedDeviceRecord, 'syncSpaceId' | 'deviceId' | 'trustState' | 'authEpoch' | 'lastSeenAt'>): void {
+    const { syncSpaceId, deviceId, trustState: state, authEpoch, lastSeenAt } = change
     this.database.prepare(`
       UPDATE sync_trusted_device
       SET trust_state=?, auth_epoch=?, last_seen_at=?
@@ -472,156 +460,6 @@ export class SyncStateRepository {
     this.database.prepare('DELETE FROM sync_endpoint_config WHERE endpoint_id=?').run(endpointId)
   }
 
-  findFieldVersion(syncSpaceId: string, entityType: string, entitySyncId: string, fieldId: string): SyncFieldVersionRecord | null {
-    const row = this.fieldStatements.find.get(syncSpaceId, entityType, entitySyncId, fieldId) as Record<string, unknown> | undefined
-    return row ? toFieldVersion(row) : null
-  }
-
-  /** 新的父字段和候选证据提交后，本代文章不再需要独立驱逐见证。 */
-  upsertFieldVersion(value: SyncFieldVersionRecord): void {
-    this.retainFieldCandidate(value)
-    this.fieldStatements.upsert.run(
-      value.syncSpaceId,
-      value.entityType,
-      value.entitySyncId,
-      value.fieldId,
-      value.entityGeneration,
-      value.versionToken,
-      value.sourceOperationId,
-      value.valueJson,
-      value.causalContextJson ?? null,
-      value.logicalClock ?? null,
-      value.updatedAt
-    )
-    if (value.entityType === 'article' && value.fieldId === 'feedSyncId') {
-      this.forgetArticleParent(value.syncSpaceId, value.entitySyncId, value.entityGeneration)
-    }
-  }
-
-  /** 本机已观察真实父字段或全局删除，使用复用的主键语句精确回收原代次见证。 */
-  forgetArticleParent(space: string, article: string, generation: number): void {
-    this.fieldStatements.forgetParent.run(EVICTED_PARENT_PREFIX, space, article, generation)
-  }
-
-  /** 只查找同空间、同代、同字段、同 token 且原操作 ID 和旧值都一致的历史转换。 */
-  hasConvertedField(row: SyncFieldVersionRecord, old: string): boolean {
-    const key = convertedFieldKey(row, old)
-    const sql = `SELECT 1 FROM sync_field_candidate WHERE ${CONVERTED_FIELD}
-      UNION ALL SELECT 1 FROM sync_field_version WHERE ${CONVERTED_FIELD} LIMIT 1`
-    return Boolean(this.database.prepare(sql).get(...key, ...key))
-  }
-
-  /** 仅捕获路径可携带经原作者验签的转换证据；普通候选冲突仍不得覆盖旧值。 */
-  retainCapturedField(row: SyncFieldVersionRecord & { readonly convertedValueJson?: string }): void {
-    if (row.convertedValueJson !== undefined) {
-      const key = convertedFieldKey(row, row.convertedValueJson)
-      this.database.prepare(`UPDATE sync_field_candidate SET value_json=? WHERE ${CONVERTED_FIELD}`).run(row.valueJson, ...key)
-      this.database.prepare(`UPDATE sync_field_version SET value_json=? WHERE ${CONVERTED_FIELD}`).run(row.valueJson, ...key)
-    }
-    this.retainFieldCandidate(row)
-  }
-
-  retainFieldCandidate(value: SyncFieldVersionRecord): void {
-    this.fieldStatements.retain.run(value.syncSpaceId,value.entityType,value.entitySyncId,value.fieldId,value.entityGeneration,
-        value.versionToken,value.sourceOperationId,value.valueJson,value.updatedAt,
-        value.causalContextJson ?? null,value.logicalClock ?? null)
-  }
-
-  listFieldCandidates(syncSpaceId: string): SyncFieldVersionRecord[] {
-    return (this.database.prepare(`SELECT c.* FROM sync_field_candidate c
-      LEFT JOIN sync_inbox_operation i ON i.operation_id=c.source_operation_id
-      WHERE c.sync_space_id=? AND (i.operation_id IS NULL OR i.state='APPLIED')
-      ORDER BY c.entity_type,c.entity_sync_id,c.entity_generation,c.field_id,c.version_token`)
-      .all(syncSpaceId) as Array<Record<string, unknown>>).map(toFieldVersion)
-  }
-
-  /** 单个实体只取本次需要的寄存器，旧代次字段不能污染已复活的同名实体。 */
-  currentFields(entity: FieldSubject, fields: readonly string[]): Map<string, SyncFieldVersionRecord> {
-    const rows = this.fieldStatements.current
-      .iterate(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, JSON.stringify(fields))
-    const result = new Map<string, SyncFieldVersionRecord>()
-    for (const row of rows) {
-      const version = toFieldVersion(row)
-      result.set(version.fieldId, row.source_context == null ? version : {
-        ...version, causalContextJson: String(row.source_context), logicalClock: Number(row.source_clock)
-      })
-    }
-    return result
-  }
-
-  /** 多字段 UPSERT 共用一次候选读取；当前尚在 PENDING 的新值由本次应用单独提供。 */
-  *visibleFieldCandidates(entity: FieldSubject, fields: readonly string[]): Generator<SyncFieldVersionRecord> {
-    const rows = this.fieldStatements.visible
-      .iterate(entity.syncSpaceId, entity.entityType, entity.entitySyncId, entity.entityGeneration, JSON.stringify(fields))
-    for (const row of rows) yield toFieldVersion(row)
-  }
-
-  /** 关系代次只取同一代的可见来源。 */
-  fieldCandidates(entity: FieldSubject, fieldId: string): SyncFieldVersionRecord[] {
-    return [...this.visibleFieldCandidates(entity, [fieldId])]
-  }
-
-  /** 按当前实体代次读取完整候选，分页捕获和安装不能扫描整库候选再筛选。 */
-  *iterateEntityFieldCandidates(input: { syncSpaceId: string; entityType: string; entitySyncId: string; generation: number }): Generator<SyncFieldVersionRecord> {
-    const rows = this.database.prepare(`SELECT c.* FROM sync_field_candidate c
-      LEFT JOIN sync_inbox_operation i ON i.operation_id=c.source_operation_id
-      WHERE c.sync_space_id=? AND c.entity_type=? AND c.entity_sync_id=? AND c.entity_generation=?
-        AND (i.operation_id IS NULL OR i.state='APPLIED') ORDER BY c.field_id,c.version_token`)
-      .iterate(input.syncSpaceId, input.entityType, input.entitySyncId, input.generation)
-    for (const row of rows) yield toFieldVersion(row)
-  }
-
-  /** 一次扫描定位整段受影响字段，并按原操作顺序恢复，不能对每个撤销 Dot 扫描整个空间。 */
-  fieldsBySources(space: string, ids: readonly string[]): SyncFieldVersionRecord[] {
-    const rows = this.database.prepare(`SELECT v.* FROM sync_field_version v
-      WHERE v.sync_space_id=? AND v.source_operation_id IN (SELECT value FROM json_each(?)) AND ${LIVE_VERSION}`)
-      .iterate(space, JSON.stringify(ids))
-    const grouped = new Map<string, SyncFieldVersionRecord[]>()
-    for (const row of rows) {
-      const source = String(row.source_operation_id)
-      const bucket = grouped.get(source) ?? []
-      bucket.push(toFieldVersion(row))
-      grouped.set(source, bucket)
-    }
-    return ids.flatMap(id => grouped.get(id) ?? [])
-  }
-
-  /** 败选操作也可能消解其他并发候选；按实体代次和字段定位所有受影响的当前寄存器。 */
-  revocationFields(space: string, ids: readonly string[]): SyncFieldVersionRecord[] {
-    // 物化撤销集合以建立临时索引；先按来源匹配，再定位寄存器，避免对每个候选展开一次 JSON。
-    const rows = this.database.prepare(`WITH revoked AS MATERIALIZED (
-        SELECT value AS id, key AS ordinal FROM json_each(?)
-      ), affected AS (
-        SELECT v.rowid AS target, r.ordinal FROM sync_field_version v
-        JOIN revoked r ON r.id=v.source_operation_id WHERE v.sync_space_id=?
-        UNION ALL
-        SELECT v.rowid,r.ordinal FROM revoked r CROSS JOIN sync_operation_log o ON o.operation_id=r.id
-        JOIN sync_field_version v ON v.sync_space_id=o.sync_space_id AND v.entity_type=o.entity_type
-          AND v.entity_sync_id=o.entity_sync_id AND v.entity_generation=o.entity_generation
-          AND v.field_id=json_extract(o.payload_json,'$.field')
-        WHERE o.sync_space_id=? AND o.operation_type='FIELD_SET'
-        UNION ALL
-        SELECT v.rowid,r.ordinal FROM sync_field_candidate c JOIN revoked r ON r.id=c.source_operation_id
-        CROSS JOIN sync_field_version v USING(sync_space_id,entity_type,entity_sync_id,entity_generation,field_id)
-        WHERE c.sync_space_id=?
-      )
-      SELECT v.* FROM affected a CROSS JOIN sync_field_version v ON v.rowid=a.target
-      WHERE ${LIVE_VERSION}
-      GROUP BY v.rowid ORDER BY MIN(a.ordinal),v.rowid`).all(JSON.stringify(ids), space, space, space)
-    return rows.map(toFieldVersion)
-  }
-
-  findFieldVersionsBySourceOperation(syncSpaceId: string, sourceOperationId: string): SyncFieldVersionRecord[] {
-    return this.fieldsBySources(syncSpaceId, [sourceOperationId])
-  }
-
-  deleteFieldVersion(syncSpaceId: string, entityType: string, entitySyncId: string, fieldId: string): void {
-    this.database.prepare(`
-      DELETE FROM sync_field_version
-      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND field_id=?
-    `).run(syncSpaceId, entityType, entitySyncId, fieldId)
-  }
-
   listAppliedInbox(syncSpaceId: string): SyncInboxRecord[] {
     const rows = this.database.prepare(`
       SELECT * FROM sync_inbox_operation
@@ -684,15 +522,6 @@ export class SyncStateRepository {
     this.advanceAppliedCoverage(scope, now, firstRejected)
   }
 
-  upsertAlias(syncSpaceId: string, entityType: string, aliasSyncId: string, canonicalSyncId: string, generation: number, now = Date.now()): void {
-    this.database.prepare(`
-      INSERT INTO sync_entity_alias(sync_space_id,entity_type,alias_sync_id,canonical_sync_id,generation,created_at)
-      VALUES(?,?,?,?,?,?)
-      ON CONFLICT(sync_space_id,entity_type,alias_sync_id,generation)
-      DO UPDATE SET canonical_sync_id=excluded.canonical_sync_id,created_at=excluded.created_at
-    `).run(syncSpaceId, entityType, aliasSyncId, canonicalSyncId, generation, now)
-  }
-
   /** 高代次优先；同代先保留真实来源，再遵循原令牌顺序。兼容旧包的本机标记不能夺取级联删除权。 */
   recordTombstone(row: {
     readonly syncSpaceId: string; readonly entityType: string; readonly entitySyncId: string
@@ -713,7 +542,9 @@ export class SyncStateRepository {
     `).run(syncSpaceId, entityType, entitySyncId, generation, versionToken, deletedAt, sourceOperationId)
   }
 
-  saveCursor(endpointId: string, syncSpaceId: string, cursor: SyncCursor | null, updatedAt = Date.now()): void {
+  /** 仅使用本次会话匹配的端点及空间记录远端游标。 */
+  saveCursor(target: Pick<SyncEndpointConfigRecord, 'endpointId' | 'syncSpaceId'>, cursor: SyncCursor | null, updatedAt = Date.now()): void {
+    const { endpointId, syncSpaceId } = target
     this.database.prepare(`
       INSERT INTO sync_peer_cursor(endpoint_id,sync_space_id,cursor_json,updated_at) VALUES(?,?,?,?)
       ON CONFLICT(endpoint_id) DO UPDATE SET sync_space_id=excluded.sync_space_id,cursor_json=excluded.cursor_json,updated_at=excluded.updated_at
@@ -728,17 +559,6 @@ export class SyncStateRepository {
 
   deleteCursor(endpointId: string): void {
     this.database.prepare('DELETE FROM sync_peer_cursor WHERE endpoint_id=?').run(endpointId)
-  }
-
-  upsertBlobManifest(value: SyncBlobManifest, now = Date.now()): void {
-    this.database.prepare(`
-      INSERT INTO sync_blob_manifest(hash,total_bytes,media_type,durability,reference_count,persisted_at,last_accessed_at)
-      VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(hash) DO UPDATE SET
-        total_bytes=excluded.total_bytes,media_type=COALESCE(excluded.media_type,sync_blob_manifest.media_type),
-        durability=excluded.durability,reference_count=excluded.reference_count,
-        persisted_at=excluded.persisted_at,last_accessed_at=excluded.last_accessed_at
-    `).run(value.hash, value.totalBytes, value.mediaType, value.durability, value.referenceCount, now, now)
   }
 
   /** Received 可跨终态拒绝，Retained 只能沿实际保留的有效日志前进。 */
@@ -775,72 +595,7 @@ function restoredPrefixes(database: DatabaseSync, scope: AppliedInboxScope, inpu
   return { applied: Math.min(appliedPrefix, limit), retained: Math.min(retainedPrefix, limit) }
 }
 
-export class SyncBlobStore {
-  constructor(private readonly root: string, private readonly state: SyncStateRepository) {
-    mkdirSync(root, { recursive: true })
-  }
-
-  putChunk(chunk: { hash: string; offset: number; totalBytes: number; bytes: Uint8Array; isFinal: boolean }, now = Date.now()): void {
-    if (!/^[a-f0-9]{64}$/.test(chunk.hash)) throw new Error('Blob hash must be a SHA-256 hex digest')
-    if (!Number.isSafeInteger(chunk.offset) || chunk.offset < 0 || !Number.isSafeInteger(chunk.totalBytes) || chunk.totalBytes < 0) throw new Error('Invalid Blob range')
-    const path = join(this.root, chunk.hash)
-    const currentLength = existsSync(path) ? statSync(path).size : 0
-    if (chunk.offset !== currentLength) throw new Error(`Blob offset mismatch: expected ${currentLength}, got ${chunk.offset}`)
-    const nextLength = chunk.offset + chunk.bytes.byteLength
-    if (nextLength > chunk.totalBytes) throw new Error('Blob exceeds declared size')
-    const fd = openSync(path, existsSync(path) ? 'r+' : 'w+')
-    try {
-      if (chunk.bytes.byteLength > 0) {
-        const bytes = Buffer.from(chunk.bytes)
-        const written = writeSync(fd, bytes, 0, bytes.byteLength, chunk.offset)
-        if (written !== bytes.byteLength) throw new Error('Blob chunk write was incomplete')
-      }
-    } finally {
-      closeSync(fd)
-    }
-    if (chunk.isFinal) {
-      if (nextLength !== chunk.totalBytes) throw new Error('Final Blob chunk has an incomplete size')
-      if (sha256FileHex(path) !== chunk.hash) throw new Error('Blob hash mismatch')
-      this.state.upsertBlobManifest({ hash: chunk.hash, totalBytes: nextLength, mediaType: null, durability: 'SYNC_DURABLE', referenceCount: 0 }, now)
-    }
-  }
-
-  getChunk(hash: string, offset = 0, length?: number): { hash: string; offset: number; totalBytes: number; bytes: Uint8Array; isFinal: boolean } {
-    const path = join(this.root, hash)
-    if (!existsSync(path)) throw new Error(`BLOB_MISSING ${hash}`)
-    const totalBytes = statSync(path).size
-    const end = length == null ? totalBytes : Math.min(totalBytes, offset + Math.max(0, length))
-    if (offset > totalBytes) throw new Error(`Blob offset ${offset} is beyond durable bytes ${totalBytes}`)
-    const selected = Buffer.allocUnsafe(Math.max(0, end - offset))
-    if (selected.byteLength > 0) {
-      const fd = openSync(path, 'r')
-      try {
-        const read = readSync(fd, selected, 0, selected.byteLength, offset)
-        if (read !== selected.byteLength) throw new Error('Blob range read was incomplete')
-      } finally {
-        closeSync(fd)
-      }
-    }
-    return { hash, offset, totalBytes, bytes: selected, isFinal: end >= totalBytes }
-  }
-}
-
-function sha256FileHex(path: string): string {
-  const hash = createHash('sha256')
-  const fd = openSync(path, 'r')
-  try {
-    const buffer = Buffer.allocUnsafe(64 * 1024)
-    while (true) {
-      const read = readSync(fd, buffer, 0, buffer.byteLength, null)
-      if (read <= 0) break
-      hash.update(buffer.subarray(0, read))
-    }
-  } finally {
-    closeSync(fd)
-  }
-  return hash.digest('hex')
-}
-
+/** 历史记录没有授权状态列时沿用已迁移的临时授权语义，不能提高为稳定授权。 */
 function toInbox(row: Record<string, unknown>): SyncInboxRecord {
   return {
     operationId: String(row.operation_id), syncSpaceId: String(row.sync_space_id),
@@ -853,31 +608,3 @@ function toInbox(row: Record<string, unknown>): SyncInboxRecord {
     stabilizedByAuthObjectId: row.stabilized_by_auth_object_id == null ? null : String(row.stabilized_by_auth_object_id)
   }
 }
-
-function toFieldVersion(row: Record<string, unknown>): SyncFieldVersionRecord {
-  return {
-    syncSpaceId: String(row.sync_space_id), entityType: String(row.entity_type), entitySyncId: String(row.entity_sync_id),
-    fieldId: String(row.field_id), entityGeneration: Number(row.entity_generation), versionToken: String(row.version_token),
-    sourceOperationId: row.source_operation_id == null ? null : String(row.source_operation_id),
-    valueJson: String(row.value_json),
-    causalContextJson: row.causal_context_json == null ? null : String(row.causal_context_json),
-    logicalClock: row.logical_clock == null ? null : Number(row.logical_clock),
-    updatedAt: Number(row.updated_at)
-  }
-}
-
-/** 修复只命中旧转换留下的确切值；字段前任、其它来源、不同代次均不受影响。 */
-const CONVERTED_FIELD = `sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
-  AND field_id=? AND version_token=? AND source_operation_id=? AND value_json=?`
-
-/** 预检与事务内更新采用完全相同的来源键及值条件。 */
-function convertedFieldKey(row: SyncFieldVersionRecord, old: string) {
-  return [row.syncSpaceId, row.entityType, row.entitySyncId, row.entityGeneration, row.fieldId,
-    row.versionToken, row.sourceOperationId, old]
-}
-
-/** 覆盖墓碑和已复活的新代次均不能因首次撤销或重新启动而写回旧字段。 */
-const LIVE_VERSION = `NOT EXISTS(SELECT 1 FROM sync_entity_tombstone t WHERE t.sync_space_id=v.sync_space_id
-        AND t.entity_type=v.entity_type AND t.entity_sync_id=v.entity_sync_id AND t.generation>=v.entity_generation)
-        AND NOT EXISTS(SELECT 1 FROM sync_identity_mapping m WHERE m.sync_space_id=v.sync_space_id
-        AND m.entity_type=v.entity_type AND m.sync_id=v.entity_sync_id AND m.generation>v.entity_generation)`

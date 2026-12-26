@@ -152,7 +152,9 @@ describe('Desktop AI history projection', () => {
       expect(repository.getConversation('conversation-pending-local')?.title).toBe('Renamed after arrival')
 
       expect(() => runtime.transaction(() => applier.apply(fieldSet))).toThrow(SyncApplyDeferredError)
-      expect(state.findFieldVersion('space', 'message', 'message-sync', 'historyActive')).toBeNull()
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: 'message', entitySyncId: 'message-sync', fieldId: 'historyActive'
+      })).toBeNull()
 
       runtime.transaction(() => applier.apply(operation({
         actorIncarnationId: 'upsert-actor', entityType: 'message', entitySyncId: 'message-sync', operationType: 'UPSERT',
@@ -259,7 +261,7 @@ describe('Desktop AI history projection', () => {
         runtime.insertOutbox(outbox({
           actorIncarnationId: `unrelated-local-${index}`, entityType: 'message', entitySyncId: `message-${index}`
         }))
-        state.retainFieldCandidate({
+        state.fields.retain({
           ...scope, entityType: 'message', entitySyncId: `message-${index}`, fieldId: 'historyActive',
           versionToken: `OPERATION_V1|unrelated-${index}|AI_HISTORY|1`, sourceOperationId: null,
           valueJson: 'false', updatedAt: index
@@ -277,7 +279,9 @@ describe('Desktop AI history projection', () => {
       })
       runtime.transaction(() => applier.apply(latest))
       expect(repository.getConversation(conversation.id)?.title).toBe('Current title')
-      expect(state.findFieldVersion('space', 'conversation', 'conversation-sync', 'title')?.versionToken)
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: 'conversation', entitySyncId: 'conversation-sync', fieldId: 'title'
+      })?.versionToken)
         .toBe(SyncVersionToken.operation('peer-history', 'AI_HISTORY', 2))
     } finally {
       database.close()
@@ -297,7 +301,7 @@ describe('Desktop AI history projection', () => {
     })
     try {
       // 稳定 GC 会清除来源 ID，但保留令牌和因果向量；尚可撤销的其它字段必须保留各自的来源 ID。
-      state.retainFieldCandidate({
+      state.fields.retain({
         syncSpaceId: 'space', entityType: 'conversation', entitySyncId: 'conversation-sync', entityGeneration: 0,
         fieldId: 'providerId', versionToken: SyncVersionToken.operation('stable', 'AI_HISTORY', 1),
         sourceOperationId: null, valueJson: '"preserved"', causalContextJson: afterCreation('actor'),
@@ -306,13 +310,15 @@ describe('Desktop AI history projection', () => {
       for (const record of [creation, title, clear, creation]) runtime.transaction(() => applier.apply(record))
       const localId = identities.findBySyncId('space', 'conversation', 'conversation-sync')!.localId
       expect(repository.getConversation(localId)).toMatchObject({ title: 'Edited', model: null, providerId: 'preserved' })
-      expect(state.findFieldVersion('space', 'conversation', 'conversation-sync', 'providerId')).toMatchObject({
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: 'conversation', entitySyncId: 'conversation-sync', fieldId: 'providerId'
+      })).toMatchObject({
         sourceOperationId: null, causalContextJson: afterCreation('actor'), logicalClock: 1
       })
-      expect(state.findFieldVersionsBySourceOperation('space', title.operationId)).toMatchObject([{
+      expect(state.fields.bySources('space', [title.operationId])).toMatchObject([{
         fieldId: 'title', valueJson: '"Edited"', causalContextJson: title.causalContextJson, logicalClock: title.logicalClock
       }])
-      expect(state.findFieldVersionsBySourceOperation('space', clear.operationId)).toMatchObject([{
+      expect(state.fields.bySources('space', [clear.operationId])).toMatchObject([{
         fieldId: 'model', valueJson: 'null', causalContextJson: clear.causalContextJson, logicalClock: clear.logicalClock
       }])
     } finally {
@@ -412,7 +418,9 @@ describe('Desktop AI history projection', () => {
         runtime.transaction(() => applier.apply(row))
       }
       expect(repository.getCitationAnnotationRefsForAssistant('citation-assistant')).toMatchObject([{ refOrdinal: 0 }])
-      expect(state.findFieldVersion('space', link.entityType, link.entitySyncId, 'refOrdinal'))
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: link.entityType, entitySyncId: link.entitySyncId, fieldId: 'refOrdinal'
+      }))
         .toMatchObject({ entityGeneration: 1, valueJson: '0', sourceOperationId: recreated.operationId })
       const seed = [...repository.iterateGenesisPayloads(blobs)].find(item => item.entityType === link.entityType)!
       expect(JSON.parse(seed.payloadJson).refOrdinal).toBe(0)
@@ -430,7 +438,7 @@ describe('Desktop AI history projection', () => {
     })
     try {
       runtime.insertOperationIgnore(later)
-      state.retainFieldCandidate({
+      state.fields.retain({
         syncSpaceId: 'space', entityType: 'conversation', entitySyncId: 'conversation-sync', entityGeneration: 0,
         fieldId: 'title', versionToken: SyncVersionToken.operation('B', 'AI_HISTORY', 1),
         valueJson: '"B"', sourceOperationId: null, causalContextJson: null, logicalClock: null, updatedAt: 1
@@ -438,7 +446,9 @@ describe('Desktop AI history projection', () => {
       for (const replay of [early, early]) {
         runtime.transaction(() => applier.apply(replay))
         expect(repository.listConversations()).toMatchObject([{ title: 'B' }])
-        expect(state.findFieldVersion('space', 'conversation', 'conversation-sync', 'title')).toMatchObject({
+        expect(state.fields.find({
+          syncSpaceId: 'space', entityType: 'conversation', entitySyncId: 'conversation-sync', fieldId: 'title'
+        })).toMatchObject({
           sourceOperationId: later.operationId, causalContextJson: later.causalContextJson, logicalClock: later.logicalClock
         })
       }

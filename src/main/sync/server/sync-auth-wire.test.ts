@@ -63,7 +63,7 @@ describe('signed single-owner AUTH history', () => {
     const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     let fail = true
     const apply = new SyncApplyCoordinator(runtime, state, { apply: () => {}, rollbackFields: () => {
-      state.deleteFieldVersion('space-auth', 'article', 'article-1', 'isStarred')
+      state.fields.remove({ syncSpaceId: 'space-auth', entityType: 'article', entitySyncId: 'article-1', fieldId: 'isStarred' })
       if (fail) throw new Error('baseline missing')
     } })
     const auth = new DesktopAuthLedgerService(runtime, state, apply)
@@ -77,11 +77,13 @@ describe('signed single-owner AUTH history', () => {
       runtime.insertOperationIgnore(op)
       state.insertInbox(op, JSON.stringify(op), 1)
       state.markApplied(op.operationId, 2)
-      state.upsertFieldVersion({ syncSpaceId: 'space-auth', entityType: 'article', entitySyncId: 'article-1', fieldId: 'isStarred', entityGeneration: 0, versionToken: 'test-version', sourceOperationId: op.operationId, valueJson: 'true', updatedAt: 2 })
+      state.fields.upsert({ syncSpaceId: 'space-auth', entityType: 'article', entitySyncId: 'article-1', fieldId: 'isStarred', entityGeneration: 0, versionToken: 'test-version', sourceOperationId: op.operationId, valueJson: 'true', updatedAt: 2 })
       expect(() => auth.append('space-auth', [revoke])).toThrow('baseline missing')
       expect(runtime.listAuthObjects('space-auth')).toHaveLength(2)
       expect(state.findInbox(op.operationId)?.state).toBe('APPLIED')
-      expect(state.findFieldVersion('space-auth', 'article', 'article-1', 'isStarred')).not.toBeNull()
+      expect(state.fields.find({
+        syncSpaceId: 'space-auth', entityType: 'article', entitySyncId: 'article-1', fieldId: 'isStarred'
+      })).not.toBeNull()
       fail = false
       auth.append('space-auth', [revoke])
       expect(runtime.listAuthObjects('space-auth')).toHaveLength(3)

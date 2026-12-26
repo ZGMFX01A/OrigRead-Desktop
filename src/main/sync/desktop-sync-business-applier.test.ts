@@ -46,7 +46,7 @@ it('clears obsolete RSSHub route and instance metadata on remote apply and rollb
     library.setRssHubDescriptor('rss-f', { ...descriptor, originalInput: 'rsshub://new/route', routePath: '/new/route' })
     applier.apply(op)
     expect(library.getRssHubDescriptor('rss-f')?.lastResolvedUrl).toBe(descriptor.lastResolvedUrl)
-    applier.rollbackFields(state.fieldsBySources('space', [op.operationId]), new Set([op.operationId]))
+    applier.rollbackFields(state.fields.bySources('space', [op.operationId]), new Set([op.operationId]))
     expect(library.getRssHubDescriptor('rss-f')?.originalInput).toBe(descriptor.originalInput)
     expect(library.getRssHubDescriptor('rss-f')?.routePath).toBe('/old/route')
     expect(library.getRssHubDescriptor('rss-f')?.lastResolvedUrl).toBeNull()
@@ -79,7 +79,9 @@ it('retains concurrent losers so three-peer delivery permutations converge', () 
         runtime.insertOperationIgnore(operations[index]!)
         applier.apply(operations[index]!)
       }
-      expect(state.findFieldVersion('space', 'group', 'remote', 'name')?.valueJson).toBe('"B"')
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: 'group', entitySyncId: 'remote', fieldId: 'name'
+      })?.valueJson).toBe('"B"')
     } finally { db.close() }
   }
 })
@@ -216,7 +218,9 @@ it.each([0, 1])('restores actual pre-sync local value %s when an operation is re
     state.markApplied(badOp.operationId, 2)
     const coordinator = new SyncApplyCoordinator(runtime, state, applier)
     expect((db.prepare('SELECT is_starred FROM articles WHERE id=?').get(localArticleId) as { is_starred: number }).is_starred).toBe(original === 0 ? 1 : 0)
-    expect(state.findFieldVersion('space', 'article', 'remote-art-1', 'isStarred')?.sourceOperationId).toBe(badOp.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-art-1', fieldId: 'isStarred'
+    })?.sourceOperationId).toBe(badOp.operationId)
 
     // 3. 执行回滚：该 canonical operation 被撤销
     // A failed restoration must leave inbox and field metadata unchanged.
@@ -224,7 +228,9 @@ it.each([0, 1])('restores actual pre-sync local value %s when an operation is re
     db.prepare('DELETE FROM sync_field_rollback_baseline').run()
     expect(() => coordinator.applyRevocationRollback('space', { deviceId: 'device-bad', coverage: {} })).toThrow('baseline is unavailable')
     expect(state.findInbox(badOp.operationId)?.state).toBe('APPLIED')
-    expect(state.findFieldVersion('space', 'article', 'remote-art-1', 'isStarred')?.sourceOperationId).toBe(badOp.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-art-1', fieldId: 'isStarred'
+    })?.sourceOperationId).toBe(badOp.operationId)
     db.prepare('INSERT INTO sync_field_rollback_baseline VALUES(?,?,?,?,?,?)').run('space', 'article', 'remote-art-1', 0, 'isStarred', baseline.value_json)
     const result = coordinator.applyRevocationRollback('space', { deviceId: 'device-bad', coverage: {} })
     expect(result.revokedOperationIds).toEqual([badOp.operationId])
@@ -232,7 +238,9 @@ it.each([0, 1])('restores actual pre-sync local value %s when an operation is re
 
     // 4. 验证文章 is_starred 被成功回滚恢复为 0，且污染记录被清理
     expect((db.prepare('SELECT is_starred FROM articles WHERE id=?').get(localArticleId) as { is_starred: number }).is_starred).toBe(original)
-    expect(state.findFieldVersion('space', 'article', 'remote-art-1', 'isStarred')).toBeNull()
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-art-1', fieldId: 'isStarred'
+    })).toBeNull()
   } finally {
     db.close()
   }

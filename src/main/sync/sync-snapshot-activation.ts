@@ -83,7 +83,7 @@ export function activateInstalledSnapshot(deps: InstallDependencies, expected: S
   authorizeLanes(deps, ready, pausedLanes)
   authorizeAuthor(deps, ready, { active, expected })
   if (active) return
-  if (deps.state.listPendingInbox(binding.syncSpaceId, 1, pausedLanes).length) {
+  if (deps.state.listPendingInbox(binding.syncSpaceId, { limit: 1, pausedLanes }).length) {
     throw new SyncRebaseUnsafeError('REBASE_UNSAFE: Snapshot Tail still has unapplied operations')
   }
   deps.runtime.upsertBinding({ ...binding, lifecycleState: 'ACTIVE', genesisSessionId: null, updatedAt: now })

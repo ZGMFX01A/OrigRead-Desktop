@@ -118,8 +118,12 @@ it('revives Feed and Article on their original local keys and ignores late write
     apply(article(4))
     expect(db.prepare('SELECT id,name FROM feeds WHERE id=?').get('feed')).toEqual({ id: 'feed', name: '复活订阅' })
     expect(db.prepare('SELECT id,title,feed_id FROM articles').get()).toEqual({ id: original, title: '复活文章', feed_id: 'feed' })
-    expect(state.findFieldVersion('space', 'feed', 'remote-feed', 'name')?.entityGeneration).toBe(GENERATION + 1)
-    expect(state.findFieldVersion('space', 'article', 'remote-article', 'title')?.entityGeneration).toBe(1)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed', fieldId: 'name'
+    })?.entityGeneration).toBe(GENERATION + 1)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'title'
+    })?.entityGeneration).toBe(1)
     expect(db.prepare('SELECT entity_type,generation FROM sync_entity_tombstone ORDER BY entity_type').all())
       .toEqual([{ entity_type: 'article', generation: 0 }, { entity_type: 'feed', generation: GENERATION }])
   } finally { close() }
@@ -180,7 +184,9 @@ it('reselects the whole revoked tail from retained candidates after the precedin
     expect(result.rolledBackFields).toHaveLength(12)
     expect(db.prepare('SELECT title,is_unread,is_starred FROM articles').get())
       .toEqual({ title: '新闻1', is_unread: 1, is_starred: 0 })
-    expect(state.findFieldVersion('space', 'article', 'remote-article', 'title')?.sourceOperationId).toBe(original.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'title'
+    })?.sourceOperationId).toBe(original.operationId)
   } finally { close() }
 })
 
@@ -191,7 +197,9 @@ it('preserves Genesis provenance and rejects a corrupted rollback envelope atomi
     apply(base)
     state.markAuthorizationStable(base.operationId, 'accepted')
     const token = SyncVersionToken.genesis('frozen', 'ARTICLE_STATE', 'remote-article', 'isStarred')
-    state.upsertFieldVersion({ ...state.findFieldVersion('space', 'article', 'remote-article', 'isStarred')!,
+    state.fields.upsert({ ...state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
+    })!,
       versionToken: token, sourceOperationId: null, causalContextJson: null, logicalClock: null })
     const op = operation(2, { field: 'isStarred', value: true }, { operationType: 'FIELD_SET' })
     apply(op)
@@ -205,7 +213,9 @@ it('preserves Genesis provenance and rejects a corrupted rollback envelope atomi
     expect(db.prepare('SELECT is_starred FROM articles').get()?.is_starred).toBe(1)
     update.run(String(baseline!.value_json))
     rollback()
-    expect(state.findFieldVersion('space', 'article', 'remote-article', 'isStarred')?.versionToken).toBe(token)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
+    })?.versionToken).toBe(token)
     expect(db.prepare('SELECT is_starred FROM articles').get()?.is_starred).toBe(0)
   } finally { close() }
 })
@@ -289,7 +299,9 @@ function captured(local: ReturnType<typeof fixture>, source: ReturnType<typeof f
     generation: GENERATION, fields: { groupSyncId: 'remote-group', groupGeneration: 0 } } })
   capture.appendCandidates({ lane: 'LIBRARY', entityType: 'feed', entitySyncId: signed.entitySyncId, generation: GENERATION })
   if (corrupt) {
-    const field = state.findFieldVersion('space', 'feed', signed.entitySyncId, 'groupSyncId')!
+    const field = state.fields.find({
+      syncSpaceId: 'space', entityType: 'feed', entitySyncId: signed.entitySyncId, fieldId: 'groupSyncId'
+    })!
     capture.appendVersion({ lane: 'LIBRARY', value: { ...field, entityGeneration: GENERATION + 1 } })
   }
   const manifest: SyncPagedSnapshotManifest = {
@@ -314,18 +326,20 @@ it.each([
     const source = feedSource(local, values)
     apply(source.signed)
     const input = captured(local, source, false)
-    const versions = state.listFieldCandidates('space')
+    const versions = state.fields.listCandidates('space')
     const names = versions.map(row => row.fieldId)
     expect(names).toEqual(expect.arrayContaining([...Object.keys(values), 'groupSyncId']))
     if ('title' in values) {
       expect(names).toContain('name')
       expect(db.prepare('SELECT name,source_type FROM feeds WHERE id=?').get('feed')).toEqual({ name: values.title, source_type: 'rss' })
-      expect(state.findFieldVersion('space', 'feed', 'remote-feed', 'sourceType')?.valueJson).toBe('"RSS"')
+      expect(state.fields.find({
+        syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed', fieldId: 'sourceType'
+      })?.valueJson).toBe('"RSS"')
     }
     const complete = () => completeSnapshotSources(db, state, { ...input, now: 10,
       requirePrepared: () => expect(db.isTransaction).toBe(true) })
     expect(complete).toThrow('SNAPSHOT_EFFECT_PENDING')
-    for (const row of versions) state.upsertFieldVersion(row)
+    for (const row of versions) state.fields.upsert(row)
     complete()
     expect(state.findInbox(source.signed.operationId)?.state).toBe('APPLIED')
   } finally { close() }
@@ -350,8 +364,10 @@ it.each([
     const payload = { feedSyncId: 'remote-feed', feedGeneration: GENERATION, toSyncId: 'remote-group' }
     const op = operation(1, payload, { ...owner, replicationLaneId: 'LIBRARY', operationType: 'RELATION_SET' })
     expect(() => apply(op)).toThrow(SyncApplyDeferredError)
-    expect(state.listFieldCandidates('space')).toHaveLength(0)
-    expect(state.findFieldVersion('space', 'feed', 'remote-feed', 'groupSyncId')).toBeNull()
+    expect(state.fields.listCandidates('space')).toHaveLength(0)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed', fieldId: 'groupSyncId'
+    })).toBeNull()
   } finally { close() }
 })
 
@@ -383,8 +399,12 @@ it.each(['first', 'second', 'both'])('uses all live aliases and restores the fir
     apply(low)
     const value = () => db.prepare("SELECT is_starred FROM articles WHERE id='article'").get()?.is_starred
     expect(value()).toBe(1)
-    expect(state.findFieldVersion('space', 'article', 'alias-article', 'isStarred')?.sourceOperationId).toBe(low.operationId)
-    expect(state.findFieldVersion('space', 'article', 'remote-article', 'isStarred')?.sourceOperationId).toBe(high.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'alias-article', fieldId: 'isStarred'
+    })?.sourceOperationId).toBe(low.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
+    })?.sourceOperationId).toBe(high.operationId)
     if (mode === 'both') coordinator.applyRevocationRollback('space', { newEpoch: 1, coverage: {} })
     else {
       coordinator.applyRevocationRollback('space', { deviceId: mode, coverage: {} })
@@ -392,8 +412,12 @@ it.each(['first', 'second', 'both'])('uses all live aliases and restores the fir
       coordinator.applyRevocationRollback('space', { deviceId: mode === 'first' ? 'second' : 'first', coverage: {} })
     }
     expect(value()).toBe(0)
-    expect(state.findFieldVersion('space', 'article', 'alias-article', 'isStarred')).toBeNull()
-    expect(state.findFieldVersion('space', 'article', 'remote-article', 'isStarred')).toBeNull()
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'alias-article', fieldId: 'isStarred'
+    })).toBeNull()
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
+    })).toBeNull()
   } finally { close() }
 })
 
@@ -529,7 +553,9 @@ it('unpacks a wrapped relation identically for apply, signature evidence and ret
       authorSignature: source.keys.signBase64('remote', operationSigningMaterial(op)) }
     local.apply(signed)
     captured(local, { ...source, signed }, false)
-    expect(local.state.findFieldVersion('space', 'feed', 'remote-feed', 'groupSyncId')?.valueJson).toBe('"remote-group"')
+    expect(local.state.fields.find({
+      syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed', fieldId: 'groupSyncId'
+    })?.valueJson).toBe('"remote-group"')
     const invalid = operation(2, { feedSyncId: 'remote-feed', fromSyncId: 'other', fields: { groupSyncId: 'remote-group' } },
       { entityType: 'feed', entityGeneration: GENERATION, entitySyncId: 'remote-feed', operationType: 'RELATION_SET', replicationLaneId: 'LIBRARY' })
     expect(() => local.apply(invalid)).toThrow('Feed relation owner mismatch')
@@ -568,10 +594,12 @@ it.each([true, false])('restores only a verified original sourceType and string 
       db.prepare('UPDATE sync_operation_log SET author_signature=? WHERE operation_id=?').run('invalid', source.signed.operationId)
       expect(() => captured(local, source, false)).toThrow('AUTH_FAILED')
     } else recoverFeed(local, captured(local, source, false))
-    const rows = state.listFieldCandidates('space')
+    const rows = state.fields.listCandidates('space')
     expect(rows.find(row => row.fieldId === 'sourceType')?.valueJson).toBe(verified ? '"RSS"' : '"rss"')
     expect(rows.find(row => row.fieldId === 'groupGeneration')?.valueJson).toBe(verified ? '"0"' : '0')
-    expect(state.findFieldVersion('space', 'feed', 'remote-feed', 'sourceType')?.valueJson).toBe(verified ? '"RSS"' : '"rss"')
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed', fieldId: 'sourceType'
+    })?.valueJson).toBe(verified ? '"RSS"' : '"rss"')
   } finally { close() }
 })
 
@@ -586,7 +614,7 @@ it('resolves a wide concurrent frontier with pairwise final comparisons rather t
     sharedRow(local, 'feed')
     for (let index = 1; index <= CONCURRENT_CANDIDATES; index++) {
       const actor = 'actor-' + index
-      state.retainFieldCandidate({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed',
+      state.fields.retain({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed',
         entityGeneration: GENERATION, fieldId: 'name', valueJson: JSON.stringify(actor), logicalClock: index,
         sourceOperationId: operationId('space', actor, 'LIBRARY', 1), causalContextJson: '{}',
         versionToken: SyncVersionToken.operation(actor, 'LIBRARY', 1), updatedAt: 1 })
@@ -674,7 +702,7 @@ it.each([false, true])('repairs a directly rejected legacy Dot without business 
     const refused = operation(2, { field: 'isStarred', value: true }, { operationType: 'FIELD_SET' })
     new SyncRuntimeRepository(db).insertOperationIgnore(refused)
     state.insertInbox(refused, JSON.stringify(refused))
-    state.markRejected(refused.operationId, 'AUTH_REVOKED', 'rejected:' + refused.operationId)
+    state.markRejected(refused.operationId, { reason: 'AUTH_REVOKED', digest: 'rejected:' + refused.operationId })
     expect(state.findInbox(refused.operationId)).toMatchObject({ state: 'REJECTED', authorizationState: 'PROVISIONAL_AUTHORIZED' })
     state.rebaseSnapshotCoverage('space', { ARTICLE_STATE: { peer: 2, other: 5 }, LIBRARY: { peer: 3 } })
     // 旧安装器会无条件用快照覆盖 Applied，拒绝记录仍是未曾物化的普通终态。
@@ -712,7 +740,9 @@ it('recomputes the stable winner when a revoked losing FIELD_SET had suppressed 
       state.markAuthorizationStable(op.operationId, 'checkpoint')
     }
     apply(change('C', 1, false))
-    const winner = () => state.findFieldVersion('space', 'article', 'remote-article', 'isStarred')
+    const winner = () => state.fields.find({
+      syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
+    })
     expect(winner()?.sourceOperationId).toBe(second.operationId)
     expect(coordinator.applyRevocationRollback('space', { deviceId: 'C', coverage: {} }).rolledBackFields)
       .toEqual(['article:remote-article:isStarred'])
@@ -753,7 +783,9 @@ it('includes an incoming losing CONFIG candidate in the physical Feed slot befor
     apply(second)
     expect(preferences.getUserSyncState('feed')?.preferredRuleId).toBe('A')
     apply(change('C', 1))
-    expect(state.findFieldVersion('space', type, second.entitySyncId, 'preference')?.sourceOperationId).toBe(second.operationId)
+    expect(state.fields.find({
+      syncSpaceId: 'space', entityType: type, entitySyncId: second.entitySyncId, fieldId: 'preference'
+    })?.sourceOperationId).toBe(second.operationId)
     expect(preferences.getUserSyncState('feed')?.preferredRuleId).toBe('B')
   } finally { close() }
 })

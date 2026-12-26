@@ -133,7 +133,7 @@ export class LocalMutationWriter {
     const base = { entityType, entitySyncId, entityGeneration, mutationType: change.kind }
     if (change.kind === 'GLOBAL_DELETE') return { ...base, payloadJson: '{}' }
     const fields = change.kind === 'UPSERT' ? Object.keys(change.fields).sort() : [change.field]
-    const current = this.ports.state.currentFields(subject, fields)
+    const current = this.ports.state.fields.current(subject, fields)
     const observed: Record<string, string> = {}
     for (const field of fields) {
       const version = current.get(field)
@@ -162,7 +162,7 @@ export class LocalMutationWriter {
     }
     const fields = change.kind === 'UPSERT' ? change.fields : { [change.field]: change.value }
     for (const [fieldId, value] of Object.entries(fields)) {
-      this.ports.state.upsertFieldVersion({
+      this.ports.state.fields.upsert({
         syncSpaceId, entityType, entitySyncId, entityGeneration, fieldId, versionToken, sourceOperationId,
         valueJson: JSON.stringify(value), causalContextJson: row.causalContextJson,
         logicalClock: sequence, updatedAt: row.createdAt

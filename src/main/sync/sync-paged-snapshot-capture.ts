@@ -97,7 +97,7 @@ export class SyncPagedSnapshotCapture {
       const budget = store.lifecycle.budget
       // 每批真实候选和来源由同一个写事务持有，不能在字段之间跨越提交边界。
       const retain = () => {
-        for (const field of pending) { snapshotCheckpoint(); state.retainCapturedField(field) }
+        for (const field of pending) { snapshotCheckpoint(); state.fields.retainCaptured(field) }
       }
       if (database.isTransaction) {
         // 同步导出由 Genesis 屏障原子提交，失败整包回滚，不产生可单独续跑的批次断点。
@@ -129,7 +129,7 @@ export class SyncPagedSnapshotCapture {
 
   /** 当前实体的字段候选通过数据库索引逐条读取，跨页后仍与同一实体代次绑定。 */
   appendCandidates(input: { lane: SyncReplicationLane; entityType: string; entitySyncId: string; generation: number }): void {
-    const candidates = this.options.state.iterateEntityFieldCandidates({ syncSpaceId: this.options.cut.syncSpaceId,
+    const candidates = this.options.state.fields.iterateForEntity({ syncSpaceId: this.options.cut.syncSpaceId,
       entityType: input.entityType, entitySyncId: input.entitySyncId, generation: input.generation })
     for (const row of candidates) {
       this.appendVersion({ lane: input.lane, value: { ...row } })

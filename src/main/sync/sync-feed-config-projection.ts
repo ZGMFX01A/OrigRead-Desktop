@@ -59,7 +59,9 @@ export class FeedConfigProjection {
   private remove(op: SyncOperationRecord, type: Type, id: string): void {
     const { identity, state } = this.deps
     const space = op.syncSpaceId
-    const current = state.findFieldVersion(space, type, op.entitySyncId, FIELDS[type])
+    const current = state.fields.find({
+      syncSpaceId: space, entityType: type, entitySyncId: op.entitySyncId, fieldId: FIELDS[type]
+    })
     const value = current ? JSON.parse(current.valueJson) as Changes : null
     const direct = identity.identities.findBySyncId(space, 'feed', id)
     if (!value && !direct) return

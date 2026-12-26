@@ -254,7 +254,7 @@ it.each([true, false])('撤销保持原 retained，按目标签名检查点补�
   const member = fixture(true)
   try {
     const { actor, targetDeviceId, tail, receive } = restoredOwner(owner, member, true)
-    if (rejected) owner.state.markRejected(tail.operationId, 'AUTH_REVOKED', null)
+    if (rejected) owner.state.markRejected(tail.operationId, { reason: 'AUTH_REVOKED', digest: null })
     // 非目标只有第 1 条实际入站，第 2 条虽已在本机签名也不得借撤销扩张。
     const [local] = signedChanges(owner, 2)
     receive([local!])
@@ -524,7 +524,9 @@ it('手动探测未配对地址后只交接会话 ID，不把验证码作为传�
   const initiate = vi.spyOn(pairing, 'initiatePairing')
   vi.mocked(pairing.initiatePairing, { partial: true }).mockResolvedValue({ sessionId: 'new-pair', sasCode: '654321' })
   try {
-    state.updateTrustedDeviceState('space', 'device', 'REVOKED', 2, Date.now())
+    state.updateTrustedDeviceState({
+      syncSpaceId: 'space', deviceId: 'device', trustState: 'REVOKED', authEpoch: 2, lastSeenAt: Date.now()
+    })
     pending.release()
     expect(await service.connectManual('other-host.local')).toEqual({ pairingSessionId: 'new-pair' })
     expect(initiate).toHaveBeenCalledOnce()
@@ -570,7 +572,9 @@ it('只把通过 TLS 核验的身份和实际保存的端点关联到匿名发�
     expect((await service.discoverLan()).peers).toEqual([{ ...peer,
       verified: { deviceId: 'device', endpointId: endpoint.endpointId } }])
     expect(service.listTrustedDevices()[0]?.canRevoke).toBe(false)
-    state.updateTrustedDeviceState('space', 'device', 'REVOKED', 2, Date.now())
+    state.updateTrustedDeviceState({
+      syncSpaceId: 'space', deviceId: 'device', trustState: 'REVOKED', authEpoch: 2, lastSeenAt: Date.now()
+    })
     const revoked = await service.discoverLan()
     expect(revoked.peers[0]?.verified).toBeUndefined()
     expect(revoked.diagnostic?.message).toContain('revoked')

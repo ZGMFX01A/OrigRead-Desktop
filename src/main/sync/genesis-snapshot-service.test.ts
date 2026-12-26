@@ -251,7 +251,7 @@ it.each(['legacy', 'paged'])('旧 URL 败者携带本机凭据时禁止发布：
       VALUES('feed',1,'1$origread_app_default_group','Feed','https://example.com/rss','rss',1,1)`)
     const first = p.service.run(input)
     const feed = p.identity.findByLocalId('space', 'feed', 'feed')!
-    new SyncStateRepository(p.database).retainFieldCandidate({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: feed.syncId,
+    new SyncStateRepository(p.database).fields.retain({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: feed.syncId,
       entityGeneration: feed.generation, fieldId: 'url', valueJson: JSON.stringify('https://example.com/?token=blocked'),
       versionToken: SyncVersionToken.genesis(first.genesisBaselineId, 'LIBRARY', feed.syncId, 'url'), sourceOperationId: null, updatedAt: 1 })
     expect(() => mode === 'legacy' ? p.service.run(input) : p.service.runPaged(input)).toThrow('CREDENTIAL_REQUIRED')

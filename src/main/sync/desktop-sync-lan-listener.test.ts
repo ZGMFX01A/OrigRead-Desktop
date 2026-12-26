@@ -370,7 +370,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       const ackPrefix = await sender.pushOperations([toSyncOperationEnvelope(history[0]!), toSyncOperationEnvelope(history[2]!)])
       expect(ackPrefix.coverage.retained).toEqual({ ARTICLE_STATE: { [actorIncarnationId]: 1 } })
       await expect(reader.requestOperations([range])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
-      state.markRejected(tail.operationId, 'AUTH_REVOKED', null)
+      state.markRejected(tail.operationId, { reason: 'AUTH_REVOKED', digest: null })
       expect((await reader.getRemoteStateVector()).coverage.retained).toEqual(ackPrefix.coverage.retained)
       expect((await reader.requestOperations([{ ...range, fromSequence: 11 }])).operations).toEqual([])
       expect(runtime.listAuthObjects(syncSpaceId).map(row => row.objectType)).not.toContain('AUTH_STABILITY_CHECKPOINT')
@@ -429,7 +429,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       const history = new DesktopSyncRunHistory(initiator.database.connection)
       const record = history.start({ syncSpaceId: 'space-target', endpointId: legacy, transport: 'LAN', remoteDeviceId: 'desktop-owner' })
       history.succeed(record)
-      initiator.state.saveCursor(legacy, 'space-target', { serverEpoch: 'epoch', logOffset: 5, checkpointHash: 'cut' })
+      initiator.state.saveCursor({ endpointId: legacy, syncSpaceId: 'space-target' }, { serverEpoch: 'epoch', logOffset: 5, checkpointHash: 'cut' })
       secondSpace(owner, 'space-target', 'space:b')
       secondSpace(initiator, 'space-local', 'second-local')
       await pairTwoDevices(pair)
@@ -668,7 +668,9 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     expect(list[0]?.deviceId).toBe('dev-phone')
     expect(list[0]?.trustState).toBe('TRUSTED')
 
-    state.updateTrustedDeviceState('space-1', 'dev-phone', 'REVOKED', 2, now + 100)
+    state.updateTrustedDeviceState({
+      syncSpaceId: 'space-1', deviceId: 'dev-phone', trustState: 'REVOKED', authEpoch: 2, lastSeenAt: now + 100
+    })
     const updated = state.findTrustedDevice('space-1', 'dev-phone')
     expect(updated?.trustState).toBe('REVOKED')
     expect(updated?.authEpoch).toBe(2)

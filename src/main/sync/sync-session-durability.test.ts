@@ -355,7 +355,7 @@ function provisionalStar(local: Local, aliasAuthor = false) {
     leftSyncId: id, leftGeneration: 0, rightSyncId: alias, rightGeneration: 0 })
   for (const entitySyncId of [id, alias]) {
     const versionToken = SyncVersionToken.genesis(first.genesisBaselineId, 'ARTICLE_STATE', entitySyncId, 'isStarred')
-    state.upsertFieldVersion({ syncSpaceId: 'space', entityType: 'article', entitySyncId, entityGeneration: 0,
+    state.fields.upsert({ syncSpaceId: 'space', entityType: 'article', entitySyncId, entityGeneration: 0,
       fieldId: 'isStarred', valueJson: 'false', versionToken, sourceOperationId: null, updatedAt: 1 })
   }
   const owner = runtime.findDeviceIdentity()!.deviceId
@@ -538,7 +538,9 @@ it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临
   }
   install()
   expect(target.sql.prepare('SELECT is_starred FROM articles').all()).toEqual([{ is_starred: 1 }])
-  const current = (key: string) => target.state.findFieldVersion('space', 'article', key, 'isStarred')
+  const current = (key: string) => target.state.fields.find({
+    syncSpaceId: 'space', entityType: 'article', entitySyncId: key, fieldId: 'isStarred'
+  })
   expect(current(stable ? alias : id)?.valueJson).toBe('true')
   expect(current(stable ? id : alias)?.valueJson).toBe('false')
   if (stable) return
@@ -622,7 +624,9 @@ it('无检查点的单 OWNER 工作包复用被删订阅和文章的本机键，
       generation: row.generation + 1, localId: row.localId, canonicalKey: row.canonicalKey
     })
   }
-  expect(target.state.findFieldVersion('space', 'article', article.syncId, 'isStarred')?.versionToken).toMatch(/^OPERATION_V1/)
+  expect(target.state.fields.find({
+    syncSpaceId: 'space', entityType: 'article', entitySyncId: article.syncId, fieldId: 'isStarred'
+  })?.versionToken).toMatch(/^OPERATION_V1/)
   expect(() => target.installer.install(1, initial, { now: 15, selectedLanes: READER_LANES })).toThrow(/behind local generation/)
 })
 
@@ -897,7 +901,7 @@ it('旧包反向发布时，已验签收藏的令牌映射必须带回原始时�
   })
   const receiver = legacyReader(source)
   receiveStar(receiver, envelope)
-  receiver.state.upsertFieldVersion({ syncSpaceId: 'space', entityType: 'article', entitySyncId: id, entityGeneration: 0,
+  receiver.state.fields.upsert({ syncSpaceId: 'space', entityType: 'article', entitySyncId: id, entityGeneration: 0,
     fieldId: 'isStarred', valueJson: 'false', sourceOperationId: null, updatedAt: 1,
     versionToken: SyncVersionToken.genesis('previous', 'ARTICLE_STATE', id, 'isStarred') })
   receiver.state.upsertCoverage({ space: 'space', lane: 'LIBRARY', actor: 'compacted' }, { stableGcPrefix: 4 })

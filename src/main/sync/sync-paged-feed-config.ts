@@ -75,8 +75,10 @@ export function projectCurrentFeedConfig(input: { database: DatabaseSync; state:
         .get(input.space, input.type, id)
       if (!mapping) continue
       const scope = { syncSpaceId: input.space, entityType: input.type, entitySyncId: id, generation: Number(mapping.generation) }
-      for (const candidate of input.state.iterateEntityFieldCandidates(scope)) if (candidate.fieldId === field) yield fieldRecord(candidate)
-      const current = input.state.findFieldVersion(input.space, input.type, id, field)
+      for (const candidate of input.state.fields.iterateForEntity(scope)) if (candidate.fieldId === field) yield fieldRecord(candidate)
+      const current = input.state.fields.find({
+        syncSpaceId: input.space, entityType: input.type, entitySyncId: id, fieldId: field
+      })
       if (current?.entityGeneration === scope.generation) yield fieldRecord(current)
       yield* configHistory(input, { id, generation: scope.generation, field })
       if (input.pending?.op.entitySyncId === id && input.pending.op.entityGeneration === scope.generation) {

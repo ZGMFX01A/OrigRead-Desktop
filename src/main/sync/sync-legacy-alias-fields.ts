@@ -134,8 +134,8 @@ export function restoreLegacyRegisters(state: SyncStateRepository, registers: Le
     const versions = sources.size ? new Map([...values].map(([token, row]) => [token, bindSource(row, sources)])) : values
     const field = versions.values().next().value!.fieldId
     const winner = resolveCapturedField(versions, field)
-    for (const version of versions.values()) if (version !== winner) state.retainFieldCandidate(version)
-    state.upsertFieldVersion(winner)
+    for (const version of versions.values()) if (version !== winner) state.fields.retain(version)
+    state.fields.upsert(winner)
     restored.set(key, versions)
   }
   return restored

@@ -195,7 +195,9 @@ it.each([true, false])('re-exports the winning attachment timestamp after replay
     expect(coordinator.applyPending('space').appliedOperationIds).toEqual([row.operationId])
   }
   const versionToken = SyncVersionToken.operation(recreate.actorIncarnationId, 'AI_HISTORY', recreate.sequence)
-  expect(target.state.findFieldVersion('space', 'conversation_article', recreate.entitySyncId, 'createdAt'))
+  expect(target.state.fields.find({
+    syncSpaceId: 'space', entityType: 'conversation_article', entitySyncId: recreate.entitySyncId, fieldId: 'createdAt'
+  }))
     .toMatchObject({ entityGeneration: 1, valueJson: '200', versionToken, sourceOperationId: recreate.operationId })
   expect(target.repository.getConversationArticles(conversation.id))
     .toMatchObject([{ title: 'Reattached', originalContent: 'New body', position: 0, createdAt: 200 }])

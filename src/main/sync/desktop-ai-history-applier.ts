@@ -399,12 +399,12 @@ export class DesktopAiHistoryApplier {
   /** 只合并当前实体同代可见历史；候选、胜者和业务行由外层应用事务一起提交。 */
   private mergeOperationPayload(operation: SyncOperationRecord): SyncOperationRecord {
     const { syncSpaceId, entityType, entitySyncId, entityGeneration } = operation
-    const stored = this.state.iterateEntityFieldCandidates({
+    const stored = this.state.fields.iterateForEntity({
       syncSpaceId, entityType, entitySyncId, generation: entityGeneration
     })
     const { winners, pending } = mergePayloadVersions(this.mergeInputsForEntity(operation), stored)
-    for (const candidate of pending) this.state.retainFieldCandidate(candidate)
-    for (const winner of winners.values()) this.state.upsertFieldVersion(winner)
+    for (const candidate of pending) this.state.fields.retain(candidate)
+    for (const winner of winners.values()) this.state.fields.upsert(winner)
 
     // 小字段只投影本次指定的列，完整 UPSERT 则必须重放其它字段先前胜出的值。
     if (operation.operationType === 'FIELD_SET') {

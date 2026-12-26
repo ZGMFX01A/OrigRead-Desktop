@@ -80,7 +80,7 @@ function appendFields(input: Projection, lane: SyncReplicationLane, entity: Lega
   const { entityType, entitySyncId, generation: entityGeneration } = entity
   const fields = versionFields(entity)
   const subject = { syncSpaceId: input.cut.syncSpaceId, entityType, entitySyncId, entityGeneration }
-  const current = entity.evidence ?? input.state.currentFields(subject, [...fields.keys()])
+  const current = entity.evidence ?? input.state.fields.current(subject, [...fields.keys()])
   for (const [fieldId, value] of fields) {
     const version = captureGenesisFieldVersion(input, { lane, entityType, entitySyncId, entityGeneration, fieldId, value }, current.get(fieldId))
     if (input.capture) input.capture.appendVersion({ lane, value: { ...version } })
@@ -91,7 +91,7 @@ function appendFields(input: Projection, lane: SyncReplicationLane, entity: Lega
 /** 历史操作先还原变换前的签名值，再读寄存器；已拒绝及未生效的入站日志不属于快照。 */
 function retainLegacyHistory(input: Projection): void {
   for (const operation of input.runtime.iterateOperationsForSnapshot(input.cut.syncSpaceId)) {
-    for (const field of capturedFields(input.state, operation, input.cut.capturedAt)) input.state.retainCapturedField(field)
+    for (const field of capturedFields(input.state, operation, input.cut.capturedAt)) input.state.fields.retainCaptured(field)
   }
 }
 
@@ -103,7 +103,7 @@ function finishLegacy(input: Projection): void {
   lanes.AUTH.entities.push({ entityType: 'auth_ledger', entitySyncId: cut.syncSpaceId + ':auth',
     generation: objects.reduce((epoch, object) => Math.max(epoch, object.authEpoch), 0), fields: { objects } })
   lanes.AI_HISTORY.entities.sort((a, b) => a.entityType.localeCompare(b.entityType) || a.entitySyncId.localeCompare(b.entitySyncId))
-  const candidates = legacyCandidates(state.listFieldCandidates(cut.syncSpaceId))
+  const candidates = legacyCandidates(state.fields.listCandidates(cut.syncSpaceId))
   for (const lane of Object.values(lanes)) {
     const unique = new Map<string, LanePayload['fieldVersions'][number]>()
     for (const row of lane.fieldVersions.flatMap(candidates)) {

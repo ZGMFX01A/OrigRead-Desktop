@@ -155,10 +155,10 @@ export class BusinessHistory {
       candidates.set(source.versionToken, { ...entity, ...source, fieldId, valueJson: fieldJson(changes[fieldId]), updatedAt: now })
       const winner = select(candidates, fieldId, evidence)
       for (const row of candidates.values()) {
-        if (row !== winner && changedEvidence(row, prior.get(row.versionToken))) this.state.retainFieldCandidate(row)
+        if (row !== winner && changedEvidence(row, prior.get(row.versionToken))) this.state.fields.retain(row)
       }
       const next = { ...winner, updatedAt: now }
-      this.state.upsertFieldVersion(next)
+      this.state.fields.upsert(next)
       results.set(fieldId, next)
     }
     return results
@@ -224,7 +224,7 @@ export class BusinessHistory {
     const fields = [...combined.keys()]
     const retained = this.retained(entity, fields, excluded)
     const logged = this.logged(entity, fields, excluded)
-    const current = this.state.currentFields(entity, fields)
+    const current = this.state.fields.current(entity, fields)
     const legacy = this.legacySources(entity.syncSpaceId, current)
     for (const [field, candidates] of combined) {
       for (const [token, row] of retained.get(field)!) candidates.set(token, row)
@@ -288,7 +288,7 @@ export class BusinessHistory {
   /** 按修改字段筛选候选，星标或已读更新不加载历史正文。 */
   private retained(entity: Subject, fields: string[], excluded: ReadonlySet<string>): History {
     const result: History = new Map(fields.map(field => [field, new Map()]))
-    for (const row of this.state.visibleFieldCandidates(entity, fields)) {
+    for (const row of this.state.fields.visible(entity, fields)) {
       if (row.sourceOperationId && excluded.has(row.sourceOperationId)) continue
       result.get(row.fieldId)!.set(row.versionToken, row)
     }

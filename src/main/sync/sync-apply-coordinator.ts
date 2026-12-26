@@ -159,7 +159,7 @@ export class SyncApplyCoordinator {
               )
             }
             if (stored === 'INSERTED') {
-              this.state.markRejected(operation.operationId, rejectionCode, rejectionDigest, now)
+              this.state.markRejected(operation.operationId, { reason: rejectionCode, digest: rejectionDigest }, now)
             }
           })
           if (stored === 'DUPLICATE') {
@@ -205,8 +205,9 @@ export class SyncApplyCoordinator {
     let after: ReturnType<SyncStateRepository['listPendingInbox']>[number] | undefined
     // Scan past deferred pages; keyset pagination is stable as APPLIED rows leave the queue.
     while (appliedOperationIds.length < limit) {
-        const pending = this.state.listPendingInbox(syncSpaceId, limit,
-          Object.keys(policyByLane).filter((lane) => policyByLane[lane] !== 'ENABLED'), after)
+        const pending = this.state.listPendingInbox(syncSpaceId, {
+          limit, pausedLanes: Object.keys(policyByLane).filter(lane => policyByLane[lane] !== 'ENABLED'), after
+        })
         if (!pending.length) break
         after = pending[pending.length - 1]!
         for (const inbox of pending) {
@@ -248,12 +249,9 @@ export class SyncApplyCoordinator {
               }
               const authorization = this.authorizationRejection(operation)
               if (authorization) {
-                this.state.markRejected(
-                  operation.operationId,
-                  authorization,
-                  `rejected:${operation.operationId}:${authorization}`,
-                  now
-                )
+                this.state.markRejected(operation.operationId, {
+                  reason: authorization, digest: `rejected:${operation.operationId}:${authorization}`
+                }, now)
                 return
               }
               if (operation.schemaVersion !== 1 || operation.payloadSchemaVersion !== 1 ||
@@ -318,7 +316,7 @@ export class SyncApplyCoordinator {
     if (!rejected.length) return
     const revoked = rejected.filter(row => row.authorizationState === 'REVOKED').map(row => row.operationId)
     this.runtime.writeTransaction(() => {
-      if (revoked.length) this.restoreFields(this.state.fieldsBySources(space, revoked), revoked)
+      if (revoked.length) this.restoreFields(this.state.fields.bySources(space, revoked), revoked)
       this.rebuildPrefixes(space, rejected, now)
     })
   }
@@ -456,7 +454,7 @@ export class SyncApplyCoordinator {
       const operations = this.state.provisionalEffects(space, cut)
       if (!operations.length) return { revokedOperationIds: [], rolledBackFields: [] }
       const revokedOperationIds = operations.map(op => op.operationId)
-      const fields = this.state.revocationFields(space, revokedOperationIds)
+      const fields = this.state.fields.affectedByRevocation(space, revokedOperationIds)
       const sources = new Set(fields.map(field => field.sourceOperationId))
       for (const op of operations) {
         if (!sources.has(op.operationId) && op.operationType !== 'FIELD_SET') {

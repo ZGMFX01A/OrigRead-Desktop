@@ -33,7 +33,7 @@ export function* capturedFields(state: SyncStateRepository, op: SyncOperationRec
       entityGeneration: op.entityGeneration, fieldId, versionToken, sourceOperationId: op.operationId,
       causalContextJson: op.causalContextJson, logicalClock: op.logicalClock, updatedAt, valueJson: canonicalJsonValue(value) }
     const convertedValueJson = convertedValue(op, fieldId, value)
-    if (convertedValueJson === undefined || !state.hasConvertedField(row, convertedValueJson)) {
+    if (convertedValueJson === undefined || !state.fields.hasConversion(row, convertedValueJson)) {
       yield row
       continue
     }

@@ -88,7 +88,7 @@ export class DesktopArticleMutations {
     blobs.markReadyVerified(hash, totalBytes)
     blobs.replaceOwnerReference(syncSpaceId, 'ARTICLE_STATE', 'article', syncId, generation, reference.referenceKind, hash)
     const field = SYNC_ARTICLE_FULL_CONTENT_FIELD
-    const previous = state.findFieldVersion(syncSpaceId, 'article', syncId, field)
+    const previous = state.fields.find({ syncSpaceId, entityType: 'article', entitySyncId: syncId, fieldId: field })
     if (previous?.entityGeneration === generation && previous.valueJson === JSON.stringify(hash)) return
     writer.publish('ARTICLE_STATE', [{ mapping, kind: 'FIELD_SET', field, value: hash, blobRefs: [reference] }])
   }
