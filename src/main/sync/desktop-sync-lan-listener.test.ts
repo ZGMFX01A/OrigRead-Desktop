@@ -22,6 +22,15 @@ import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { computeActiveGrant } from './sync-runtime-repository'
 import { pairingCancelPayload, pairingConfirmPayload, pairingConfirmResponsePayload, verifyWithSpkiKey } from './sync-pairing'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
+import { SyncHttpEndpointSession } from './sync-http-session'
+import { SyncApplyCoordinator } from './sync-apply-coordinator'
+import { DesktopOperationBuilder } from './sync-operation-builder'
+import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
+import { toSyncOperationEnvelope } from '../../shared/sync-protocol'
+import { makeAuth } from './server/server-auth-fixture'
+import { SyncLocalLanePolicy } from './sync-local-lane-policy'
+import { LAN_BATCH_SIZE } from './lan-operation-receiver'
+import { operationSigningDigest, operationSigningMaterial } from './sync-operation-canonicalizer'
 
 // 每台设备使用独立 SQLite、见证和真实监听器，授权初始状态与激活后的设备一致。
 const createOwner = (deviceId: string, spaceId: string, databasePath: string) => {
@@ -64,9 +73,10 @@ const createOwner = (deviceId: string, spaceId: string, databasePath: string) =>
   const pairing: DesktopPairingCoordinator = createDesktopPairing({
     runtime, state, keys, authLedger, signer, accountId: () => accounts.currentId(), listenerPort: () => listener.tlsPort
   })
-  const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, {} as any, pairing, undefined, { port: 0, host: '127.0.0.1' })
+  const apply = new SyncApplyCoordinator(runtime, state)
+  const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, apply, pairing, undefined, { port: 0, host: '127.0.0.1' })
   accounts.onCurrentChanged(() => pairing.invalidate())
-  return { accounts, runtimeCoordinator, database, runtime, state, keys, pairing, listener, signer, authLedger }
+  return { accounts, runtimeCoordinator, database, runtime, state, keys, pairing, listener, signer, authLedger, witness }
 }
 
 type PairingDevice = ReturnType<typeof createOwner>
@@ -179,7 +189,125 @@ function revokeInSpace(owner: PairingDevice, space: string): void {
   })])
 }
 
+/** 用 A 的正式 Outbox、作者密钥及真实序号生成历史，再按场景选择 B 实际收到的部分。 */
+function relayHistory(source: PairingDevice, count: number) {
+  const { runtime, witness, signer } = source
+  const context = source.runtimeCoordinator.markActive(1)
+  const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
+  return runtime.writeTransaction(() => {
+    for (let i = 0; i < count; i++) {
+      allocator.allocate(context, 'ARTICLE_STATE', { entityType: 'article', entitySyncId: String(i),
+        mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}' })
+    }
+    new DesktopOperationBuilder(runtime).buildPending(context.syncSpaceId, count)
+    signer.signPending(context.syncSpaceId, count)
+    return runtime.listSignedOperations(context.syncSpaceId, count)
+  })
+}
+
+/** A 签出第三台设备 C 的授权；A 和 C 各自用独立密钥和固定 TLS 身份访问 B。 */
+async function withRelay(pair: Pair, run: (sessions: { sender: SyncHttpEndpointSession; reader: SyncHttpEndpointSession }) => Promise<void>) {
+  await pairTwoDevices(pair)
+  const { owner, initiator } = pair
+  const syncSpaceId = 'space-target'
+  const readerKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+  const targetDeviceId = 'desktop-reader'
+  const head = owner.runtime.listAuthObjects(syncSpaceId).at(-1)!
+  const grant = makeAuth(owner.keys, { syncSpaceId, objectType: 'MEMBER_GRANT', targetDeviceId,
+    authEpoch: head.authEpoch, authSequence: head.authSequence! + 1, authorDeviceId: head.ownerDeviceId,
+    ownerDeviceId: head.ownerDeviceId, payload: { publicKeySpkiBase64: readerKeys.publicKeySpkiBase64(targetDeviceId) } })
+  owner.authLedger.append(syncSpaceId, [grant])
+  const connect = (keys: DesktopSyncDeviceSigningKeyStore, deviceId: string) => new SyncHttpEndpointSession({
+    syncSpaceId, deviceId, signer: material => keys.signBase64(deviceId, material),
+    baseUrl: `https://127.0.0.1:${initiator.listener.tlsPort}`,
+    peerPublicKeySpkiBase64: initiator.keys.publicKeySpkiBase64('desktop-joining')
+  })
+  const sender = connect(owner.keys, head.ownerDeviceId)
+  const reader = connect(readerKeys, targetDeviceId)
+  try {
+    await sender.pushAuthObjects([grant])
+    await run({ sender, reader })
+  } finally {
+    await Promise.all([sender.close(), reader.close()])
+  }
+}
+
 describe('Desktop R11 LAN Sync & Pairing', () => {
+  it('B 只有 A 的快照与尾巴时，向 C 提示恢复基线，并保持 ACK 和持有前缀独立', () =>
+    withDevices(pair => withRelay(pair, async ({ sender, reader }) => {
+      const { state, runtime } = pair.initiator
+      const history = relayHistory(pair.owner, 13)
+      const tail = history[10]!
+      const { syncSpaceId, replicationLaneId, actorIncarnationId } = tail
+      const range = { replicationLaneId, actorIncarnationId, fromSequence: 1, toSequence: 11 }
+      const snapshot = { ARTICLE_STATE: { [actorIncarnationId]: 10 } }
+      state.rebaseSnapshotCoverage(syncSpaceId, snapshot)
+      const before = await reader.getRemoteStateVector()
+      expect(before.coverage.snapshot).toEqual(snapshot)
+      expect(before.coverage.retained).toEqual({})
+      await expect(reader.requestOperations([range])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
+      const ack = await sender.pushOperations([toSyncOperationEnvelope(tail), toSyncOperationEnvelope(history[12]!)])
+      expect(ack.acceptedOperationIds).toHaveLength(2)
+      expect(ack.coverage.retained).toEqual({})
+      expect((await reader.getRemoteStateVector()).coverage.retained).toEqual({ ARTICLE_STATE: { [actorIncarnationId]: 11 } })
+      await expect(reader.requestOperations([range])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
+      const page = await reader.requestOperations([{ ...range, fromSequence: 11 }])
+      expect(page.operations).toEqual([toSyncOperationEnvelope(tail)])
+      expect(page.coverage.retained).toEqual({})
+      expect(state.getCoverage(syncSpaceId).retained).toEqual({})
+      expect((await reader.requestOperations([{ ...range, fromSequence: 12, toSequence: 12 }])).operations).toEqual([])
+      const ackPrefix = await sender.pushOperations([toSyncOperationEnvelope(history[0]!), toSyncOperationEnvelope(history[2]!)])
+      expect(ackPrefix.coverage.retained).toEqual({ ARTICLE_STATE: { [actorIncarnationId]: 1 } })
+      await expect(reader.requestOperations([range])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
+      state.markRejected(tail.operationId, 'AUTH_REVOKED', null)
+      expect((await reader.getRemoteStateVector()).coverage.retained).toEqual(ackPrefix.coverage.retained)
+      expect((await reader.requestOperations([{ ...range, fromSequence: 11 }])).operations).toEqual([])
+      expect(runtime.listAuthObjects(syncSpaceId).map(row => row.objectType)).not.toContain('AUTH_STABILITY_CHECKPOINT')
+    })))
+
+  it('分页按剩余条数判定 GC 缺口，暂停域、未签名和冲突隔离历史不可转发', () =>
+    withDevices(pair => withRelay(pair, async ({ sender, reader }) => {
+      const { state, runtime } = pair.initiator
+      const history = relayHistory(pair.owner, LAN_BATCH_SIZE + 2)
+      const first = history[0]!
+      const { syncSpaceId, replicationLaneId, actorIncarnationId } = first
+      const range = { replicationLaneId, actorIncarnationId, fromSequence: 1, toSequence: LAN_BATCH_SIZE - 1 }
+      const last = { ...range, fromSequence: LAN_BATCH_SIZE, toSequence: LAN_BATCH_SIZE + 1 }
+      const ack = await sender.pushOperations([toSyncOperationEnvelope(first)])
+      expect(ack.coverage.received).toEqual({ ARTICLE_STATE: { [actorIncarnationId]: 1 } })
+      runtime.writeTransaction(() => {
+        for (const row of history.slice(1, LAN_BATCH_SIZE)) runtime.insertOperationIgnore(row)
+        runtime.insertOperationIgnore({ ...history.at(-1)!, authorSignature: null, buildStatus: 'AWAITING_SIGNATURE' })
+        state.upsertCoverage(syncSpaceId, replicationLaneId, actorIncarnationId, { stableGcPrefix: last.toSequence })
+      })
+      expect((await reader.requestOperations([range, last])).operations).toHaveLength(LAN_BATCH_SIZE)
+      await expect(reader.requestOperations([{ ...range, fromSequence: 2 }, last])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
+      const unsigned = { ...range, fromSequence: last.toSequence + 1, toSequence: last.toSequence + 1 }
+      expect((await reader.requestOperations([unsigned])).operations).toEqual([])
+      expect((await reader.getRemoteStateVector()).coverage.retained).toEqual(ack.coverage.retained)
+      const policy = new SyncLocalLanePolicy(runtime.databaseHandle())
+      policy.set(syncSpaceId, replicationLaneId, 'PAUSED')
+      expect((await reader.requestOperations([range, last])).operations).toEqual([])
+      const paused = await reader.getRemoteStateVector()
+      expect(paused.coverage.stableGc).toEqual({})
+      expect(paused.coverage.received).toEqual(ack.coverage.received)
+      policy.set(syncSpaceId, replicationLaneId, 'ENABLED')
+      const conflict = { ...first, entitySyncId: 'other' }
+      const signed = { ...conflict, signingDigest: operationSigningDigest(conflict),
+        authorSignature: pair.owner.keys.signBase64(first.authorDeviceId, operationSigningMaterial(conflict)) }
+      const receipt = await sender.pushOperations([toSyncOperationEnvelope(signed)])
+      expect(receipt.rejected[0]?.code).toBe('DOT_COLLISION')
+      expect((await reader.requestOperations([range, last])).operations).toEqual([])
+      const isolated = await reader.getRemoteStateVector()
+      expect(isolated.coverage.stableGc).toEqual({})
+      expect(isolated.coverage.retained).toEqual({})
+      expect(isolated.coverage.received).toEqual(ack.coverage.received)
+      expect(runtime.getSignedCoverage(syncSpaceId, ack.coverage.retained)).toEqual(ack.coverage.retained)
+      expect(runtime.getSignedCoverage(syncSpaceId).ARTICLE_STATE?.[actorIncarnationId]).toBe(LAN_BATCH_SIZE)
+      const next = pair.owner.runtime.listPushableOperations(syncSpaceId, isolated.coverage.received, 1)
+      expect(next[0]?.sequence).toBe(2)
+    })))
+
   it('keeps legacy and scoped LAN endpoints, history and cursors independent after reopening', () =>
     withDevices(async pair => {
       const { initiator, owner } = pair

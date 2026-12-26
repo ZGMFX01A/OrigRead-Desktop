@@ -10,7 +10,17 @@ import type {
   SyncSnapshotShardRecord,
   SyncSpaceLifecycleState
 } from '../../shared/sync-runtime'
-import type { SyncAuthProtocolObject, SyncCoverage } from '../../shared/sync-protocol'
+import { cloneSyncCoverage, type SyncAuthProtocolObject, type SyncCoverage, type SyncRange } from '../../shared/sync-protocol'
+
+/** 稳定证明、LAN 公告和取页共用日志条件，基线分别由授权账本和传输层提供。 */
+const SIGNED_LOG = `FROM sync_operation_log log
+  WHERE log.sync_space_id=? AND log.build_status='SIGNED' AND log.replication_lane_id=? AND log.actor_incarnation_id=?
+    AND log.author_signature IS NOT NULL AND log.author_signature<>''
+    AND NOT EXISTS (SELECT 1 FROM sync_inbox_operation inbox WHERE inbox.operation_id=log.operation_id AND inbox.state='REJECTED')`
+
+/** 撤销补签只能使用目标成员实际入站的日志，不能仅凭签名表有同一个 Dot。 */
+const INBOUND_AUTHOR = `AND log.author_device_id=? AND EXISTS (
+  SELECT 1 FROM sync_inbox_operation inbox WHERE inbox.operation_id=log.operation_id)`
 
 export interface SyncLocalSpaceBindingRecord {
   localAccountId: number
@@ -873,42 +883,51 @@ export class SyncRuntimeRepository {
     for (const row of rows) yield JSON.parse(String(row.auth_object_json)) as SyncAuthProtocolObject
   }
 
-  listRelayRange(
-    syncSpaceId: string,
-    actorIncarnationId: string,
-    replicationLaneId: string,
-    fromSequence: number,
-    toSequence: number,
-    limit = 500
-  ): SyncOperationRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_operation_log
-      WHERE sync_space_id=? AND actor_incarnation_id=? AND replication_lane_id=?
-        AND sequence >= ? AND sequence <= ?
-        AND NOT EXISTS (SELECT 1 FROM sync_inbox_operation inbox WHERE inbox.operation_id=sync_operation_log.operation_id AND inbox.state='REJECTED')
-      ORDER BY sequence ASC
-      LIMIT ?
-    `).all(syncSpaceId, actorIncarnationId, replicationLaneId, fromSequence, toSequence, limit) as unknown as Array<Record<string, unknown>>
+  /** 同一空间按 actor 隔离所有域；LAN 读取每次请求只取一次名单。 */
+  isolatedActors(space: string): ReadonlySet<string> {
+    const rows = this.database.prepare('SELECT actor_incarnation_id FROM sync_actor_isolation WHERE sync_space_id=?').all(space)
+    return new Set(rows.map(row => String(row.actor_incarnation_id)))
+  }
+
+  /** 由调用方确定允许使用的起点，沿作者和域的签名索引读轻列，遇到首个缺口即停。 */
+  signedTail(space: string, scope: { lane: string; actor: string; baseline: number; receivedFrom?: string }): number {
+    const inbound = scope.receivedFrom === undefined ? [] : [scope.receivedFrom]
+    const rows = this.database.prepare(`SELECT log.sequence ${SIGNED_LOG} AND log.sequence>?
+      ${inbound.length ? INBOUND_AUTHOR : ''} ORDER BY log.sequence`)
+      .iterate(space, scope.lane, scope.actor, scope.baseline, ...inbound)
+    let last = scope.baseline
+    for (const row of rows) {
+      if (row.sequence !== last + 1) break
+      last++
+    }
+    return last
+  }
+
+  /** 已通过 LAN 策略和 actor 隔离检查后，只解码本页需要的签名日志。 */
+  listRelayRange(space: string, range: SyncRange, limit: number): SyncOperationRecord[] {
+    const rows = this.database.prepare(`SELECT log.* ${SIGNED_LOG}
+      AND log.sequence BETWEEN ? AND ? ORDER BY log.sequence LIMIT ?`)
+      .all(space, range.replicationLaneId, range.actorIncarnationId, range.fromSequence, range.toSequence, limit)
     return rows.map(toOperation)
   }
 
-  /** 计算本地已签名的所有操作的连续序列号覆盖度 */
-  getSignedCoverage(syncSpaceId: string): SyncCoverage {
-    const rows = this.database.prepare(`
-      SELECT replication_lane_id, actor_incarnation_id, sequence
-      FROM sync_operation_log
-      WHERE sync_space_id=? AND build_status='SIGNED'
-        AND NOT EXISTS (SELECT 1 FROM sync_inbox_operation i WHERE i.operation_id=sync_operation_log.operation_id AND i.state='REJECTED')
-      ORDER BY replication_lane_id, actor_incarnation_id, sequence ASC
-    `).all(syncSpaceId) as unknown as Array<{ replication_lane_id: string; actor_incarnation_id: string; sequence: number }>
-
-    const result: SyncCoverage = {}
+  /** 默认从零计算本地签名知识；只有授权签发方可以传入已验证的连续下限。 */
+  getSignedCoverage(syncSpaceId: string, initial?: SyncCoverage): SyncCoverage {
+    const result = cloneSyncCoverage(initial ?? {})
+    // 签发授权不得延长隔离作者的历史；本机查缺仍须记得已知日志，避免重复拉回冲突。
+    const isolated = initial === undefined ? undefined : this.isolatedActors(syncSpaceId)
+    // 按覆盖索引枚举域和作者，已证明的历史不再逐条回表检查正文或收件状态。
+    const rows = this.database.prepare(`SELECT DISTINCT replication_lane_id,actor_incarnation_id
+      FROM sync_operation_log WHERE sync_space_id=? AND build_status='SIGNED'`).iterate(syncSpaceId)
     for (const row of rows) {
-      result[row.replication_lane_id] ??= {}
-      const current = result[row.replication_lane_id]![row.actor_incarnation_id] ?? 0
-      if (row.sequence === current + 1) {
-        result[row.replication_lane_id]![row.actor_incarnation_id] = row.sequence
-      }
+      const lane = String(row.replication_lane_id)
+      const actor = String(row.actor_incarnation_id)
+      if (isolated?.has(actor)) continue
+      const baseline = result[lane]?.[actor] ?? 0
+      const end = this.signedTail(syncSpaceId, { lane, actor, baseline })
+      if (end === baseline) continue
+      result[lane] ??= {}
+      result[lane]![actor] = end
     }
     return result
   }

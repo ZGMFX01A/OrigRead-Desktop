@@ -1,4 +1,5 @@
 import { receiveLanOperations, LAN_BATCH_SIZE } from './lan-operation-receiver'
+import { readLanRelay } from './lan-operation-relay'
 import type { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { parseSyncJson } from './sync-strict-json'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -22,7 +23,7 @@ import type {
 import type { SyncReplicationLane } from '../../shared/sync-runtime'
 import type { SyncBlobUploadReservation } from '../../shared/sync-protocol'
 import { requireBlobReservation, saveBlobReservation } from './sync-blob-upload-reservation'
-import { toSyncOperationEnvelope, SYNC_COMPATIBILITY_VERSION } from '../../shared/sync-protocol'
+import { SYNC_COMPATIBILITY_VERSION } from '../../shared/sync-protocol'
 import { SYNC_COMPATIBILITY_HEADER, requireSyncCompatibility, requireSyncCompatibilityHeader } from './sync-compatibility'
 import { canonicalSigningMaterial } from './sync-http-auth'
 import { SyncLocalLanePolicy } from './sync-local-lane-policy'
@@ -423,55 +424,18 @@ export class DesktopSyncLanListener {
         })
       }
 
-      // State 状态向量（修复 B15, C16：读取本地真实 Lane 策略，过滤 PAUSED 与 LOCAL_PURGE）
-      if (segments[3] === 'state' && request.method === 'GET') {
-        const coverage = this.state.getCoverage(syncSpaceId)
-        const localPolicy = new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId)
-        const policyByLane: Record<string, string> = {
-          CORE_META: 'ENABLED',
-          AUTH: 'ENABLED',
-          LIBRARY: 'ENABLED',
-          ARTICLE_STATE: 'ENABLED',
-          CONFIG: 'ENABLED',
-          AI_HISTORY: 'ENABLED',
-          ...localPolicy
-        }
-        return this.sendJson(response, 200, {
-          coverage,
-          policyByLane
+      // 拉取公告与实际取页共用可见性，不能把仅用于转发的可取上限写入接收回执。
+      if (request.method === 'GET' && (segments[3] === 'state' || segments[3] === 'operations')) {
+        const result = readLanRelay(this.runtime, this.state, {
+          space: syncSpaceId, policy: new SyncLocalLanePolicy(this.runtime.databaseHandle()),
+          ranges: segments[3] === 'operations' ? parseRanges(url.searchParams.get('ranges')) : undefined
         })
+        return this.sendJson(response, result.status, result.body)
       }
 
-      // Operations 拉取与推送（修复 B15, B16, C08, C16, B37）
+      // 接收操作使用原始持有前缀生成回执。
       if (segments[3] === 'operations') {
         const localPolicy = new SyncLocalLanePolicy(this.runtime.databaseHandle()).read(syncSpaceId)
-        if (request.method === 'GET') {
-          const ranges = parseRanges(url.searchParams.get('ranges'))
-          const operations: Record<string, SyncOperationEnvelope> = {}
-          for (const range of ranges) {
-            // 策略过滤（B15, C16）：被 PAUSED, LOCAL_PURGE 或 UNSUPPORTED 的 lane 跳过
-            const p = localPolicy[range.replicationLaneId]
-            if (p === 'PAUSED' || p === 'LOCAL_PURGE' || p === 'UNSUPPORTED') {
-              continue
-            }
-            const rows = this.runtime.listRelayRange(
-              syncSpaceId,
-              range.actorIncarnationId,
-              range.replicationLaneId,
-              range.fromSequence,
-              range.toSequence,
-              LAN_BATCH_SIZE - Object.keys(operations).length
-            )
-            for (const row of rows) {
-              operations[row.operationId] = toSyncOperationEnvelope(row)
-            }
-            if (Object.keys(operations).length >= LAN_BATCH_SIZE) break
-          }
-          return this.sendJson(response, 200, {
-            operations: Object.values(operations),
-            coverage: this.state.getCoverage(syncSpaceId)
-          })
-        }
         if (request.method === 'POST') {
           const body = parseJson(bodyBuffer) as { operations?: SyncOperationEnvelope[] }
           if (!Array.isArray(body.operations)) {

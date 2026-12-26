@@ -53,13 +53,9 @@ export class DesktopAuthLedgerService {
       const device = this.runtime.findDeviceIdentity()
       if (!head || !device || head.ownerDeviceId !== device.deviceId) return null
       const previous = latestStabilityCoverage(history)
-      // Retained coverage excludes terminally rejected input; local signed rows are already durable.
-      const accepted = mergeSyncCoverage(
-        previous,
-        this.state.getCoverage(space).retained,
-        this.runtime.getSignedCoverage(space),
-        verifiedExternalCoverage ?? {}
-      )
+      // 先合并已证明的下限，再检查它之后的连续签名日志；本机安装的普通快照不构成授权。
+      const initial = mergeSyncCoverage(previous, this.state.getCoverage(space).retained, verifiedExternalCoverage ?? {})
+      const accepted = this.runtime.getSignedCoverage(space, initial)
       if (canonicalJson(JSON.stringify(accepted)) === canonicalJson(JSON.stringify(previous)) &&
         acceptedSnapshotBundleId == null) return null
       const object = signNext(head, signer, {
@@ -84,9 +80,9 @@ export class DesktopAuthLedgerService {
       if (!head || head.ownerDeviceId !== device.deviceId) {
         throw new Error('Only the current OWNER device may revoke member authorization')
       }
-      // 收件事务可能先于 ACK 和常规检查点提交。这里只确认保留前缀，不扩展到其他签名日志。
-      const cutoff = this.state.getCoverage(space).retained
       const previous = latestStabilityCoverage(history)
+      const target = { space, deviceId: targetDeviceId }
+      const cutoff = revokeCutoff(this.runtime, target, { retained: this.state.getCoverage(space).retained, previous })
       const proof = coverageDominates(previous, cutoff) ? null : signNext(head, signer, {
         objectType: 'AUTH_STABILITY_CHECKPOINT',
         payloadJson: JSON.stringify({ acceptedPrefixByActorLane: mergeSyncCoverage(previous, cutoff) })
@@ -180,8 +176,9 @@ export class DesktopAuthLedgerService {
           const affected = this.state.listAppliedProvisionalInbox(space).map((row) => this.runtime.findOperation(row.operationId))
             .filter((op) => op && op.authorDeviceId === object.targetDeviceId && op.sequence >
               (object.revokeCutoffByActorLane?.[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))
-          const checkpointStable = latestStabilityCoverage(history)
-          if (!coverageDominates(object.revokeCutoffByActorLane ?? {}, checkpointStableForDevice(this.runtime, this.state, space, object.targetDeviceId, checkpointStable))) {
+          const target = { space, deviceId: object.targetDeviceId }
+          const checkpointStable = checkpointStableForDevice(this.runtime, target, latestStabilityCoverage(history))
+          if (!coverageDominates(object.revokeCutoffByActorLane ?? {}, checkpointStable)) {
             throw new Error('AUTH_FAILED: revoke crosses AuthStabilityCheckpoint')
           }
           const stable = this.state.getCoverage(space).stableGc
@@ -254,19 +251,32 @@ function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverag
   return proof ? checkpointCoverage(proof) : {}
 }
 
-function checkpointStableForDevice(
-  runtime: SyncRuntimeRepository,
-  state: SyncStateRepository,
-  space: string,
-  deviceId: string,
-  stable: SyncCoverage
-): SyncCoverage {
+interface RevokeTarget { space: string; deviceId: string }
+
+/** 签发和验收撤销使用同一真实作者归属，不能从快照或任意检查点的 actor 名称猜测设备。 */
+function checkpointStableForDevice(runtime: SyncRuntimeRepository, target: RevokeTarget, stable: SyncCoverage): SyncCoverage {
   const result: SyncCoverage = {}
   for (const [lane, actors] of Object.entries(stable)) {
     for (const [actor, prefix] of Object.entries(actors)) {
-      if (!runtime.actorBelongsTo(space, actor, deviceId)) continue
+      if (!runtime.actorBelongsTo(target.space, actor, target.deviceId)) continue
       result[lane] ??= {}
       result[lane]![actor] = prefix
+    }
+  }
+  return result
+}
+
+/** 保持原有全部 retained；仅对撤销目标补足已签名下限及 ACK 中断前实际入站的连续尾巴。 */
+function revokeCutoff(runtime: SyncRuntimeRepository, target: RevokeTarget,
+  known: { retained: SyncCoverage; previous: SyncCoverage }): SyncCoverage {
+  const stable = checkpointStableForDevice(runtime, target, known.previous)
+  const result = mergeSyncCoverage(known.retained, stable)
+  const isolated = runtime.isolatedActors(target.space)
+  for (const [lane, actors] of Object.entries(stable)) {
+    for (const actor of Object.keys(actors)) {
+      if (isolated.has(actor)) continue
+      const baseline = result[lane]![actor]!
+      result[lane]![actor] = runtime.signedTail(target.space, { lane, actor, baseline, receivedFrom: target.deviceId })
     }
   }
   return result

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { SyncCoverage } from '../../shared/sync-protocol'
 import { AccountRepository } from '../accounts/account-repository'
 import { applyMigrations } from '../database/migrations'
 import { ArticleFilterRepository } from '../filter/article-filter-repository'
@@ -153,6 +154,111 @@ it('拒绝签名有效但前缀非法的检查点，保留原账本和收件箱�
     expect(() => ledger.append('space', [invalid])).toThrow(/Invalid Sync coverage prefix/)
     expect(runtime.listAuthObjects('space').at(-1)).toEqual(proof)
     expect(state.findInbox(second!.operationId)?.authorizationState).toBe('PROVISIONAL_AUTHORIZED')
+  } finally {
+    await Promise.all([owner.service.close(), member.service.close()])
+    owner.database.close()
+    member.database.close()
+  }
+})
+
+/** 真实作者连续分配并签名，不在 OWNER 的数据库中伪造成员历史。 */
+function signedChanges(client: ReturnType<typeof fixture>, count: number) {
+  for (let index = 0; index < count; index++) allocateMemberChange(client)
+  new DesktopOperationBuilder(client.runtime).buildPending('space')
+  client.signer.signPending('space')
+  const author = client.runtime.findDeviceIdentity()!.deviceId
+  return client.runtime.listSignedOperations('space').filter(row => row.authorDeviceId === author)
+}
+
+/** 以正式 OWNER 身份签出历史检查点，恢复时由账本入口校验签名与前序关系。 */
+function restoreCheckpoint(owner: ReturnType<typeof fixture>, coverage: SyncCoverage) {
+  const { runtime, state, apply, keys } = owner
+  const head = runtime.listAuthObjects('space').at(-1)!
+  new DesktopAuthLedgerService(runtime, state, apply).append('space', [makeAuth(keys, {
+    syncSpaceId: 'space', authEpoch: head.authEpoch, authSequence: head.authSequence! + 1,
+    authorDeviceId: head.ownerDeviceId, ownerDeviceId: head.ownerDeviceId,
+    objectType: 'AUTH_STABILITY_CHECKPOINT', payload: { acceptedPrefixByActorLane: coverage }
+  })])
+}
+
+/** OWNER 恢复了 A 的快照和已有签名账本，只接收 A 的 11、13，故不能跨过缺失的 12。 */
+function restoredOwner(owner: ReturnType<typeof fixture>, member: ReturnType<typeof fixture>, checkpoint: boolean) {
+  const { targetDeviceId } = pairedClients(owner, member)
+  const actor = signedChanges(member, 10)[0]!.actorIncarnationId
+  const snapshot = member.runtime.getSignedCoverage('space')
+  const { runtime, state, apply, signer } = owner
+  const ledger = new DesktopAuthLedgerService(runtime, state, apply)
+  if (checkpoint) restoreCheckpoint(owner, snapshot)
+  state.rebaseSnapshotCoverage('space', snapshot)
+  const history = signedChanges(member, 3)
+  const tail = history[10]!
+  const receive = (records: typeof history) => apply.ingest(records.map(row => operationEnvelopeFromRecord(row)),
+    { resolvePeerKey: state.findPeer.bind(state) })
+  expect(receive([tail, history[12]!]).acceptedOperationIds).toHaveLength(2)
+  expect(state.getCoverage('space').retained).toEqual({})
+  return { targetDeviceId, actor, ledger, signer, tail, receive, snapshot }
+}
+
+it.each([true, false])('只有已验签检查点能将快照后的实收尾巴纳入常规稳定证明，已有证明：%s', async checkpoint => {
+  const owner = fixture(true)
+  const member = fixture(true)
+  try {
+    const { actor, ledger, signer, snapshot } = restoredOwner(owner, member, checkpoint)
+    const proof = ledger.issueStabilityCheckpoint('space', signer)
+    if (!checkpoint) expect(proof).toBeNull()
+    else expect(JSON.parse(proof!.payloadJson).acceptedPrefixByActorLane).toEqual({ ARTICLE_STATE: { [actor]: 11 } })
+    expect(owner.runtime.getSignedCoverage('space').ARTICLE_STATE?.[actor]).toBeUndefined()
+    expect(snapshot).toEqual({ ARTICLE_STATE: { [actor]: 10 } })
+    expect(owner.state.getCoverage('space').retained).toEqual({})
+  } finally {
+    await Promise.all([owner.service.close(), member.service.close()])
+    owner.database.close()
+    member.database.close()
+  }
+})
+
+it('撤销不借用非目标的已有证明，也不把只有签名没有收件记录的日志算作入站', async () => {
+  const owner = fixture(true)
+  const member = fixture(true)
+  try {
+    const { targetDeviceId } = pairedClients(owner, member)
+    const tail = signedChanges(member, 11).at(-1)!
+    const other = signedChanges(owner, 1)[0]!
+    const stable = { ARTICLE_STATE: { [tail.actorIncarnationId]: 10 } }
+    restoreCheckpoint(owner, { ARTICLE_STATE: { ...stable.ARTICLE_STATE, [other.actorIncarnationId]: 1 } })
+    owner.state.rebaseSnapshotCoverage('space', stable)
+    owner.runtime.insertOperationIgnore(tail)
+    expect(owner.state.findInbox(tail.operationId)).toBeNull()
+    const before = owner.runtime.listAuthObjects('space')
+    await owner.service.revokeTrustedDevice(targetDeviceId)
+    const after = owner.runtime.listAuthObjects('space')
+    expect(after).toHaveLength(before.length + 1)
+    expect(after.at(-1)?.revokeCutoffByActorLane).toEqual(stable)
+  } finally {
+    await Promise.all([owner.service.close(), member.service.close()])
+    owner.database.close()
+    member.database.close()
+  }
+})
+
+it.each([true, false])('撤销保持原 retained，按目标签名检查点补实收尾巴，尾巴已拒绝：%s', async rejected => {
+  const owner = fixture(true)
+  const member = fixture(true)
+  try {
+    const { actor, targetDeviceId, tail, receive } = restoredOwner(owner, member, true)
+    if (rejected) owner.state.markRejected(tail.operationId, 'AUTH_REVOKED', null)
+    // 非目标只有第 1 条实际入站，第 2 条虽已在本机签名也不得借撤销扩张。
+    const [local] = signedChanges(owner, 2)
+    receive([local!])
+    const retained = { ARTICLE_STATE: { [local!.actorIncarnationId]: 1 } }
+    expect(owner.state.getCoverage('space').retained).toEqual(retained)
+    await checkRevokeRollback(owner, targetDeviceId)
+    await owner.service.revokeTrustedDevice(targetDeviceId)
+    const history = owner.runtime.listAuthObjects('space')
+    const expected = { ARTICLE_STATE: { ...retained.ARTICLE_STATE, [actor]: rejected ? 10 : 11 } }
+    expect(history.at(-1)?.revokeCutoffByActorLane).toEqual(expected)
+    expect(JSON.parse(history.at(-2)!.payloadJson).acceptedPrefixByActorLane).toEqual(expected)
+    expect(owner.state.getCoverage('space').retained).toEqual(retained)
   } finally {
     await Promise.all([owner.service.close(), member.service.close()])
     owner.database.close()
