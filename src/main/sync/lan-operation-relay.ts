@@ -4,9 +4,13 @@ import {
 } from '../../shared/sync-protocol'
 import { SYNC_REPLICATION_LANES, type SyncOperationRecord } from '../../shared/sync-runtime'
 import { LAN_BATCH_SIZE } from './lan-operation-receiver'
+import { CONFIG_TYPES, requireExportableOperation } from './sync-config-export'
 import type { SyncLocalLanePolicy } from './sync-local-lane-policy'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncStateRepository } from './sync-state-repository'
+
+/** 公告与实际取页检查同一组来源配置，不能对带签名的历史日志删字段后继续转发。 */
+const RELAY_INSPECTION = { types: [...CONFIG_TYPES], check: requireExportableOperation }
 
 interface RelayRequest {
   space: string
@@ -38,7 +42,7 @@ function advertisedCoverage(runtime: SyncRuntimeRepository, view: RelayView): Sy
   const tails: SyncCoverage = {}
   for (const [lane, actors] of Object.entries(view.baseline)) {
     for (const [actor, baseline] of Object.entries(actors)) {
-      const end = runtime.signedTail(view.space, { lane, actor, baseline })
+      const end = runtime.signedTail(view.space, { lane, actor, baseline }, RELAY_INSPECTION)
       if (end === baseline) continue
       tails[lane] ??= {}
       tails[lane]![actor] = end
@@ -67,6 +71,8 @@ function operationPage(runtime: SyncRuntimeRepository, view: RelayView, ranges: 
     for (const row of rows) operations.set(row.operationId, toSyncOperationEnvelope(row))
     if (operations.size === LAN_BATCH_SIZE) break
   }
+  // 整页优先报告基线缺口；确认可交付后再统一检查，受限配置不能无声丢失或部分发送。
+  for (const record of operations.values()) requireExportableOperation(record)
   return { status: 200, body: { operations: [...operations.values()], coverage: view.coverage } }
 }
 

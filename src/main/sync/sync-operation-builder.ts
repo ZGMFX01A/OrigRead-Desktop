@@ -3,7 +3,7 @@ import { canonicalJson, operationId, operationSigningDigest, sha256Hex } from '.
 import { syncPayloadBlobRefs } from './sync-blob-payload'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncRuntimeRepository, type SyncActorRecord } from './sync-runtime-repository'
-import { requireExportableConfig } from './sync-config-export'
+import { requireExportableOperation } from './sync-config-export'
 
 /** 未协商批量时，沿用本地尾日志的单次构建规模。 */
 const DEFAULT_BUILD_BATCH = 100
@@ -60,7 +60,9 @@ export class DesktopOperationBuilder {
 
   /** 签名前固定当前授权与规范化内容，每条操作只读取一次授权历史。 */
   buildOperation(outbox: SyncOutboxRecord, actor: SyncActorRecord, now: number): SyncOperationRecord {
-    requireExportableConfig(outbox.entityType, JSON.parse(outbox.payloadJson))
+    requireExportableOperation({
+      entityType: outbox.entityType, operationType: outbox.mutationType, payloadJson: outbox.payloadJson
+    })
     const grant = this.runtime.findActiveGrant(outbox.syncSpaceId, actor.deviceId)
     // Production fails closed; an explicit false is reserved for isolated protocol fixtures.
     const effectiveStrict = this.options?.strictAuth ?? true

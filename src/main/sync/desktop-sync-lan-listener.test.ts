@@ -26,11 +26,14 @@ import { SyncHttpEndpointSession } from './sync-http-session'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { DesktopOperationBuilder } from './sync-operation-builder'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
-import { toSyncOperationEnvelope } from '../../shared/sync-protocol'
+import { toSyncOperationEnvelope, type SyncRange } from '../../shared/sync-protocol'
+import type { SyncOperationRecord } from '../../shared/sync-runtime'
+import { SyncServerHttp } from './server/sync-server-http'
+import { SyncSessionCoordinator } from './sync-session-coordinator'
 import { makeAuth } from './server/server-auth-fixture'
 import { SyncLocalLanePolicy } from './sync-local-lane-policy'
 import { LAN_BATCH_SIZE } from './lan-operation-receiver'
-import { operationSigningDigest, operationSigningMaterial } from './sync-operation-canonicalizer'
+import { operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 
 // 每台设备使用独立 SQLite、见证和真实监听器，授权初始状态与激活后的设备一致。
 const createOwner = (deviceId: string, spaceId: string, databasePath: string) => {
@@ -231,6 +234,96 @@ async function withRelay(pair: Pair, run: (sessions: { sender: SyncHttpEndpointS
     await Promise.all([sender.close(), reader.close()])
   }
 }
+
+/** 用真实作者密钥生成已有版本留下的签名来源配置，不经当前已拦截凭据的 Builder。 */
+function signedFeed(source: PairingDevice, template: SyncOperationRecord, input: { operationType: 'UPSERT' | 'FIELD_SET'; url: string }) {
+  const { operationType, url } = input
+  const payloadJson = JSON.stringify(operationType === 'FIELD_SET' ? { field: 'url', value: url } : { url })
+  const row: SyncOperationRecord = { ...template, entityType: 'feed', operationType, replicationLaneId: 'LIBRARY',
+    operationId: operationId(template.syncSpaceId, template.actorIncarnationId, 'LIBRARY', template.sequence),
+    payloadJson, payloadHash: sha256Hex(payloadJson) }
+  return toSyncOperationEnvelope({ ...row, signingDigest: operationSigningDigest(row),
+    authorSignature: source.keys.signBase64(row.authorDeviceId, operationSigningMaterial(row)) })
+}
+
+/** B 主动同步同一批历史到空端点，确认在 HTTP 提交前失败，整批未写入。 */
+async function checkConfigPush(peer: PairingDevice, range: SyncRange, marker: string) {
+  const { runtime, state, signer } = peer
+  const space = 'space-target'
+  const deviceId = runtime.findDeviceIdentity()!.deviceId
+  const folder = mkdtempSync(join(tmpdir(), 'origread-config-relay-'))
+  const server = new SyncServerHttp({ databasePath: join(folder, 'server.db'), port: 0 })
+  const { port } = await server.listen()
+  const session = new SyncHttpEndpointSession({ baseUrl: `http://127.0.0.1:${port}`, syncSpaceId: space, deviceId,
+    signer: material => peer.keys.signBase64(deviceId, material) })
+  try {
+    const [root, ...others] = runtime.listAuthObjects(space)
+    server.store.initializeSpace(root!)
+    server.store.appendAuthObjects(space, others)
+    const coordinator = new SyncSessionCoordinator({ runtime, state, signer,
+      apply: new SyncApplyCoordinator(runtime, state), builder: new DesktopOperationBuilder(runtime) })
+    const result = coordinator.run(space, session, { resolvePeerKey: state.findPeer.bind(state) })
+    await expect(result).rejects.toThrow(/CREDENTIAL_REQUIRED/)
+    await expect(result).rejects.not.toThrow(marker)
+    expect(server.store.requestOperations(space, [range]).operations).toEqual([])
+  } finally {
+    await Promise.all([session.close(), server.close()])
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
+it.each(['UPSERT', 'FIELD_SET'] as const)('既有签名来源 %s 在主动推送、LAN 取页和快照连续尾部公告使用相同凭据规则', operationType =>
+  withDevices(pair => withRelay(pair, async ({ sender, reader }) => {
+    const { owner, initiator } = pair
+    const history = relayHistory(owner, 4)
+    const marker = randomUUID()
+    const safe = signedFeed(owner, history[1]!, { operationType, url: 'https://example.org/feed?sort=new' })
+    const bridge = signedFeed(owner, history[2]!, { operationType, url: 'https://example.org/feed?lang=zh' })
+    const blocked = signedFeed(owner, history[3]!, { operationType, url: `https://example.org/feed?access_token=${marker}` })
+    const { syncSpaceId, actorIncarnationId, replicationLaneId } = safe
+    const range = { actorIncarnationId, replicationLaneId, fromSequence: safe.sequence, toSequence: blocked.sequence }
+    initiator.state.rebaseSnapshotCoverage(syncSpaceId, { LIBRARY: { [actorIncarnationId]: 1 } })
+    expect((await sender.pushOperations([safe, blocked])).acceptedOperationIds).toHaveLength(2)
+    // 缺口外的受限日志不能干扰合法尾巴；带业务 query 的签名值须原样返回。
+    const state = await reader.getRemoteStateVector()
+    expect(state.coverage.retained).toEqual({ LIBRARY: { [actorIncarnationId]: safe.sequence } })
+    const page = await reader.requestOperations([{ ...range, toSequence: safe.sequence }])
+    expect(page.operations).toEqual([safe])
+    expect((await sender.pushOperations([bridge])).acceptedOperationIds).toEqual([bridge.operationId])
+    await checkConfigPush(initiator, range, marker)
+    const missing = { ...range, fromSequence: 1, toSequence: 1 }
+    await expect(reader.requestOperations([range, missing])).rejects.toThrow(/409.*BASELINE_REQUIRED/)
+    for (const request of [() => reader.requestOperations([range]), () => reader.getRemoteStateVector()]) {
+      const result = request()
+      await expect(result).rejects.toThrow(/400.*CREDENTIAL_REQUIRED/)
+      await expect(result).rejects.not.toThrow(marker)
+    }
+    expect(toSyncOperationEnvelope(initiator.runtime.findOperation(blocked.operationId)!)).toEqual(blocked)
+  })))
+
+it('构建 FIELD_SET 时保留普通 URL 查询，凭据仍留在本机待办，不写入待签日志', async () => {
+  const peer = createOwner('source', 'space-config', ':memory:')
+  const { runtime, witness, signer } = peer
+  try {
+    const context = peer.runtimeCoordinator.markActive(1)
+    const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
+    const builder = new DesktopOperationBuilder(runtime)
+    const enqueue = (payloadJson: string) => runtime.writeTransaction(() => allocator.allocate(context, 'LIBRARY', {
+      entityType: 'feed', entitySyncId: 'feed-1', mutationType: 'FIELD_SET', payloadJson
+    }))
+    const safe = enqueue(JSON.stringify({ field: 'url', value: 'https://example.org/feed?sort=new' }))
+    expect(builder.buildPending(context.syncSpaceId)).toBe(1)
+    expect(signer.signPending(context.syncSpaceId)).toBe(1)
+    expect(runtime.listSignedOperations(context.syncSpaceId)[0]?.payloadJson).toBe(safe.payloadJson)
+    const blocked = enqueue(JSON.stringify({ field: 'url', value: `https://example.org/feed?access_token=${randomUUID()}` }))
+    expect(() => builder.buildPending(context.syncSpaceId)).toThrow(/CREDENTIAL_REQUIRED: url/)
+    expect(runtime.listPendingOutbox(context.syncSpaceId)).toEqual([blocked])
+    expect(runtime.listOperationsByStatus(context.syncSpaceId, 'AWAITING_SIGNATURE')).toEqual([])
+  } finally {
+    await peer.pairing.stop()
+    peer.database.close()
+  }
+})
 
 describe('Desktop R11 LAN Sync & Pairing', () => {
   it('B 只有 A 的快照与尾巴时，向 C 提示恢复基线，并保持 ACK 和持有前缀独立', () =>

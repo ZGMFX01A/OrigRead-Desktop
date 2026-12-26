@@ -8,7 +8,7 @@ import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SessionAuth } from './sync-session-auth'
 import type { RoundProgress } from './sync-session-progress'
 import { laneIsEnabled, type RoundLimits, type SessionScope } from './sync-session-scope'
-import { requireExportableConfig } from './sync-config-export'
+import { requireExportableOperation } from './sync-config-export'
 
 interface PushDependencies {
   runtime: SyncRuntimeRepository
@@ -123,7 +123,7 @@ export class SessionPush {
 
   /** 配置出口验证和必需附件上传均须先于远端日志提交。 */
   private async transmit(records: SyncOperationEnvelope[]): Promise<SyncOperationBatchResult> {
-    for (const record of records) requireExportableConfig(record.entityType, JSON.parse(record.payloadJson))
+    for (const record of records) requireExportableOperation(record)
     await this.deps.upload(records)
     await this.deps.progress.stage('SYNCING_OPERATIONS')
     return this.deps.session.pushOperations(records)

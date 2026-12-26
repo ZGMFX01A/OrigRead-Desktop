@@ -25,6 +25,11 @@ const SIGNED_LOG = `FROM sync_operation_log log
 const INBOUND_AUTHOR = `AND log.author_device_id=? AND EXISTS (
   SELECT 1 FROM sync_inbox_operation inbox WHERE inbox.operation_id=log.operation_id)`
 
+interface TailInspection {
+  types: readonly string[]
+  check(record: Pick<SyncOperationRecord, 'entityType' | 'operationType' | 'payloadJson'>): void
+}
+
 export interface SyncLocalSpaceBindingRecord {
   localAccountId: number
   syncSpaceId: string
@@ -895,15 +900,23 @@ export class SyncRuntimeRepository {
     return new Set(rows.map(row => String(row.actor_incarnation_id)))
   }
 
-  /** 由调用方确定允许使用的起点，沿作者和域的签名索引读轻列，遇到首个缺口即停。 */
-  signedTail(space: string, scope: { lane: string; actor: string; baseline: number; receivedFrom?: string }): number {
+  /** 沿作者和域的签名索引读取连续尾巴。授权只取序号；LAN 仅将来源配置的载荷带回检查。 */
+  signedTail(space: string, scope: { lane: string; actor: string; baseline: number; receivedFrom?: string },
+    inspection?: TailInspection): number {
     const inbound = scope.receivedFrom === undefined ? [] : [scope.receivedFrom]
-    const rows = this.database.prepare(`SELECT log.sequence ${SIGNED_LOG} AND log.sequence>?
+    const types = inspection?.types ?? []
+    const fields = inspection ? `, log.entity_type, log.operation_type,
+      CASE WHEN log.entity_type IN (${types.map(() => '?').join(',')}) THEN log.payload_json END AS config_payload` : ''
+    const rows = this.database.prepare(`SELECT log.sequence ${fields} ${SIGNED_LOG} AND log.sequence>?
       ${inbound.length ? INBOUND_AUTHOR : ''} ORDER BY log.sequence`)
-      .iterate(space, scope.lane, scope.actor, scope.baseline, ...inbound)
+      .iterate(...types, space, scope.lane, scope.actor, scope.baseline, ...inbound)
     let last = scope.baseline
     for (const row of rows) {
       if (row.sequence !== last + 1) break
+      if (row.config_payload != null) {
+        inspection?.check({ entityType: String(row.entity_type), operationType: String(row.operation_type) as SyncOperationRecord['operationType'],
+          payloadJson: String(row.config_payload) })
+      }
       last++
     }
     return last
