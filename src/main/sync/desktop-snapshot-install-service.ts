@@ -113,6 +113,22 @@ interface SnapshotShardSource {
   readonly paged?: { manifest: SyncPagedSnapshotManifest; store: SyncPagedSnapshotStore }
 }
 
+interface SnapshotTombstone {
+  entityType: SyncEntityType
+  entitySyncId: string
+  generation?: number
+  versionToken?: string
+  deletedAt?: number
+}
+
+interface SnapshotDeleteScope {
+  localAccountId: number
+  syncSpaceId: string
+  snapshotBundleId: string
+  now: number
+  hasEntity(type: string, id: string, generation: number): boolean
+}
+
 interface SnapshotEntity { entityType: string; entitySyncId: string; generation: number; fields: Record<string, unknown> }
 
 class InMemorySnapshotShardSource implements SnapshotShardSource {
@@ -549,6 +565,8 @@ export class DesktopSnapshotInstallService {
           const value = pagedAliasProjection({ store, bundleId: manifest.snapshotBundleId, lane: input.lane, entity: record, members })
           this.materializeEntity(input.localAccountId, manifest.syncSpaceId, value as unknown as SnapshotEntity, input.now)
         } catch (error) {
+          // 本机独有的新代必须保留原恢复信号，不能向上层伪装为安装损坏。
+          if (error instanceof SyncLocalRecoverySnapshotRequiredError) throw error
           // 当前记录身份随原始错误暴露，跨库失败不能只留下无法定位的数据库约束错误。
           throw new Error('Paged entity ' + type + '/' + record.value.entitySyncId + ': ' +
             (error instanceof Error ? error.message : String(error)), { cause: error })
@@ -581,11 +599,19 @@ export class DesktopSnapshotInstallService {
   /** 删除投影逐条按反向依赖顺序恢复，实体内容不会汇总为整库删除数组。 */
   private restorePagedTombstones(input: { localAccountId: number; paged: NonNullable<SnapshotShardSource['paged']>; lane: string; now: number }): void {
     const { store, manifest } = input.paged
+    const { snapshotBundleId, syncSpaceId } = manifest
+    const scope: SnapshotDeleteScope = {
+      localAccountId: input.localAccountId, syncSpaceId, snapshotBundleId, now: input.now,
+      // 仅查已验签同一域、同一实体的精确代次，支持重启后继续处理删除页。
+      hasEntity: (entityType, entitySyncId, generation) => !store.derived.entities({
+        snapshotBundleId, lane: input.lane, entityType, entitySyncId, generation
+      }).next().done
+    }
     const types = ['alias_edge','citation_annotation_ref','conversation_article','citation_annotation','citation_ref','evidence_block',
       'context_ref','tool_call','message','conversation','article','feed','group',...Object.keys(ENTITY_TYPE_ORDER).filter(type => !['article','feed','group'].includes(type))]
     for (const type of [...new Set(types)]) {
       for (const record of store.records({ snapshotBundleId: manifest.snapshotBundleId, lane: input.lane, kind: 'TOMBSTONE', entityType: type })) {
-        this.restoreTombstones(input.localAccountId, manifest.syncSpaceId, manifest.snapshotBundleId, JSON.stringify({ deleted: [record.value] }), input.now)
+        this.restoreTombstone(scope, record.value as unknown as SnapshotTombstone)
       }
     }
   }
@@ -783,6 +809,12 @@ export class DesktopSnapshotInstallService {
           })
         }
 
+        // 非分页分片不能反复解码；仅记录本次已物化的 AI 实体代次，不能拿旧库映射证明快照包含新代。
+        const aiEntities = new Map<string, number>()
+        const deleteScope: SnapshotDeleteScope = {
+          localAccountId, syncSpaceId: bundle.syncSpaceId, snapshotBundleId: bundle.snapshotBundleId, now,
+          hasEntity: (type, id, generation) => aiEntities.get(`${type}:${id}`) === generation
+        }
         // 3. 按因果依赖顺序安装各 Shard 并恢复元数据与实例化业务实体
         for (const lane of sortedLanes) {
           if (source.paged) {
@@ -812,6 +844,7 @@ export class DesktopSnapshotInstallService {
           for (const entity of entities) {
             if (!['filter_rule', 'website_rule', 'json_rule', 'rsshub_settings', 'website_parse_preference', 'rsshub_subscription_source', 'auth_ledger'].includes(entity.entityType)) {
               this.materializeEntity(localAccountId, bundle.syncSpaceId, entity, now)
+              if (lane === 'AI_HISTORY') aiEntities.set(`${entity.entityType}:${entity.entitySyncId}`, entity.generation ?? 0)
               materializedEntities++
             }
           }
@@ -837,13 +870,7 @@ export class DesktopSnapshotInstallService {
             continue
           }
           const shard = source.load(lane)
-          this.restoreTombstones(
-            localAccountId,
-            bundle.syncSpaceId,
-            bundle.snapshotBundleId,
-            shard.deletionGenerationSummaryJson,
-            now
-          )
+          this.restoreTombstones(deleteScope, shard.deletionGenerationSummaryJson)
         }
 
         // 4. 覆盖度重基线（Rebase Coverage）（R10-09, R10-10）
@@ -2195,107 +2222,81 @@ export class DesktopSnapshotInstallService {
     }
   }
 
-  private restoreTombstones(
-    localAccountId: number,
-    syncSpaceId: string,
-    snapshotBundleId: string,
-    json: string,
-    now: number
-  ): void {
-    if (!json || !json.trim() || json.trim() === '[]') return
+  /** 只把旧分片解析失败归类为损坏；本地恢复请求、存储错误应原样传播。 */
+  private restoreTombstones(scope: SnapshotDeleteScope, json: string): void {
+    if (!json?.trim()) return
+    let parsed: { deleted?: SnapshotTombstone[] }
     try {
-      const parsed = JSON.parse(json) as {
-        deleted?: Array<{ entityType: string; entitySyncId: string; generation?: number; versionToken?: string; deletedAt?: number }>
-        generations?: Record<string, number>
-      }
-      if (Array.isArray(parsed.deleted)) {
-        const deleted = [...parsed.deleted].sort((a, b) => {
-          const byType =
-            (TOMBSTONE_ENTITY_ORDER[a.entityType] ?? 99) -
-            (TOMBSTONE_ENTITY_ORDER[b.entityType] ?? 99)
-          return byType || a.entitySyncId.localeCompare(b.entitySyncId)
-        })
-        for (const t of deleted) {
-          const tombstoneGeneration = t.generation ?? 1
-          if (
-            this.aiHistory?.owns(t.entityType) &&
-            this.aiHistory.isSnapshotEntityGenerationStale(
-              syncSpaceId,
-              t.entityType,
-              t.entitySyncId,
-              tombstoneGeneration
-            )
-          ) {
-            throw new SyncLocalRecoverySnapshotRequiredError(
-              `LOCAL_RECOVERY_REQUIRED: Snapshot tombstone ${t.entityType}/${t.entitySyncId} generation ${tombstoneGeneration} is behind local AI_HISTORY generation`
-            )
-          }
-          this.state.recordTombstone(
-            syncSpaceId,
-            t.entityType,
-            t.entitySyncId,
-            tombstoneGeneration,
-            t.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${t.entitySyncId}`,
-            t.deletedAt ?? now
-          )
-          this.aliases.reconcileDeleteWins(
-            syncSpaceId,
-            t.entityType as SyncEntityType,
-            t.entitySyncId,
-            tombstoneGeneration,
-            now
-          )
-          const mapping = this.identities.findBySyncId(syncSpaceId, t.entityType as SyncEntityType, t.entitySyncId)
-          if (this.aiHistory?.owns(t.entityType)) {
-            this.aiHistory.materializeSnapshotTombstone(
-              syncSpaceId,
-              t.entityType,
-              t.entitySyncId,
-              tombstoneGeneration,
-              t.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${t.entitySyncId}`,
-              t.deletedAt ?? now
-            )
-            continue
-          }
-          if (!mapping || (t.generation ?? 1) < mapping.generation) continue
-          if (t.entityType === 'article') {
-            this.blobs.removeOwnerReferences(
-              syncSpaceId,
-              'ARTICLE_STATE',
-              'article',
-              t.entitySyncId,
-              t.generation ?? 1
-            )
-            this.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
-          } else if (t.entityType === 'feed') {
-            this.database.prepare('DELETE FROM feeds WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
-            this.articleFilters?.deleteByFeed(mapping.localId)
-            this.websiteParsePreferences?.delete(mapping.localId)
-            this.database.prepare('DELETE FROM rsshub_source_urls WHERE feed_id=?').run(mapping.localId)
-          } else if (t.entityType === 'group') {
-            this.database.prepare('DELETE FROM groups WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
-          } else if (t.entityType === 'website_parse_preference') {
-            const feedMapping = this.identities.findBySyncId(syncSpaceId, 'feed', mapping.localId)
-            if (feedMapping) {
-              this.websiteParsePreferences?.applyUserSyncState(feedMapping.localId, null)
-            }
-          } else if (t.entityType === 'rsshub_subscription_source') {
-            const feedMapping = this.identities.findBySyncId(syncSpaceId, 'feed', mapping.localId)
-            if (feedMapping) {
-              this.database.prepare('DELETE FROM rsshub_source_urls WHERE feed_id=?')
-                .run(feedMapping.localId)
-            }
-          }
-          if ((t.generation ?? 1) > mapping.generation) {
-            this.database.prepare(
-              'UPDATE sync_identity_mapping SET generation=?,updated_at=? WHERE sync_space_id=? AND entity_type=? AND local_id=?'
-            ).run(t.generation ?? 1, now, syncSpaceId, t.entityType, mapping.localId)
-          }
-        }
-      }
-    } catch (e) {
-      throw new SnapshotCorruptedError(`Failed to parse deletionGenerationSummaryJson: ${e instanceof Error ? e.message : String(e)}`)
+      parsed = JSON.parse(json)
+    } catch (error) {
+      // 非分页协议将删除清单作为独立 JSON 字段传输，错误须定位到原字段。
+      throw new SnapshotCorruptedError(`Failed to parse deletionGenerationSummaryJson: ${error instanceof Error ? error.message : String(error)}`)
     }
+    if (!Array.isArray(parsed.deleted)) return
+    const deleted = [...parsed.deleted].sort((a, b) => {
+      const byType = (TOMBSTONE_ENTITY_ORDER[a.entityType] ?? 99) - (TOMBSTONE_ENTITY_ORDER[b.entityType] ?? 99)
+      return byType || a.entitySyncId.localeCompare(b.entitySyncId)
+    })
+    for (const tombstone of deleted) this.restoreTombstone(scope, tombstone)
+  }
+
+  /** 同包新代和旧墓碑必须共存。只有快照不能证明当前新代时才要求本机恢复。 */
+  private restoreTombstone(scope: SnapshotDeleteScope, tombstone: SnapshotTombstone): void {
+    const { syncSpaceId, snapshotBundleId, now } = scope
+    const { entityType, entitySyncId, generation = 1 } = tombstone
+    const history = this.aiHistory?.owns(entityType) ? this.aiHistory : undefined
+    if (history) {
+      const mapping = this.identities.findBySyncId(syncSpaceId, entityType, entitySyncId)
+      if (mapping && mapping.generation > generation && !scope.hasEntity(entityType, entitySyncId, mapping.generation)) {
+        throw new SyncLocalRecoverySnapshotRequiredError(
+          `LOCAL_RECOVERY_REQUIRED: Snapshot tombstone ${entityType}/${entitySyncId} generation ${generation} is behind local AI_HISTORY generation`
+        )
+      }
+    }
+    this.state.recordTombstone(syncSpaceId, entityType, entitySyncId, generation,
+      tombstone.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${entitySyncId}`, tombstone.deletedAt ?? now)
+    this.aliases.reconcileDeleteWins(syncSpaceId, entityType, entitySyncId, generation, now)
+    if (history) {
+      history.materializeTombstone({ syncSpaceId, entityType, entitySyncId, generation })
+      return
+    }
+    this.removeLibraryEntity(scope, { entityType, entitySyncId, generation })
+  }
+
+  /** 阅读库及订阅侧配置以本机映射为准，只有未被重建取代的删除才可清理业务行。 */
+  private removeLibraryEntity(scope: SnapshotDeleteScope, entity: {
+    entityType: SyncEntityType; entitySyncId: string; generation: number
+  }): void {
+    const { syncSpaceId, localAccountId, now } = scope
+    const { entityType, entitySyncId, generation } = entity
+    const mapping = this.identities.findBySyncId(syncSpaceId, entityType, entitySyncId)
+    if (!mapping || generation < mapping.generation) return
+    if (entityType === 'article') {
+      this.blobs.removeOwnerReferences(syncSpaceId, 'ARTICLE_STATE', 'article', entitySyncId, generation)
+      this.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
+    } else if (entityType === 'feed') {
+      this.database.prepare('DELETE FROM feeds WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
+      this.articleFilters?.deleteByFeed(mapping.localId)
+      this.websiteParsePreferences?.delete(mapping.localId)
+      this.database.prepare('DELETE FROM rsshub_source_urls WHERE feed_id=?').run(mapping.localId)
+    } else if (entityType === 'group') {
+      this.database.prepare('DELETE FROM groups WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
+    } else if (entityType === 'website_parse_preference' || entityType === 'rsshub_subscription_source') {
+      this.removeFeedSidecar(syncSpaceId, entityType, mapping.localId)
+    }
+    if (generation > mapping.generation) {
+      this.database.prepare(
+        'UPDATE sync_identity_mapping SET generation=?,updated_at=? WHERE sync_space_id=? AND entity_type=? AND local_id=?'
+      ).run(generation, now, syncSpaceId, entityType, mapping.localId)
+    }
+  }
+
+  /** 订阅侧配置的映射保存的是父 Feed 同步 ID，删除前需还原本地 Feed ID。 */
+  private removeFeedSidecar(space: string, type: 'website_parse_preference' | 'rsshub_subscription_source', feedId: string): void {
+    const mapping = this.identities.findBySyncId(space, 'feed', feedId)
+    if (!mapping) return
+    if (type === 'website_parse_preference') this.websiteParsePreferences?.applyUserSyncState(mapping.localId, null)
+    else this.database.prepare('DELETE FROM rsshub_source_urls WHERE feed_id=?').run(mapping.localId)
   }
 
   private materializeEntity(
@@ -2326,7 +2327,7 @@ export class DesktopSnapshotInstallService {
     }
 
     if (this.aiHistory?.owns(entityType)) {
-      if (this.aiHistory.isSnapshotEntityGenerationStale(syncSpaceId, entityType, entitySyncId, generation)) {
+      if (this.aiHistory.isSnapshotEntityGenerationStale(syncSpaceId, { entityType, entitySyncId, generation })) {
         throw new SyncLocalRecoverySnapshotRequiredError(
           `LOCAL_RECOVERY_REQUIRED: Snapshot ${entityType}/${entitySyncId} generation ${generation} is behind local AI_HISTORY generation`
         )

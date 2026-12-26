@@ -1,0 +1,221 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { DesktopDatabase } from '../database/database'
+import { ArticleFilterRepository } from '../filter/article-filter-repository'
+import { LlmChatRepository } from '../llm/chat-repository'
+import { MemorySecretStore } from '../security/secret-store'
+import { RssHubSettingsRepository } from '../sources/rsshub/rsshub-settings-repository'
+import { SyncLocalRecoverySnapshotRequiredError } from './desktop-snapshot-install-service'
+import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
+import { SyncApplyCoordinator } from './sync-apply-coordinator'
+import { operationEnvelopeFromRecord } from './sync-operation-wire'
+import { SyncVersionToken } from './sync-version-token'
+import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
+import { DesktopLlmSyncMutationCapture } from './llm-sync-mutation-capture'
+import { DesktopAuthLedgerService } from './sync-auth-ledger'
+import { relationLocalId } from './sync-canonical-identity'
+import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
+import { SyncIdentityRepository } from './sync-identity-repository'
+import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
+import { DesktopSyncOperationSigner } from './sync-operation-signer'
+import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
+import { SyncPagedSnapshotCapture } from './sync-paged-snapshot-capture'
+import { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
+import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
+import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { SyncRuntimeRepository } from './sync-runtime-repository'
+import { snapshotInstallRuntime } from './sync-snapshot-install-runtime'
+import { SyncSnapshotPageWriter } from './sync-snapshot-page-writer'
+import { SyncStateRepository } from './sync-state-repository'
+
+/** 两端使用独立真实库与附件目录，快照来源只共享已签名授权。 */
+function device() {
+  const userData = mkdtempSync(join(tmpdir(), 'chat-snapshot-'))
+  const db = new DesktopDatabase(join(userData, 'reader.db'))
+  onTestFinished(() => { db.close(); rmSync(userData, { recursive: true, force: true }) })
+  const database = db.connection
+  database.exec('DELETE FROM articles; DELETE FROM feeds')
+  const runtime = new SyncRuntimeRepository(database)
+  const identities = new SyncIdentityRepository(database)
+  const state = new SyncStateRepository(database)
+  const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), userData)
+  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identities, witness)
+  const blobRoot = join(userData, 'blobs')
+  const blobs = new DesktopSyncLocalBlobStore(blobRoot)
+  const store = new SyncPagedSnapshotStore(database)
+  const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+  const signer = new DesktopSyncOperationSigner(runtime, keys)
+  const genesis = new DesktopGenesisSnapshotService(database, runtime, coordinator,
+    new ArticleFilterRepository(join(userData, 'filters.json'), database), undefined, undefined, keys, blobs,
+    undefined, undefined, new RssHubSettingsRepository(database), undefined, {
+      store,
+      prepareCapture(space) { while (signer.signPending(space) > 0) { /* 所有来源必须先签名。 */ } },
+      // 原生页写入器按真实领域索引和前缀生成签名清单。
+      createCapture({ cut, snapshotBundleId }) {
+        const writer = new SyncSnapshotPageWriter({ snapshotBundleId, storage: store })
+        const capture = new SyncPagedSnapshotCapture({ database, runtime, state, cut, writer, store, snapshotBundleId })
+        return { capture, finish: frontiers => writer.finish(frontiers) }
+      }
+    })
+  const installer = snapshotInstallRuntime({ database, userData, blobRoot })
+  const capture = new DesktopLlmSyncMutationCapture(database, runtime, coordinator,
+    new DesktopSyncOutboxAllocator(runtime, witness), blobs)
+  const repository = new LlmChatRepository(database, capture, blobs)
+  return { database, runtime, identities, state, coordinator, blobs, store, keys, genesis, installer, repository }
+}
+
+type Device = ReturnType<typeof device>
+
+/** 首次附加文章，生成带有旧时间、旧正文和旧排序位置的真实关系。 */
+function seedRelation(source: Device) {
+  source.database.exec(`
+    INSERT INTO groups(id,account_id,name,sort_order,is_default) VALUES('group',1,'Tech',1,0);
+    INSERT INTO feeds(id,account_id,group_id,name,url,source_type,created_at,updated_at)
+      VALUES('feed',1,'group','Tech','https://example.org/feed','rss',100,100);
+    INSERT INTO articles(id,account_id,feed_id,title,url,description,is_unread,is_starred,created_at,updated_at)
+      VALUES('article',1,'feed','News','https://example.org/news','Content',1,0,100,100);
+  `)
+  source.genesis.run(1, 'space')
+  const conversation = source.repository.createConversation({ id: 'chat' })
+  const record = { conversationId: conversation.id, articleId: 'article', title: 'Original', link: null,
+    originalContent: 'Old body', summary: null, position: 1, createdAt: 100 }
+  source.repository.replaceConversationArticles(conversation.id, [record])
+  return record
+}
+
+/** 将本机实际产生的 Outbox 构建、签名并纳入稳定前缀。 */
+function stabilizeHistory(source: Device) {
+  source.genesis.prepareInstallTail('space')
+  // 聊天不可在临时授权下投影，源端必须先为真实签名历史发布稳定前缀。
+  const signer = new DesktopSyncOperationSigner(source.runtime, source.keys)
+  new DesktopAuthLedgerService(source.runtime, source.state).issueStabilityCheckpoint('space', signer)
+}
+
+/** 同一对端点重新附加，时间、顺序与正文均来自新代。 */
+function reattach(source: Device, record: ReturnType<typeof seedRelation>) {
+  source.repository.replaceConversationArticles(record.conversationId, [
+    { ...record, title: 'Reattached', originalContent: 'New body', position: 0, createdAt: 200 }
+  ])
+}
+
+/** 用实际会话写入构造同 ID 的删除和重建，保留原始删除见证。 */
+function createRelation(source: Device, recreate: boolean) {
+  const record = seedRelation(source)
+  source.repository.replaceConversationArticles(record.conversationId, [])
+  if (recreate) reattach(source, record)
+  stabilizeHistory(source)
+  const localId = relationLocalId('conversation_article', record.conversationId, record.articleId)
+  return source.identities.findByLocalId('space', 'conversation_article', localId)!
+}
+
+/** 只传真实授权账本及现有附件，后续操作仍通过收件箱验签和应用。 */
+function transferHistory(source: Device, target: Device, syncSpaceId: string) {
+  new DesktopAuthLedgerService(target.runtime, target.state).append(syncSpaceId, source.runtime.listAuthObjects(syncSpaceId))
+  for (const { hash } of source.database.prepare('SELECT hash FROM sync_blob_reference').all()) {
+    target.blobs.putVerified(String(hash), source.blobs.readVerified(String(hash))!)
+  }
+}
+
+/** 使用双方独立的安装入口接收签名快照；分页路径完整传输并发布每一页。 */
+function prepareInstall(source: Device, target: Device, paged: boolean) {
+  const cut = paged ? source.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space' }) : source.genesis.run(1, 'space')
+  const { snapshotBundleId, syncSpaceId } = cut
+  const deviceId = source.runtime.findDeviceIdentity()!.deviceId
+  target.coordinator.prepareSpace(1, syncSpaceId)
+  target.state.registerPeer({ syncSpaceId, deviceId, publicKeySpkiBase64: source.keys.publicKeySpkiBase64(deviceId),
+    status: 'ACTIVE', authEpoch: 0, updatedAt: Date.now() })
+  transferHistory(source, target, syncSpaceId)
+  if (!paged) {
+    const bundle = source.genesis.exportWire(snapshotBundleId)
+    return () => target.installer.install(1, bundle)
+  }
+  const manifest = source.genesis.exportPagedManifest({ snapshotBundleId })
+  target.store.stageTransfer(manifest, deviceId, Date.now())
+  for (const lane of manifest.lanes) {
+    for (const pageIndex of lane.pageHashes.keys()) {
+      target.store.receivePage(manifest, source.genesis.exportPagedPage({
+        snapshotBundleId, lane: lane.replicationLaneId, pageIndex
+      }))
+    }
+  }
+  target.store.verifyAndPublish(manifest, Date.now())
+  return () => target.installer.installPaged({ localAccountId: 1, manifest, store: target.store })
+}
+
+describe.each([true, false])('AI_HISTORY signed snapshot (paged=%s)', paged => {
+  it('installs the recreated relation and its older deletion witness together', () => {
+    const source = device()
+    const target = device()
+    const owner = createRelation(source, true)
+    const install = prepareInstall(source, target, paged)
+    const result = install()
+    target.installer.activateAfterTail(1, result.snapshotBundleId)
+    expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+    expect(target.identities.findBySyncId('space', 'conversation_article', owner.syncId)?.generation).toBe(1)
+    expect(target.database.prepare('SELECT title,original_content,created_at FROM llm_conversation_articles').all())
+      .toEqual([{ title: 'Reattached', original_content: 'New body', created_at: 200 }])
+    expect(target.database.prepare('SELECT generation FROM sync_entity_tombstone WHERE entity_sync_id=?').get(owner.syncId))
+      .toEqual({ generation: 0 })
+    expect(target.database.prepare('SELECT owner_entity_generation FROM sync_blob_reference WHERE owner_entity_sync_id=?')
+      .all(owner.syncId)).toEqual([{ owner_entity_generation: 1 }])
+  })
+
+  it('requires recovery when only this device knows a higher generation', () => {
+    const source = device()
+    const target = device()
+    const owner = createRelation(source, false)
+    const install = prepareInstall(source, target, paged)
+    target.identities.insertMapping({ ...owner, generation: 1 })
+    expect(install).toThrow(SyncLocalRecoverySnapshotRequiredError)
+    expect(target.identities.findBySyncId('space', 'conversation_article', owner.syncId)?.generation).toBe(1)
+  })
+})
+
+it.each([true, false])('re-exports the winning attachment timestamp after replay (delete first=%s)', deleteFirst => {
+  const source = device()
+  const target = device()
+  const original = seedRelation(source)
+  stabilizeHistory(source)
+  const baseline = prepareInstall(source, target, true)()
+  target.installer.activateAfterTail(1, baseline.snapshotBundleId)
+  const conversation = target.repository.listConversations()[0]!
+  expect(target.repository.getConversationArticles(conversation.id))
+    .toMatchObject([{ title: 'Original', originalContent: 'Old body', position: 1, createdAt: 100 }])
+
+  source.repository.replaceConversationArticles(original.conversationId, [])
+  // 不同作者代可按任意次序到达；同一作者的序列号不能这样乱序应用。
+  source.coordinator.rotateActor(1, 'recreated-relation')
+  reattach(source, original)
+  stabilizeHistory(source)
+  transferHistory(source, target, 'space')
+  const history = source.runtime.listPushableOperations('space', target.state.getCoverage('space').received)
+  const remove = history.find(row => row.operationType === 'GLOBAL_DELETE')!
+  const recreate = history.find(row => row.operationType === 'RELATION_SET' && row.entityGeneration === 1)!
+  const applier = new DesktopAiHistoryApplier(target.database, target.state, target.blobs)
+  const coordinator = new SyncApplyCoordinator(target.runtime, target.state, applier)
+  for (const row of deleteFirst ? [remove, recreate] : [recreate, remove]) {
+    const report = coordinator.ingest([operationEnvelopeFromRecord(row)], {
+      resolvePeerKey: (space, id) => target.state.findPeer(space, id)
+    })
+    expect(report.rejected).toEqual([])
+    expect(coordinator.applyPending('space').appliedOperationIds).toEqual([row.operationId])
+  }
+  const versionToken = SyncVersionToken.operation(recreate.actorIncarnationId, 'AI_HISTORY', recreate.sequence)
+  expect(target.state.findFieldVersion('space', 'conversation_article', recreate.entitySyncId, 'createdAt'))
+    .toMatchObject({ entityGeneration: 1, valueJson: '200', versionToken, sourceOperationId: recreate.operationId })
+  expect(target.repository.getConversationArticles(conversation.id))
+    .toMatchObject([{ title: 'Reattached', originalContent: 'New body', position: 0, createdAt: 200 }])
+
+  // 再次导出的实体和版本令牌必须同时指向新代，不能因旧时间戳生成新的 Genesis 候选。
+  const cut = target.genesis.run(1, 'space')
+  const shard = target.genesis.exportWire(cut.snapshotBundleId).shards.find(row => row.replicationLaneId === 'AI_HISTORY')!
+  expect(JSON.parse(shard.entityStateJson).entities).toContainEqual(expect.objectContaining({
+    entityType: 'conversation_article', entitySyncId: recreate.entitySyncId, generation: 1,
+    fields: expect.objectContaining({ createdAt: 200 })
+  }))
+  const versions = JSON.parse(shard.fieldVersionStateJson) as Array<{ entitySyncId: string; fieldId: string }>
+  expect(versions.filter(row => row.entitySyncId === recreate.entitySyncId && row.fieldId === 'createdAt'))
+    .toMatchObject([{ entityGeneration: 1, valueJson: '200', versionToken }])
+})

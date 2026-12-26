@@ -63,56 +63,53 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
 
   /** 同库原子保存聊天变更、Outbox 与关系删除见证。 */
   captureMany<T>(drafts: readonly LlmSyncMutationDraft[], mutate: () => T): T {
-    if (drafts.length === 0) return mutate()
+    // 未绑定空间也要保证替换附加文章、终态引用等多行变更原子提交。
+    if (drafts.length === 0) return this.runtime.writeTransaction(mutate)
     const accountId = this.currentAccountId()
-    let context = this.coordinator.currentWritableContext(accountId)
-    if (!context) return mutate()
+    const context = this.coordinator.currentWritableContext(accountId)
+    if (!context) return this.runtime.writeTransaction(mutate)
 
-    const attempt = (): T => this.runtime.transaction(() => {
-      this.ensureDraftMappings(context!, drafts)
-      for (const draft of drafts) this.captureDraft(context!, draft)
+    // 先创建全部身份，让同批引用可以解析尚未落地的父实体。
+    const attempt = (actor: SyncWritableActorContext): T => this.runtime.writeTransaction(() => {
+      const owners = drafts.map((draft) => ({ draft, mapping: this.ensureMapping(actor.syncSpaceId, draft) }))
+      for (const { draft, mapping } of owners) this.captureDraft(actor, draft, mapping)
       return mutate()
     })
 
     try {
-      return attempt()
+      return attempt(context)
     } catch (error) {
+      // 仅回滚见证失配时轮换作者，业务或存储错误交由外层事务处理。
       if (!(error instanceof SyncActorRollbackDetectedError)) throw error
-      context = this.coordinator.rotateActor(accountId, 'ai-history-outbox-witness-mismatch')
-      return attempt()
+      return attempt(this.coordinator.rotateActor(accountId, 'ai-history-outbox-witness-mismatch'))
     }
   }
 
-  /** 先建齐批内身份，后续 payload 引用才能解析同批新实体。 */
-  private ensureDraftMappings(context: SyncWritableActorContext, drafts: readonly LlmSyncMutationDraft[]): void {
-    for (const draft of drafts) {
-      if (this.identities.findByLocalId(context.syncSpaceId, draft.entityType, draft.localId)) continue
-      const now = Date.now()
-      this.identities.insertMapping({
-        syncSpaceId: context.syncSpaceId,
-        entityType: draft.entityType,
-        localId: draft.localId,
-        syncId: adoptUuidOrNull(draft.localId) ?? newSyncId(),
-        canonicalKey: null,
-        generation: 0,
-        createdAt: now,
-        updatedAt: now
-      })
+  /** 批内保留实际身份，分配 Outbox 时无需逐条再查映射。 */
+  private ensureMapping(syncSpaceId: string, draft: LlmSyncMutationDraft): SyncIdentityMappingRecord {
+    const { entityType, localId } = draft
+    const existing = this.identities.findByLocalId(syncSpaceId, entityType, localId)
+    if (existing) return existing
+    const now = Date.now()
+    const mapping = {
+      syncSpaceId, entityType, localId, syncId: adoptUuidOrNull(localId) ?? newSyncId(),
+      canonicalKey: null, generation: 0, createdAt: now, updatedAt: now
     }
+    this.identities.insertMapping(mapping)
+    return mapping
   }
 
   /** 捕获单条变更；RELATION_SET 只在确认旧代已删除后升级代次。 */
   private captureDraft(
     context: SyncWritableActorContext,
-    draft: LlmSyncMutationDraft
+    draft: LlmSyncMutationDraft,
+    owner: SyncIdentityMappingRecord
   ): void {
-    let mapping = this.identities.findByLocalId(context.syncSpaceId, draft.entityType, draft.localId)
-    if (!mapping) throw new Error(`Missing identity mapping for ${draft.entityType}/${draft.localId}`)
-    if (draft.mutationType === 'RELATION_SET') mapping = this.reviveRelationMapping(context.syncSpaceId, mapping)
+    const mapping = draft.mutationType === 'RELATION_SET' ? this.reviveRelationMapping(owner) : owner
     const payloadJson = draft.mutationType === 'GLOBAL_DELETE'
       ? JSON.stringify({ deleted: true })
       : resolveLlmSyncPayloadReferences(this.identities, context.syncSpaceId, draft.payloadJson)
-    this.captureBlobReferences({ syncSpaceId: context.syncSpaceId, draft, mapping, payloadJson })
+    this.captureBlobReferences(mapping, payloadJson)
     const outbox = this.allocator.allocate(context, 'AI_HISTORY', {
       entityType: draft.entityType,
       entitySyncId: mapping.syncId,
@@ -124,13 +121,8 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
   }
 
   /** 在本地 Outbox 提交前核对正文 Blob，并登记其当前代次所有权。 */
-  private captureBlobReferences(input: {
-    syncSpaceId: string
-    draft: LlmSyncMutationDraft
-    mapping: SyncIdentityMappingRecord
-    payloadJson: string
-  }): void {
-    const refs = syncPayloadBlobRefs(input.payloadJson)
+  private captureBlobReferences(mapping: SyncIdentityMappingRecord, payloadJson: string): void {
+    const refs = syncPayloadBlobRefs(payloadJson)
     if (refs.length > 0 && !this.localBlobStore) {
       throw new Error('Blob-backed AI_HISTORY mutation requires a local Blob store')
     }
@@ -141,31 +133,36 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
       }
       this.blobs.registerManifest(ref.manifest, 'READY')
       this.blobs.replaceOwnerReference(
-        input.syncSpaceId,
+        mapping.syncSpaceId,
         'AI_HISTORY',
-        input.draft.entityType,
-        input.mapping.syncId,
-        input.mapping.generation,
+        mapping.entityType,
+        mapping.syncId,
+        mapping.generation,
         ref.referenceKind,
         ref.manifest.hash
       )
     }
   }
 
-  /** tombstone 不撤销；新关系代次必须严格高于已删除代次。 */
-  private reviveRelationMapping(syncSpaceId: string, mapping: SyncIdentityMappingRecord): SyncIdentityMappingRecord {
-    if (mapping.entityType !== 'conversation_article' && mapping.entityType !== 'citation_annotation_ref') return mapping
-    const tombstone = this.database.prepare(`
-      SELECT generation FROM sync_entity_tombstone
-      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? LIMIT 1
-    `).get(syncSpaceId, mapping.entityType, mapping.syncId) as { generation: number } | undefined
-    if (!tombstone || tombstone.generation < mapping.generation) return mapping
-    const revived = { ...mapping, generation: tombstone.generation + 1, updatedAt: Date.now() }
+  /** 旧客户端离线删除可能只留在 Outbox；与墓碑取最高删除代次，不能重复提升仍存活的关系。 */
+  private reviveRelationMapping(mapping: SyncIdentityMappingRecord): SyncIdentityMappingRecord {
+    const { syncSpaceId, entityType, syncId } = mapping
+    const row = this.database.prepare(`
+      SELECT MAX(generation) AS deleted FROM (
+        SELECT generation FROM sync_entity_tombstone
+        WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=?
+        UNION ALL
+        SELECT entity_generation FROM sync_outbox
+        WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND mutation_type='GLOBAL_DELETE'
+      )
+    `).get(syncSpaceId, entityType, syncId, syncSpaceId, entityType, syncId) as { deleted: number | null }
+    if (row.deleted === null || row.deleted < mapping.generation) return mapping
+    const revived = { ...mapping, generation: row.deleted + 1, updatedAt: Date.now() }
     this.identities.updateMappings([revived])
     return revived
   }
 
-  /** 本地关系删除与其 Outbox 共事务留存墓碑，供后续显式重建升代。 */
+  /** 本地删除与 Outbox 共事务移除正文归属、留存墓碑，防止旧代操作重建已删除实体。 */
   private recordLocalTombstone(
     outbox: ReturnType<DesktopSyncOutboxAllocator['allocate']>,
     mapping: SyncIdentityMappingRecord
@@ -182,6 +179,7 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
     )
   }
 
+  /** 读取当前本地账号，用于选择写入空间。 */
   private currentAccountId(): number {
     const row = this.database.prepare('SELECT value FROM app_settings WHERE key=?')
       .get(CURRENT_ACCOUNT_SETTING_KEY) as { value?: string } | undefined
@@ -191,6 +189,7 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
 
 }
 
+/** 递归将本地关系端点换为同步身份，根实体身份由操作头携带。 */
 export function resolveLlmSyncPayloadReferences(
   identities: SyncIdentityRepository,
   syncSpaceId: string,

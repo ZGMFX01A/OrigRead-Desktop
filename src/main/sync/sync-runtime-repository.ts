@@ -347,8 +347,7 @@ export class SyncRuntimeRepository {
       WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
         AND status IN ('PENDING_BUILD','BUILT') AND genesis_included_at IS NULL
       ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence
-    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration)
-      as unknown as Array<Record<string, unknown>>
+    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration) as unknown as Array<Record<string, unknown>>
     return rows.map(toOutbox)
   }
 
@@ -846,16 +845,17 @@ export class SyncRuntimeRepository {
     return rows.map(toOperation)
   }
 
-  /** AI 历史字段合并按实体与代次读取，不装载空间内的其它聊天操作。 */
-  listOperationsForEntityForRecovery(
+  /** 仅加载同代可见操作：本地日志没有 Inbox，远端日志必须已应用；未决或撤销的操作不能参与合并。 */
+  listVisibleEntityOperations(
     input: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
   ): SyncOperationRecord[] {
     const rows = this.database.prepare(`
-      SELECT * FROM sync_operation_log
-      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
-      ORDER BY replication_lane_id,actor_incarnation_id,sequence
-    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration)
-      as unknown as Array<Record<string, unknown>>
+      SELECT o.* FROM sync_operation_log o
+      LEFT JOIN sync_inbox_operation i ON i.operation_id=o.operation_id
+      WHERE o.sync_space_id=? AND o.entity_type=? AND o.entity_sync_id=? AND o.entity_generation=?
+        AND o.build_status<>'REJECTED' AND (i.operation_id IS NULL OR i.state='APPLIED')
+      ORDER BY o.replication_lane_id,o.actor_incarnation_id,o.sequence
+    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration) as unknown as Array<Record<string, unknown>>
     return rows.map(toOperation)
   }
 

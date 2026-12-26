@@ -1,6 +1,7 @@
 import { frozenSnapshotDatabase } from '../sync/sync-frozen-database-context'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { libraryTransaction } from '../database/library-transaction'
 import {
   LLM_CITATION_ANNOTATION_SCHEMA_VERSION,
   LLM_CITATION_SCHEMA_VERSION,
@@ -353,6 +354,7 @@ export class LlmChatRepository {
     })
   }
 
+  /** 仅同步活动分支的变化，避免发送旧回答的完整内容。 */
   setMessagesHistoryActive(messageIds: readonly string[], active: boolean, now = Date.now()): number {
     const ids = [...new Set(messageIds.map((id) => id.trim()).filter(Boolean))]
     if (ids.length === 0) return 0
@@ -376,80 +378,39 @@ export class LlmChatRepository {
   }
 
   /** 原子关闭旧回答并建立本地流式占位；同步只记录旧回答退出，终态再发布新回答。 */
-  appendRegeneratedAssistant(
-    conversationId: string,
-    previousAssistantMessageId: string,
-    requestTask: LlmMessageRecord['requestTask'] = 'CHAT',
-    now = Date.now()
-  ): { previous: LlmMessageRecord; assistant: LlmMessageRecord } {
-    const id = conversationId.trim()
-    const previousId = previousAssistantMessageId.trim()
-    const mutate = (): { previous: LlmMessageRecord; assistant: LlmMessageRecord } =>
-      this.transaction(() => this.createRegeneratedAssistant(id, previousId, requestTask, now))
-    if (!this.syncMutations) return mutate()
-    return this.syncMutations.capture(
-      'message',
-      previousId,
-      'FIELD_SET',
-      JSON.stringify({ field: 'historyActive', value: false }),
-      mutate
-    )
+  appendRegeneratedAssistant(input: {
+    conversationId: string
+    previousAssistantMessageId: string
+    requestTask?: LlmMessageRecord['requestTask']
+    now?: number
+  }): { previous: LlmMessageRecord; assistant: LlmMessageRecord } {
+    const conversationId = input.conversationId.trim()
+    const previousId = input.previousAssistantMessageId.trim()
+    const { requestTask = 'CHAT' } = input
+    // 聊天事务持有写锁；即使未绑定同步空间，旧回答退出与新占位也不能分开提交。
+    return this.transaction(() => {
+      const row = this.database.prepare(`
+        SELECT * FROM llm_messages
+        WHERE conversation_id=? AND history_active=1
+        ORDER BY created_at DESC,id DESC
+        LIMIT 1
+      `).get(conversationId) as Row | undefined
+      const previous = row ? messageFromRow(row) : null
+      if (!previous || previous.id !== previousId || previous.role !== 'ASSISTANT') {
+        throw new Error('只能重新生成当前活动分支的最后一条 Assistant 消息')
+      }
+      if (previous.status === 'STREAMING') throw new Error('当前回答仍在生成中')
+
+      // 复用消息写入的单调时间戳和流式过滤，旧回答的 FIELD_SET 通过同步保存点写入。
+      const assistant = this.appendMessage(conversationId, {
+        role: 'ASSISTANT', status: 'STREAMING', requestTask, now: input.now
+      })
+      this.setMessagesHistoryActive([previousId], false, assistant.createdAt)
+      return { previous: { ...previous, historyActive: false, updatedAt: assistant.createdAt }, assistant }
+    })
   }
 
-  private createRegeneratedAssistant(
-    conversationId: string,
-    previousAssistantMessageId: string,
-    requestTask: LlmMessageRecord['requestTask'],
-    now: number
-  ): { previous: LlmMessageRecord; assistant: LlmMessageRecord } {
-    const messageNow = this.nextMessageTimestamp(conversationId, now)
-    const row = this.database.prepare(`
-      SELECT * FROM llm_messages
-      WHERE conversation_id=? AND history_active=1
-      ORDER BY created_at DESC,id DESC
-      LIMIT 1
-    `).get(conversationId) as Row | undefined
-    const previous = row ? messageFromRow(row) : null
-    if (!previous || previous.id !== previousAssistantMessageId || previous.role !== 'ASSISTANT') {
-      throw new Error('只能重新生成当前活动分支的最后一条 Assistant 消息')
-    }
-    if (previous.status === 'STREAMING') throw new Error('当前回答仍在生成中')
-
-    this.database.prepare(`
-      UPDATE llm_messages SET history_active=0,updated_at=?
-      WHERE id=? AND conversation_id=? AND history_active=1
-    `).run(messageNow, previousAssistantMessageId, conversationId)
-
-    const assistant: LlmMessageRecord = {
-      id: randomUUID(),
-      conversationId,
-      role: 'ASSISTANT',
-      content: '',
-      requestTask,
-      providerId: null,
-      model: null,
-      reasoning: null,
-      status: 'STREAMING',
-      errorMessage: null,
-      historyActive: true,
-      webSearchStatus: null,
-      webSearchQuery: null,
-      webSearchProviderName: null,
-      webSearchResultCount: null,
-      webSearchErrorMessage: null,
-      promptTokens: null,
-      completionTokens: null,
-      durationMs: null,
-      tokenUsageEstimated: false,
-      finishReason: null,
-      createdAt: messageNow,
-      updatedAt: messageNow
-    }
-    this.insertMessage(assistant)
-    this.touchConversation(conversationId, messageNow)
-    return { previous: { ...previous, historyActive: false, updatedAt: messageNow }, assistant }
-  }
-
+  /** 替换会话附加文章时，同批记录移除与重建的关系。 */
   replaceConversationArticles(conversationId: string, records: readonly LlmConversationArticleRecord[]): void {
     const id = conversationId.trim()
     const mutate = (): void => {
@@ -980,16 +941,9 @@ export class LlmChatRepository {
     return latest == null ? requested : Math.max(requested, latest + 1)
   }
 
+  /** 复用单库写事务；已有事务时只回滚本次聊天保存点。 */
   private transaction<T>(work: () => T): T {
-    this.database.exec('BEGIN IMMEDIATE')
-    try {
-      const result = work()
-      this.database.exec('COMMIT')
-      return result
-    } catch (error) {
-      this.database.exec('ROLLBACK')
-      throw error
-    }
+    return libraryTransaction(this.database, work)
   }
 }
 

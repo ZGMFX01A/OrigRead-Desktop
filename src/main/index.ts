@@ -1954,9 +1954,11 @@ function registerIpcHandlers(): void {
     }
     const assistant = value.regenerateAssistantMessageId
       ? llmChatRepository.appendRegeneratedAssistant(
-          value.conversationId,
-          value.regenerateAssistantMessageId,
-          value.profile?.task ?? 'CHAT'
+          {
+            conversationId: value.conversationId,
+            previousAssistantMessageId: value.regenerateAssistantMessageId,
+            requestTask: value.profile?.task ?? 'CHAT'
+          }
         ).assistant
       : llmChatRepository.appendMessage(value.conversationId, {
           role: 'ASSISTANT',

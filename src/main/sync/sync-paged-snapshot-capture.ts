@@ -86,11 +86,21 @@ export class SyncPagedSnapshotCapture {
     const flush = () => {
       if (!pending.length) return
       const last = pending.at(-1)!
-      // 只持有私有来源库事务，字段 DTO 已在外部准备；输出页库不进入此回调。
-      commitSnapshotBatch(this.options.database, { job: this.options.snapshotBundleId, phase: 'capture-history',
-        cursor: JSON.stringify([last.sourceOperationId, last.fieldId]), budget: this.options.store.lifecycle.budget }, () => {
-        for (const field of pending) { snapshotCheckpoint(); this.options.state.retainFieldCandidate(field) }
-      })
+      const { database, state, snapshotBundleId: job, store } = this.options
+      const budget = store.lifecycle.budget
+      // 每批真实候选和来源由同一个写事务持有，不能在字段之间跨越提交边界。
+      const retain = () => {
+        for (const field of pending) { snapshotCheckpoint(); state.retainFieldCandidate(field) }
+      }
+      if (database.isTransaction) {
+        // 同步导出由 Genesis 屏障原子提交，失败整包回滚，不产生可单独续跑的批次断点。
+        budget.requireRemaining(job)
+        retain()
+      } else {
+        // 生产 Worker 在私有冻结来源分批提交，保留原有进度和预算检查。
+        commitSnapshotBatch(database, { job, phase: 'capture-history',
+          cursor: JSON.stringify([last.sourceOperationId, last.fieldId]), budget }, retain)
+      }
       pending = []; bytes = 0
     }
     for (const field of this.historyCandidates()) {

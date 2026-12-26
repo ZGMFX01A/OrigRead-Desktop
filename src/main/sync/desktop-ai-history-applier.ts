@@ -11,23 +11,18 @@ import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncApplyDeferredError } from './sync-apply-coordinator'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
-import { SyncStateRepository, type SyncFieldVersionRecord } from './sync-state-repository'
-import { SyncVersionResolver, SyncVersionToken, type SyncFieldCandidate } from './sync-version-token'
-import { canonicalJson, sha256Hex, operationId } from './sync-operation-canonicalizer'
+import { SyncStateRepository } from './sync-state-repository'
+import { SyncVersionToken } from './sync-version-token'
+import { canonicalJson, canonicalJsonValue, sha256Hex, operationId } from './sync-operation-canonicalizer'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
-import { resolvePayloadFields, payloadFieldCandidates } from './sync-payload-merge'
+import { mergePayloadVersions } from './sync-payload-merge'
 import { resolveLlmSyncPayloadReferences } from './llm-sync-mutation-capture'
 
-const AI_ENTITY_TYPES = new Set<SyncEntityType>([
-  'conversation',
-  'conversation_article',
-  'message',
-  'tool_call',
-  'context_ref',
-  'evidence_block',
-  'citation_ref',
-  'citation_annotation',
-  'citation_annotation_ref'
+type HistoryProjection = (operation: SyncOperationRecord, payload: Record<string, unknown>) => void
+
+/** 协议允许小字段更新的会话列，SQL 列名只来自这份映射。 */
+const CONVERSATION_COLUMNS = new Map([
+  ['title', 'title'], ['providerId', 'provider_id'], ['model', 'model'], ['skillId', 'skill_id']
 ])
 
 /** 必需的 AI 历史外键实体表；article 不在此列，因为会话文章保留独立内容快照。 */
@@ -42,6 +37,19 @@ const REQUIRED_AI_ENTITY_TABLES: Partial<Record<SyncEntityType, string>> = {
 }
 
 export class DesktopAiHistoryApplier {
+  /** 实体归属与写入入口共用同一张表，删除和普通更新不能各自维护一份支持清单。 */
+  private readonly projections = new Map<SyncEntityType, HistoryProjection>([
+    ['conversation', this.applyConversation],
+    ['conversation_article', this.applyConversationArticle],
+    ['message', this.applyMessage],
+    ['tool_call', this.applyToolCall],
+    ['context_ref', this.applyContextRef],
+    ['evidence_block', this.applyEvidenceBlock],
+    ['citation_ref', this.applyCitationRef],
+    ['citation_annotation', this.applyCitationAnnotation],
+    ['citation_annotation_ref', this.applyCitationAnnotationRef]
+  ])
+  private readonly runtime: SyncRuntimeRepository
   private readonly identities: SyncIdentityRepository
   private readonly blobs: DesktopSyncBlobStateService
   private readonly snapshotBodies: SyncSnapshotBodies
@@ -51,6 +59,7 @@ export class DesktopAiHistoryApplier {
     private readonly state: SyncStateRepository,
     private readonly localBlobs?: DesktopSyncLocalBlobStore
   ) {
+    this.runtime = new SyncRuntimeRepository(database)
     this.identities = new SyncIdentityRepository(database)
     this.blobs = new DesktopSyncBlobStateService(database)
     this.snapshotBodies = new SyncSnapshotBodies(database, localBlobs)
@@ -63,7 +72,7 @@ export class DesktopAiHistoryApplier {
   reserveSnapshotBodies(input: { manifest: SyncPagedSnapshotManifest; store: SyncPagedSnapshotStore }): void { this.snapshotBodies.reserve(input) }
 
   owns(entityType: string): boolean {
-    return AI_ENTITY_TYPES.has(entityType as SyncEntityType)
+    return this.projections.has(entityType as SyncEntityType)
   }
 
   canApplyWithoutBlob(entityType: string, referenceKind: string): boolean {
@@ -134,98 +143,38 @@ export class DesktopAiHistoryApplier {
     })
   }
 
-  isSnapshotEntityGenerationStale(
-    syncSpaceId: string,
-    entityType: string,
-    entitySyncId: string,
-    generation: number
-  ): boolean {
-    if (!this.owns(entityType)) return false
-    const mapping = this.identities.findBySyncId(
-      syncSpaceId,
-      entityType as SyncEntityType,
-      entitySyncId
-    )
-    return Boolean(mapping && generation < mapping.generation)
+  /** 快照在写入实体前检查本机独有的新代，防止安装旧视图造成回退。 */
+  isSnapshotEntityGenerationStale(syncSpaceId: string, entity: {
+    entityType: string; entitySyncId: string; generation: number
+  }): boolean {
+    const mapping = this.identities.findBySyncId(syncSpaceId, entity.entityType as SyncEntityType, entity.entitySyncId)
+    return Boolean(mapping && entity.generation < mapping.generation)
   }
 
-  materializeSnapshotTombstone(
-    syncSpaceId: string,
-    entityType: string,
-    entitySyncId: string,
-    generation: number,
-    versionToken: string,
-    now = Date.now()
-  ): void {
-    if (!this.owns(entityType)) throw new SyncApplyDeferredError('Unsupported AI_HISTORY Snapshot tombstone')
-    const payloadJson = '{}'
-    const payloadHash = sha256Hex(payloadJson)
-    this.applyDelete({
-      operationId: 'snapshot-delete:' + sha256Hex([syncSpaceId, entityType, entitySyncId, String(generation)].join('\n')),
-      syncSpaceId,
-      authorDeviceId: 'snapshot',
-      actorIncarnationId: 'snapshot',
-      replicationLaneId: 'AI_HISTORY',
-      sequence: 1,
-      logicalClock: 1,
-      causalContextJson: '{}',
-      dependencyDotsJson: '[]',
-      entityType,
-      entitySyncId,
-      entityGeneration: generation,
-      operationType: 'GLOBAL_DELETE',
-      payloadSchemaVersion: 1,
-      payloadJson,
-      schemaVersion: 1,
-      authGrantId: null,
-      authEpoch: null,
-      createdWallClock: now,
-      payloadHash,
-      signingDigest: payloadHash,
-      authorSignature: null,
-      buildStatus: 'SIGNED',
-      createdAt: now,
-      updatedAt: now
-    }, versionToken)
-  }
-
+  /** 先处理删除与已失效代次。已被重建取代的旧数据无需读取附件，也不能写入字段历史。 */
   apply(operation: SyncOperationRecord): void {
-    if (!this.owns(operation.entityType)) throw new SyncApplyDeferredError('Unsupported AI_HISTORY entity')
-    if (this.isDeletedGeneration(operation)) return
+    const project = this.projections.get(operation.entityType as SyncEntityType)
+    if (!project) throw new SyncApplyDeferredError('Unsupported AI_HISTORY entity')
     if (operation.operationType === 'GLOBAL_DELETE') {
       this.applyDelete(operation)
       return
     }
+    if (this.isObsoleteGeneration(operation)) return
     const merged = operation.actorIncarnationId === 'snapshot' ? operation : this.mergeOperationPayload(operation)
-    const payload = this.materializePayload(merged)
-    switch (operation.entityType) {
-      case 'conversation': this.applyConversation(operation, payload); return
-      case 'conversation_article': this.applyConversationArticle(operation, payload); return
-      case 'message': this.applyMessage(operation, payload); return
-      case 'tool_call': this.applyToolCall(operation, payload); return
-      case 'context_ref': this.applyContextRef(operation, payload); return
-      case 'evidence_block': this.applyEvidenceBlock(operation, payload); return
-      case 'citation_ref': this.applyCitationRef(operation, payload); return
-      case 'citation_annotation': this.applyCitationAnnotation(operation, payload); return
-      case 'citation_annotation_ref': this.applyCitationAnnotationRef(operation, payload); return
-      default: throw new SyncApplyDeferredError('Unsupported AI_HISTORY projection')
-    }
+    project.call(this, operation, this.materializePayload(merged))
   }
 
+  /** 单字段修改依赖已有会话行；只有 UPSERT 能创建会话。 */
   private applyConversation(operation: SyncOperationRecord, payload: Record<string, unknown>): void {
     const mapping = this.ensureOwnerMapping(operation)
     if (operation.operationType === 'FIELD_SET') {
       const field = text(payload.field)
-      if (!field || !['title', 'providerId', 'model', 'skillId'].includes(field)) {
-        throw new SyncApplyDeferredError('Unsupported Conversation FIELD_SET')
-      }
-      const column = field === 'providerId' ? 'provider_id' : field === 'skillId' ? 'skill_id' : field
+      const column = field && CONVERSATION_COLUMNS.get(field)
+      if (!column) throw new SyncApplyDeferredError('Unsupported Conversation FIELD_SET')
       const value = field === 'title' ? (text(payload.value) ?? 'New chat') : nullableText(payload.value)
       const result = this.database.prepare(`UPDATE llm_conversations SET ${column}=?,updated_at=? WHERE id=?`)
         .run(value, Date.now(), mapping.localId)
-      if (Number(result.changes) !== 1) {
-        throw new SyncApplyDeferredError('Missing Conversation row for FIELD_SET')
-      }
+      if (!result.changes) throw new SyncApplyDeferredError('Missing conversation entity ' + operation.entitySyncId)
       return
     }
     if (operation.operationType !== 'UPSERT') throw new SyncApplyDeferredError('Conversation only supports UPSERT/FIELD_SET/delete')
@@ -250,15 +199,14 @@ export class DesktopAiHistoryApplier {
     )
   }
 
+  /** 历史分支更新不得凭映射创建空消息，缺少消息时等待 UPSERT。 */
   private applyMessage(operation: SyncOperationRecord, payload: Record<string, unknown>): void {
     const mapping = this.ensureOwnerMapping(operation)
     if (operation.operationType === 'FIELD_SET') {
       if (payload.field !== 'historyActive') throw new SyncApplyDeferredError('Unsupported Message FIELD_SET')
       const result = this.database.prepare('UPDATE llm_messages SET history_active=?,updated_at=? WHERE id=?')
-        .run(payload.value === true ? 1 : 0, Date.now(), mapping.localId)
-      if (Number(result.changes) !== 1) {
-        throw new SyncApplyDeferredError('Missing Message row for FIELD_SET')
-      }
+        .run(Number(payload.value === true), Date.now(), mapping.localId)
+      if (!result.changes) throw new SyncApplyDeferredError('Missing message entity ' + operation.entitySyncId)
       return
     }
     if (operation.operationType !== 'UPSERT') throw new SyncApplyDeferredError('Message only supports UPSERT/FIELD_SET/delete')
@@ -345,13 +293,18 @@ export class DesktopAiHistoryApplier {
     )
   }
 
+  /** 证据引用必须先有目标行，引用正文可由附件阶段稍后补齐。 */
   private applyCitationRef(operation: SyncOperationRecord, payload: Record<string, unknown>): void {
     if (operation.operationType !== 'UPSERT') throw new SyncApplyDeferredError('CitationRef only supports UPSERT/delete')
     const mapping = this.ensureOwnerMapping(operation)
     const conversationId = this.requireLocalId(operation.syncSpaceId, 'conversation', text(payload.conversationSyncId))
     const assistantId = this.requireLocalId(operation.syncSpaceId, 'message', text(payload.assistantMessageSyncId))
     const contextId = this.requireLocalId(operation.syncSpaceId, 'context_ref', text(payload.contextRefSyncId))
-    const targetKind = text(payload.targetKind) ?? 'CONTEXT_REF'
+    // 旧版本未声明目标类型时引用上下文；不能把未知实体类型重定向到上下文。
+    const targetKind = payload.targetKind ?? 'CONTEXT_REF'
+    if (targetKind !== 'CONTEXT_REF' && targetKind !== 'EVIDENCE_BLOCK') {
+      throw new SyncApplyDeferredError('Unsupported citation target: ' + String(targetKind))
+    }
     const evidenceId = targetKind === 'EVIDENCE_BLOCK'
       ? this.requireLocalId(operation.syncSpaceId, 'evidence_block', text(payload.evidenceBlockSyncId))
       : null
@@ -385,6 +338,7 @@ export class DesktopAiHistoryApplier {
     )
   }
 
+  /** 两端点不随重建变化；创建时间与位置共同决定排序，必须写回本代的字段胜者。 */
   private applyConversationArticle(operation: SyncOperationRecord, payload: Record<string, unknown>): void {
     if (operation.operationType !== 'RELATION_SET') throw new SyncApplyDeferredError('ConversationArticle requires RELATION_SET')
     const conversationId = this.requireLocalId(operation.syncSpaceId, 'conversation', text(payload.conversationSyncId))
@@ -394,13 +348,15 @@ export class DesktopAiHistoryApplier {
     this.database.prepare(
       'INSERT INTO llm_conversation_articles(conversation_id,article_id,title,link,original_content,summary,position,created_at) ' +
       'VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(conversation_id,article_id) DO UPDATE SET ' +
-      'title=excluded.title,link=excluded.link,original_content=excluded.original_content,summary=excluded.summary,position=excluded.position'
+      'title=excluded.title,link=excluded.link,original_content=excluded.original_content,summary=excluded.summary,' +
+      'position=excluded.position,created_at=excluded.created_at'
     ).run(
       conversationId, articleId, text(payload.title) ?? '', nullableText(payload.link), text(payload.originalContent) ?? '',
       nullableText(payload.summary), numberValue(payload.position, 0), numberValue(payload.createdAt, Date.now())
     )
   }
 
+  /** 引用关系以两个端点为主键，重建时唯一需要更新的业务字段是引用顺序。 */
   private applyCitationAnnotationRef(operation: SyncOperationRecord, payload: Record<string, unknown>): void {
     if (operation.operationType !== 'RELATION_SET') throw new SyncApplyDeferredError('CitationAnnotationRef requires RELATION_SET')
     const annotationId = this.requireLocalId(operation.syncSpaceId, 'citation_annotation', text(payload.annotationSyncId))
@@ -413,78 +369,54 @@ export class DesktopAiHistoryApplier {
     ).run(annotationId, citationId, numberValue(payload.refOrdinal, 0))
   }
 
-  private applyDelete(operation: SyncOperationRecord, versionToken?: string): void {
-    const mapping = this.identities.findBySyncId(operation.syncSpaceId, operation.entityType as SyncEntityType, operation.entitySyncId)
-    if (mapping && mapping.generation > operation.entityGeneration) return
-    this.state.recordTombstone(
-      operation.syncSpaceId,
-      operation.entityType,
-      operation.entitySyncId,
-      operation.entityGeneration,
-      versionToken ?? SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence),
-      Date.now(),
-      operation.operationId
-    )
-    this.blobs.removeOwnerReferences(
-      operation.syncSpaceId,
-      operation.replicationLaneId,
-      operation.entityType,
-      operation.entitySyncId,
-      operation.entityGeneration
-    )
-    if (!mapping) return
-    switch (operation.entityType) {
-      case 'conversation':
-        this.removeCascadeBlobReferences(operation.syncSpaceId, mapping.localId)
-        this.database.prepare('DELETE FROM llm_conversations WHERE id=?').run(mapping.localId)
-        break
-      case 'message':
-        this.removeMessageBlobReferences(operation.syncSpaceId, mapping.localId)
-        this.database.prepare('DELETE FROM llm_messages WHERE id=?').run(mapping.localId)
-        break
-      case 'tool_call': this.database.prepare('DELETE FROM llm_tool_calls WHERE id=?').run(mapping.localId); break
-      case 'context_ref': this.database.prepare('DELETE FROM llm_context_refs WHERE id=?').run(mapping.localId); break
-      case 'evidence_block': this.database.prepare('DELETE FROM llm_evidence_blocks WHERE id=?').run(mapping.localId); break
-      case 'citation_ref': this.database.prepare('DELETE FROM llm_citation_refs WHERE id=?').run(mapping.localId); break
-      case 'citation_annotation': this.database.prepare('DELETE FROM llm_citation_annotations WHERE id=?').run(mapping.localId); break
-      case 'conversation_article': this.deleteConversationArticleByRelationMapping(mapping.localId); break
-      case 'citation_annotation_ref': this.deleteAnnotationRefByRelationMapping(mapping.localId); break
-    }
+  /** 即使更高代先到，也保留删除来源并释放被删代次的附件引用。 */
+  private applyDelete(operation: SyncOperationRecord): void {
+    const { syncSpaceId, entityType, entitySyncId, entityGeneration: generation } = operation
+    const token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
+    this.state.recordTombstone(syncSpaceId, entityType, entitySyncId, generation, token, Date.now(), operation.operationId)
+    this.materializeTombstone({ syncSpaceId, entityType, entitySyncId, generation })
   }
 
+  /** 先释放精确代次的附件，再按当前身份判断业务行及级联引用是否属于本次删除。 */
+  materializeTombstone(input: { syncSpaceId: string; entityType: string; entitySyncId: string; generation: number }): void {
+    const { syncSpaceId, entitySyncId, generation } = input
+    const entityType = input.entityType as SyncEntityType
+    this.blobs.removeOwnerReferences(syncSpaceId, 'AI_HISTORY', entityType, entitySyncId, generation)
+    const mapping = this.identities.findBySyncId(syncSpaceId, entityType, entitySyncId)
+    if (!mapping || mapping.generation > generation) return
+    if (entityType === 'conversation_article') return this.deleteConversationArticleByRelationMapping(mapping.localId)
+    if (entityType === 'citation_annotation_ref') return this.deleteAnnotationRefByRelationMapping(mapping.localId)
+    const table = REQUIRED_AI_ENTITY_TABLES[entityType]
+    if (!table) throw new SyncApplyDeferredError('Unsupported AI_HISTORY deletion: ' + entityType)
+    if (entityType === 'conversation') this.removeCascadeBlobReferences(syncSpaceId, mapping.localId)
+    if (entityType === 'message') this.removeMessageBlobReferences(syncSpaceId, mapping.localId)
+    this.database.prepare(`DELETE FROM ${table} WHERE id=?`).run(mapping.localId)
+  }
+
+  /** 只合并当前实体同代可见历史；候选、胜者和业务行由外层应用事务一起提交。 */
   private mergeOperationPayload(operation: SyncOperationRecord): SyncOperationRecord {
-    const scope = {
-      syncSpaceId: operation.syncSpaceId,
-      entityType: operation.entityType,
-      entitySyncId: operation.entitySyncId,
-      entityGeneration: operation.entityGeneration
+    const { syncSpaceId, entityType, entitySyncId, entityGeneration } = operation
+    const stored = this.state.iterateEntityFieldCandidates({
+      syncSpaceId, entityType, entitySyncId, generation: entityGeneration
+    })
+    const { winners, pending } = mergePayloadVersions(this.mergeInputsForEntity(operation), stored)
+    for (const candidate of pending) this.state.retainFieldCandidate(candidate)
+    for (const winner of winners.values()) this.state.upsertFieldVersion(winner)
+
+    // 小字段只投影本次指定的列，完整 UPSERT 则必须重放其它字段先前胜出的值。
+    if (operation.operationType === 'FIELD_SET') {
+      const payload = JSON.parse(operation.payloadJson) as Record<string, unknown>
+      const value = JSON.parse(winners.get(String(payload.field))!.valueJson)
+      return { ...operation, payloadJson: canonicalJsonValue({ ...payload, value }) }
     }
-    const mergeInputs = this.mergeInputsForEntity(operation, scope)
-    const storedRows = [...this.state.iterateEntityFieldCandidates({
-      syncSpaceId: scope.syncSpaceId,
-      entityType: scope.entityType,
-      entitySyncId: scope.entitySyncId,
-      generation: scope.entityGeneration
-    })]
-    const operationByToken = new Map(mergeInputs.map((row) => [
-      SyncVersionToken.operation(row.actorIncarnationId, row.replicationLaneId, row.sequence), row
-    ]))
-    const storedByToken = new Map(storedRows.map((row) => [row.versionToken, row]))
-    const stored = this.storedFieldCandidateMap(storedRows)
-    this.retainIncomingFieldCandidates(scope, mergeInputs, operationByToken)
-    const winners = resolvePayloadFields(mergeInputs, stored)
-    this.persistFieldWinners(scope, winners, operationByToken, storedByToken)
-    return this.operationWithWinningPayload(operation, winners)
+    const merged = Object.fromEntries([...winners].map(([field, winner]) => [field, JSON.parse(winner.valueJson)]))
+    return { ...operation, payloadJson: canonicalJsonValue(merged) }
   }
 
-  private mergeInputsForEntity(
-    operation: SyncOperationRecord,
-    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
-  ): SyncOperationRecord[] {
-    const runtime = new SyncRuntimeRepository(this.database)
-    const retained = runtime.listOperationsForEntityForRecovery(scope).filter((row) =>
-      row.buildStatus !== 'REJECTED' && [undefined, 'APPLIED'].includes(this.state.findInbox(row.operationId)?.state))
-    const local = runtime.listGenesisCandidatesForEntity(scope).map((row) => ({
+  /** 远端操作只读取已应用历史；尚未纳入 Genesis 的本地修改按冻结的因果上下文参与合并。 */
+  private mergeInputsForEntity(operation: SyncOperationRecord): SyncOperationRecord[] {
+    const retained = this.runtime.listVisibleEntityOperations(operation)
+    const local = this.runtime.listGenesisCandidatesForEntity(operation).map((row) => ({
       ...operation,
       operationId: operationId(operation.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence),
       actorIncarnationId: row.actorIncarnationId,
@@ -495,84 +427,7 @@ export class DesktopAiHistoryApplier {
       causalContextJson: row.causalContextJson,
       payloadJson: resolveLlmSyncPayloadReferences(this.identities, operation.syncSpaceId, row.payloadJson)
     }))
-    return [...retained, ...local, operation]
-  }
-
-  private storedFieldCandidateMap(rows: SyncFieldVersionRecord[]): Map<string, SyncFieldCandidate[]> {
-    const stored = new Map<string, SyncFieldCandidate[]>()
-    for (const row of rows) {
-      const context = JSON.parse(row.causalContextJson ?? '{}')
-      const candidate: SyncFieldCandidate = {
-        versionToken: row.versionToken,
-        valueJson: row.valueJson,
-        logicalClock: row.logicalClock ?? 0,
-        observedGenesisBaselinesByLane: context.observedGenesisBaselinesByLane,
-        causalContext: Object.fromEntries((context.lanes ?? []).map((lane: {
-          replicationLaneId: string
-          actors: Array<{ actorIncarnationId: string; prefix: number }>
-        }) => [lane.replicationLaneId, Object.fromEntries(
-          lane.actors.map((actor) => [actor.actorIncarnationId, actor.prefix])
-        )]))
-      }
-      stored.set(row.fieldId, [...(stored.get(row.fieldId) ?? []), candidate])
-    }
-    return stored
-  }
-
-  private retainIncomingFieldCandidates(
-    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
-    mergeInputs: SyncOperationRecord[],
-    operationByToken: Map<string, SyncOperationRecord>
-  ): void {
-    for (const [fieldId, candidates] of payloadFieldCandidates(mergeInputs)) {
-      for (const candidate of candidates) {
-        const source = operationByToken.get(candidate.versionToken)
-        if (!source) throw new Error('Missing AI_HISTORY operation for field candidate ' + candidate.versionToken)
-        this.state.retainFieldCandidate({
-          ...scope,
-          fieldId,
-          versionToken: candidate.versionToken,
-          valueJson: candidate.valueJson,
-          sourceOperationId: source.operationId,
-          causalContextJson: source.causalContextJson,
-          logicalClock: source.logicalClock,
-          updatedAt: Date.now()
-        })
-      }
-    }
-  }
-
-  private persistFieldWinners(
-    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
-    winners: Map<string, SyncFieldCandidate>,
-    operationByToken: Map<string, SyncOperationRecord>,
-    storedByToken: Map<string, SyncFieldVersionRecord>
-  ): void {
-    for (const [fieldId, winner] of winners) {
-      const winnerSource = operationByToken.get(winner.versionToken)
-      const storedSource = storedByToken.get(winner.versionToken)
-      this.state.upsertFieldVersion({
-        ...scope,
-        fieldId,
-        versionToken: winner.versionToken,
-        sourceOperationId: winnerSource?.operationId ?? storedSource?.sourceOperationId ?? null,
-        valueJson: winner.valueJson,
-        causalContextJson: winnerSource?.causalContextJson ?? storedSource?.causalContextJson ?? null,
-        logicalClock: winnerSource?.logicalClock ?? storedSource?.logicalClock ?? null,
-        updatedAt: Date.now()
-      })
-    }
-  }
-
-  private operationWithWinningPayload(
-    operation: SyncOperationRecord,
-    winners: Map<string, SyncFieldCandidate>
-  ): SyncOperationRecord {
-    const payload = JSON.parse(operation.payloadJson) as Record<string, unknown>
-    const mergedPayload = operation.operationType === 'FIELD_SET'
-      ? { ...payload, value: JSON.parse(winners.get(String(payload.field))!.valueJson) }
-      : Object.fromEntries([...winners].map(([field, winner]) => [field, JSON.parse(winner.valueJson)]))
-    return { ...operation, payloadJson: canonicalJson(JSON.stringify(mergedPayload)) }
+    return [...local, ...retained, operation]
   }
 
   private materializePayload(operation: SyncOperationRecord): Record<string, unknown> {
@@ -636,15 +491,21 @@ export class DesktopAiHistoryApplier {
     return mapping
   }
 
+  /** 解析必需引用，映射或业务行尚未到达时交由 Inbox 延后应用。 */
   private requireLocalId(syncSpaceId: string, entityType: SyncEntityType, syncId: string | null): string {
     if (!syncId) throw new SyncApplyDeferredError('Missing ' + entityType + ' Sync ID dependency')
     const mapping = this.identities.findBySyncId(syncSpaceId, entityType, syncId)
     if (!mapping) throw new SyncApplyDeferredError('Missing ' + entityType + ' mapping ' + syncId)
+    this.requireAiEntityRow(entityType, mapping.localId, syncId)
+    return mapping.localId
+  }
+
+  /** 外键依赖必须指向真实业务行，不能只凭同步身份映射放行。 */
+  private requireAiEntityRow(entityType: SyncEntityType, localId: string, syncId: string): void {
     const table = REQUIRED_AI_ENTITY_TABLES[entityType]
-    if (table && !this.database.prepare(`SELECT 1 FROM ${table} WHERE id=? LIMIT 1`).get(mapping.localId)) {
+    if (table && !this.database.prepare(`SELECT 1 FROM ${table} WHERE id=? LIMIT 1`).get(localId)) {
       throw new SyncApplyDeferredError('Missing ' + entityType + ' entity ' + syncId)
     }
-    return mapping.localId
   }
 
   private optionalLocalId(syncSpaceId: string, entityType: SyncEntityType, syncId: string | null): string | null {
@@ -652,11 +513,17 @@ export class DesktopAiHistoryApplier {
     return this.identities.findBySyncId(syncSpaceId, entityType, syncId)?.localId ?? null
   }
 
-  private isDeletedGeneration(operation: SyncOperationRecord): boolean {
-    const row = this.database.prepare(
-      'SELECT generation FROM sync_entity_tombstone WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? LIMIT 1'
-    ).get(operation.syncSpaceId, operation.entityType, operation.entitySyncId) as { generation: number } | undefined
-    return Boolean(row && operation.operationType !== 'GLOBAL_DELETE' && operation.entityGeneration <= Number(row.generation))
+  /** 跨作者允许重建先于删除到达。墓碑封住同代及以前，存活映射只排除严格更早的代次。 */
+  private isObsoleteGeneration(operation: SyncOperationRecord): boolean {
+    const { syncSpaceId, entityType, entitySyncId, entityGeneration } = operation
+    return Boolean(this.database.prepare(`
+      SELECT 1 FROM sync_entity_tombstone
+      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND generation>=?
+      UNION ALL
+      SELECT 1 FROM sync_identity_mapping
+      WHERE sync_space_id=? AND entity_type=? AND sync_id=? AND generation>?
+      LIMIT 1
+    `).get(syncSpaceId, entityType, entitySyncId, entityGeneration, syncSpaceId, entityType, entitySyncId, entityGeneration))
   }
 
   private materializeLocator(syncSpaceId: string, locator: Record<string, unknown>): Record<string, unknown> {

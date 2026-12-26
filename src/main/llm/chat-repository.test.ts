@@ -261,7 +261,9 @@ describe('LlmChatRepository D2.6 persistence foundation', () => {
       repository.appendMessage(conversation.id, { id: 'user-1', role: 'USER', content: 'Question', now: 20 })
       repository.appendMessage(conversation.id, { id: 'assistant-old', role: 'ASSISTANT', content: 'Old answer', now: 30 })
 
-      const branch = repository.appendRegeneratedAssistant(conversation.id, 'assistant-old', 'CHAT', 40)
+      const branch = repository.appendRegeneratedAssistant({
+        conversationId: conversation.id, previousAssistantMessageId: 'assistant-old', requestTask: 'CHAT', now: 40
+      })
       expect(branch.previous).toMatchObject({ id: 'assistant-old', historyActive: false })
       expect(branch.assistant).toMatchObject({ role: 'ASSISTANT', status: 'STREAMING', historyActive: true, requestTask: 'CHAT' })
       expect(repository.getMessages(conversation.id).map((item) => [item.id, item.historyActive, item.status])).toEqual([
@@ -269,7 +271,9 @@ describe('LlmChatRepository D2.6 persistence foundation', () => {
         ['assistant-old', false, 'COMPLETE'],
         [branch.assistant.id, true, 'STREAMING']
       ])
-      expect(() => repository.appendRegeneratedAssistant(conversation.id, 'assistant-old', 'CHAT', 50)).toThrow(/最后一条 Assistant/)
+      expect(() => repository.appendRegeneratedAssistant({
+        conversationId: conversation.id, previousAssistantMessageId: 'assistant-old', requestTask: 'CHAT', now: 50
+      })).toThrow(/最后一条 Assistant/)
 
       expect(repository.updateConversationTitle(conversation.id, '  Renamed   chat  ', 60)).toMatchObject({ title: 'Renamed chat', updatedAt: 60 })
       expect(repository.deleteConversation(conversation.id)).toBe(true)
