@@ -1,3 +1,4 @@
+import type { LegacySources } from './sync-legacy-working-evidence'
 import { coverageDominates, type SyncSnapshotBundleWire, type SyncSnapshotShardWire,
   type SyncSnapshotStreamManifestWire } from '../../shared/sync-protocol'
 import { SYNC_REPLICATION_LANES, type SyncReplicationLane } from '../../shared/sync-runtime'
@@ -10,12 +11,13 @@ import { legacyBaselines } from './sync-legacy-genesis'
 import { describeLegacy, legacyHeader, legacyShard } from './sync-legacy-genesis-export'
 import { deletionSummary, persistedShard, sortSnapshotFieldVersions } from './sync-legacy-genesis-shards'
 import { mergeLegacyFields } from './sync-legacy-merge-fields'
-import { mergeActorFrontiers, mergeBlobIndexes, mergeCausal, mergeSummaries } from './sync-legacy-merge-metadata'
+import { aliasMembers, forwardingDeletions, mergeActorFrontiers, mergeBlobIndexes, mergeCausal, mergeSummaries } from './sync-legacy-merge-metadata'
 import { sha256Hex } from './sync-operation-canonicalizer'
 import { selectedCoverage } from './sync-snapshot-selection'
 import { SNAPSHOT_HASH_SCHEMA_VERSION, snapshotShardContentHash } from './sync-snapshot-wire'
 
 export interface LegacyRecoveryTarget {
+  readonly verified?: LegacySources
   readonly manifest: SyncSnapshotBundleWire | SyncSnapshotStreamManifestWire
   load(lane: string): SyncSnapshotShardWire
 }
@@ -46,8 +48,14 @@ export function mergeLegacy(source: GenesisAuthor, input: LegacyMerge): string {
   if (prior) return describeLegacy(source.runtime, { snapshotBundleId: bundleId, selectedLanes }).manifest.snapshotBundleId
   // 标识使用原字典序，实际裁决按父域优先顺序，避免先序列化已失去订阅的文章。
   const graph = new LegacyRecoveryGraph(selectedLanes)
+  // 先按原始输入解释各自别名；CORE_META 本次只取一次。
+  const left = legacyShard(source.runtime, id, 'CORE_META')
+  const right = target.load('CORE_META')
+  const aliases = { local: aliasMembers(left), target: aliasMembers(right) }
   const shards = SYNC_REPLICATION_LANES.filter(lane => selectedLanes.has(lane)).map(lane => mergeLane(graph, {
-    lane, local: legacyShard(source.runtime, id, lane), target: target.load(lane), space: bundle.syncSpaceId, now,
+    lane, space: bundle.syncSpaceId, now, aliases, verified: target.verified,
+    local: lane === 'CORE_META' ? left : legacyShard(source.runtime, id, lane),
+    target: lane === 'CORE_META' ? right : target.load(lane),
     localBaselineId: bundle.genesisBaselineId, targetBaselineId: remote.genesisBaselineId,
     frontier: mergeActorFrontiers(local.coverage[lane] ?? {}, remote.coverage[lane] ?? {})
   }))
@@ -68,6 +76,7 @@ export function mergeLegacy(source: GenesisAuthor, input: LegacyMerge): string {
 /** 每个域独立合并基线观察、前缀、墓碑和候选；未选择的域不借道 CORE_META 传播。 */
 function mergeLane(graph: LegacyRecoveryGraph, input: {
   lane: SyncReplicationLane; local: SyncSnapshotShardWire; target: SyncSnapshotShardWire; space: string; now: number
+  verified?: LegacySources; aliases: { local: ReadonlySet<string>; target: ReadonlySet<string> }
   localBaselineId: string; targetBaselineId: string | null; frontier: Record<string, number>
 }): SyncSnapshotShardWire {
   const { lane, local, target, now } = input
@@ -88,7 +97,8 @@ function mergeLane(graph: LegacyRecoveryGraph, input: {
     fieldVersionStateJson: stableJson(sortSnapshotFieldVersions(fieldVersions)),
     causalMetadataJson: mergeCausal(input, baselines),
     genesisCoverageJson: stableJson({ schemaVersion: 2, genesisBaselines: baselines, entityCount: entities.length }),
-    ...deletionSummary(deleted, Object.fromEntries(generations)), ...mergeBlobIndexes(input, entities, deleted), contentHash: '' }
+    ...deletionSummary(forwardingDeletions(deleted, summary.unproven), Object.fromEntries(generations)),
+    ...mergeBlobIndexes(input, entities), contentHash: '' }
   inspectLegacyConfig(wire)
   return { ...wire, contentHash: snapshotShardContentHash(wire, SNAPSHOT_HASH_SCHEMA_VERSION) }
 }

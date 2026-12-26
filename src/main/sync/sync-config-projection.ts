@@ -43,7 +43,10 @@ export class ConfigRegisters {
     const local = type === 'filter_rule' && !deleted ? this.bindFilter(op, { mapping }) : mapping
     if (!deleted) {
       const token = SyncVersionToken.operation(op.actorIncarnationId, op.replicationLaneId, op.sequence)
-      this.state.recordTombstone(op.syncSpaceId, type, op.entitySyncId, op.entityGeneration, token, Date.now(), op.operationId)
+      this.state.recordTombstone({
+        syncSpaceId: op.syncSpaceId, entityType: type, entitySyncId: op.entitySyncId,
+        generation: op.entityGeneration, versionToken: token, sourceOperationId: op.operationId
+      })
     }
     // 同一 Feed 的其他配置必须在本成员墓碑生效之后再参与选胜。
     if (local) remove(local.localId)

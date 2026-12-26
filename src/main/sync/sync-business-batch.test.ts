@@ -766,7 +766,10 @@ it.each([true, false])('binds an explicit same-generation group alias only when 
         VALUES('space','group','local-group','G1',2,1,1)`)
     new DesktopSyncAliasResolver(db, state).applyEdge('space', { targetEntityType: 'group', leftSyncId: 'G1',
       leftGeneration: GENERATION, rightSyncId: 'G2', rightGeneration: GENERATION })
-    if (!live) state.recordTombstone('space', 'group', 'G2', GENERATION, 'deleted')
+    if (!live) state.recordTombstone({
+      syncSpaceId: 'space', entityType: 'group', entitySyncId: 'G2', generation: GENERATION,
+      versionToken: 'deleted'
+    })
     apply(operation(1, { groupSyncId: 'G2', groupGeneration: GENERATION }, { entityType: 'feed',
       entitySyncId: 'remote-feed', entityGeneration: GENERATION, replicationLaneId: 'LIBRARY' }))
     expect(db.prepare("SELECT group_id FROM feeds WHERE id='feed'").get()?.group_id)

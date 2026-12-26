@@ -1,5 +1,6 @@
 import type { SyncOperationEnvelope } from '../../shared/sync-protocol'
 import type { DatabaseSync } from 'node:sqlite'
+import { SYNC_ARTICLE_FULL_CONTENT_FIELD } from './sync-blob-payload'
 import { REVERSIBLE_FIELDS } from './sync-business-components'
 import { resolveCapturedField } from './sync-business-history'
 import type { SyncFieldVersionRecord as Version, SyncStateRepository } from './sync-state-repository'
@@ -140,6 +141,17 @@ export function restoreLegacyRegisters(state: SyncStateRepository, registers: Le
   return restored
 }
 
+/** 同一业务字段可有多种旧名。取值和选胜使用产品列，原始候选仍用签名中的字段名。 */
+export function legacyEntityField(type: string, field: string): string {
+  if (type === 'feed' && field === 'groupId') return 'groupSyncId'
+  if (type === 'feed' && field === 'title') return 'name'
+  if (type !== 'article') return field
+  if (field === 'feedId') return 'feedSyncId'
+  if (field === 'link') return 'url'
+  if (field === 'date') return 'publishedAt'
+  return field === SYNC_ARTICLE_FULL_CONTENT_FIELD ? 'fullContentHash' : field
+}
+
 /** 老式字段映射没有独立值，必须核对复合身份和实体列，不能将缺列解释为 null。 */
 export function* legacyMapRows(raw: unknown, entities: LegacyEntity[]): Generator<Raw> {
   const parsed = raw as { fields?: Record<string, Record<string, string>> }
@@ -161,8 +173,9 @@ function* mapFields(owner: LegacyEntity, fields: Record<string, string>): Genera
   const key = entityType + ':' + entitySyncId
   if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw new Error('Snapshot field-version map is invalid for entity: ' + key)
   for (const [fieldId, versionToken] of Object.entries(fields)) {
-    if (!Object.hasOwn(owner.fields, fieldId)) throw new Error('Snapshot field-version has no matching field value: ' + key + '/' + fieldId)
-    yield { entityType, entitySyncId, fieldId, versionToken, valueJson: JSON.stringify(owner.fields[fieldId]) }
+    const keyInEntity = Object.hasOwn(owner.fields, fieldId) ? fieldId : legacyEntityField(entityType, fieldId)
+    if (!Object.hasOwn(owner.fields, keyInEntity) || owner.fields[keyInEntity] === undefined) throw new Error('Snapshot field-version has no matching field value: ' + key + '/' + fieldId)
+    yield { entityType, entitySyncId, fieldId, versionToken, valueJson: JSON.stringify(owner.fields[keyInEntity]) }
   }
 }
 

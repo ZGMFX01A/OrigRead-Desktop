@@ -128,7 +128,10 @@ describe('DesktopSnapshotInstallService', () => {
       const installer = createSnapshotInstaller({ database: db, runtime, state })
       const lanes = new Set(['CORE_META', 'AUTH', 'LIBRARY'])
       if (deleted) {
-        state.recordTombstone('alias-parent', 'group', deleted, 3, 'deleted', 100)
+        state.recordTombstone({
+          syncSpaceId: 'alias-parent', entityType: 'group', entitySyncId: deleted, generation: 3,
+          versionToken: 'deleted', deletedAt: 100
+        })
         expect(() => installer.install(1, signed, { now: 100, selectedLanes: lanes })).toThrowError(/Missing group dependency/)
         expect(db.prepare('SELECT 1 FROM feeds').get()).toBeUndefined()
         return

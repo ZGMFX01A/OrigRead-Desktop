@@ -18,8 +18,11 @@ export class SnapshotDeletions {
         )
       }
     }
-    this.deps.state.recordTombstone(syncSpaceId, entityType, entitySyncId, generation,
-      tombstone.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${entitySyncId}`, tombstone.deletedAt ?? now)
+    this.deps.state.recordTombstone({
+      syncSpaceId, entityType, entitySyncId, generation,
+      versionToken: tombstone.versionToken ?? `TOMBSTONE|${snapshotBundleId}|${entitySyncId}`,
+      deletedAt: tombstone.deletedAt ?? now
+    })
     this.deps.aliases.reconcileDeleteWins(syncSpaceId, { entityType, syncId: entitySyncId, generation }, now)
     if (history) {
       history.materializeTombstone({ syncSpaceId, entityType, entitySyncId, generation })

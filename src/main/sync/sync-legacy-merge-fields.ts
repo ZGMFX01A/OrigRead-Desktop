@@ -1,11 +1,13 @@
+import { requireEffect, type LegacySources } from './sync-legacy-working-evidence'
+import { REVERSIBLE_FIELDS } from './sync-business-components'
 import type { SyncSnapshotShardWire } from '../../shared/sync-protocol'
 import type { SyncReplicationLane } from '../../shared/sync-runtime'
 import { SYNC_ARTICLE_FULL_CONTENT_FIELD } from './sync-blob-payload'
 import { resolveCapturedField } from './sync-business-history'
 import { type GenesisEntity, type LanePayload, type SnapshotTombstoneRow, stableJson } from './sync-genesis-model'
 import type { GenesisFieldVersionSnapshot } from './sync-genesis-field-capture'
-import { legacyMapRows, readLegacyRegisters } from './sync-legacy-alias-fields'
-import { decodeLegacyShard } from './sync-legacy-install-codec'
+import { legacyEntityField } from './sync-legacy-alias-fields'
+import { decodedRegisters, decodeLegacyShard } from './sync-legacy-install-codec'
 import { parentRelation } from './sync-paged-field-resolver'
 import { sameRelationOrigin } from './sync-signed-fields'
 import { SyncSnapshotCausalFactsReader } from './sync-snapshot-causal-facts'
@@ -19,22 +21,38 @@ interface Side {
   readonly entity: GenesisEntity
   readonly fields: Fields
 }
-interface Context { space: string; now: number; lane: SyncReplicationLane; baselineId: string }
+interface Context {
+  space: string; now: number; lane: SyncReplicationLane; baselineId: string
+  aliases?: ReadonlySet<string>; verified?: LegacySources
+}
 
-/** 正文哈希在实体与寄存器中分别沿用原字段名，不将协议字段暴露为普通业务属性。 */
-function businessField(type: string, field: string): string {
-  return type === 'article' && field === SYNC_ARTICLE_FULL_CONTENT_FIELD ? 'fullContentHash' : field
+/** 只为已核验的旧令牌表恢复原操作时钟；禁止借同一 Dot 给未签名字段赋予时序。 */
+function withEvidence(versions: ReadonlyMap<string, Version>, verified?: LegacySources): Candidates {
+  const result = new Map(versions)
+  if (!verified?.size) return result
+  for (const [token, field] of versions) {
+    const op = verified.get(token)
+    if (!op) continue
+    requireEffect(field, op)
+    result.set(token, { ...field, logicalClock: op.logicalClock, causalContextJson: op.causalContextJson })
+  }
+  return result
 }
 
 /** 只为旧包实际持有、但尚未引入寄存器的字段补 Genesis，不能捏造空正文版本。 */
 function missingVersions(context: Context, entity: GenesisEntity, existing: Fields): Fields {
   const { entityType, entitySyncId, generation, fields } = entity
   const result = new Map(existing)
+  // 同代成员可以共用显示行，不能从显示列伪造另一成员的永久候选。
+  const shared = context.aliases?.has(JSON.stringify([entityType, entitySyncId, generation]))
+    ? REVERSIBLE_FIELDS.get(entityType) : undefined
+  const represented = new Set([...existing.keys()].map(name => legacyEntityField(entityType, name)))
   for (const [name, value] of Object.entries(fields)) {
     const body = entityType === 'article' && name === 'fullContentHash'
     if (value === undefined || (body && value == null)) continue
     const fieldId = body ? SYNC_ARTICLE_FULL_CONTENT_FIELD : name
-    if (result.has(fieldId)) continue
+    const column = legacyEntityField(entityType, fieldId)
+    if (represented.has(column) || shared?.includes(column)) continue
     const versionToken = SyncVersionToken.genesis(context.baselineId, context.lane, entitySyncId, fieldId)
     result.set(fieldId, new Map([[versionToken, {
       syncSpaceId: context.space, entityType, entitySyncId, entityGeneration: generation, fieldId, versionToken,
@@ -47,22 +65,28 @@ function missingVersions(context: Context, entity: GenesisEntity, existing: Fiel
 /** 与安装共用旧 Android 列表、缺省类型和字段映射解码；按实体再按字段建一次索引。 */
 function indexSide(context: Context, wire: SyncSnapshotShardWire): Map<string, Side> {
   const { entities, raw } = decodeLegacyShard(wire)
-  const rows = raw == null ? [] : Array.isArray(raw) ? raw : legacyMapRows(raw, entities)
-  const registers = readLegacyRegisters(context, entities, rows)
+  const decoded = decodedRegisters({ syncSpaceId: context.space, now: context.now }, raw, entities)
+  const verified = decoded?.map ? context.verified : undefined
   const byEntity = new Map<string, Fields>()
-  for (const versions of registers.values()) {
+  for (const versions of decoded?.registers.values() ?? []) {
     const first = versions.values().next().value!
     const key = first.entityType + ':' + first.entitySyncId
     const fields = byEntity.get(key) ?? new Map<string, Candidates>()
-    fields.set(first.fieldId, new Map(versions))
+    fields.set(first.fieldId, withEvidence(versions, verified))
     byEntity.set(key, fields)
   }
+  return indexEntities(context, entities, byEntity)
+}
+
+/** 每个原始身份只允许一行实体，声明版本缺席时才按旧包规则补全初始字段。 */
+function indexEntities(context: Context, entities: ReturnType<typeof decodeLegacyShard>['entities'], byEntity: Map<string, Fields>) {
   const result = new Map<string, Side>()
   for (const rawEntity of entities) {
     const entity = { ...rawEntity, generation: rawEntity.generation ?? 0 }
     const key = entity.entityType + ':' + entity.entitySyncId
     const current = byEntity.get(key) ?? new Map<string, Candidates>()
     const fields = context.lane === 'AUTH' || context.lane === 'CORE_META' ? current : missingVersions(context, entity, current)
+    if (result.has(key)) throw new Error('SNAPSHOT_CORRUPTED: duplicate recovery entity ' + key)
     result.set(key, { entity, fields })
   }
   return result
@@ -104,31 +128,46 @@ function pinParent(type: string, winners: Map<string, Version>, fields: Fields):
   return { [relation.generation]: origin ? JSON.parse(origin.valueJson) : null }
 }
 
-/** 候选只在所属实体、代次与字段内合并；保留败者供后续撤销或继续合并。 */
-function resolveBoth(lane: SyncReplicationLane, local: Side, target: Side): Side {
+/** 两侧共同按原始字段和 token 归并，再以业务列聚合选胜，防止旧 groupId 被 groupSyncId 遮挡。 */
+function logicalFields(type: string, fields: Fields): Fields {
+  const grouped: Fields = new Map()
+  for (const [name, rows] of fields) {
+    const field = legacyEntityField(type, name)
+    const prior = grouped.get(field)
+    grouped.set(field, prior ? combine(prior, rows) : rows)
+  }
+  return grouped
+}
+
+/** 正文和父引用都取最终版本的值，不能把旧业务行与新引用索引拼接。 */
+function projectSide(lane: SyncReplicationLane, local: Side, target?: Side): Side {
+  if (lane === 'CORE_META' || lane === 'AUTH') return local
   const fields = new Map(local.fields)
-  for (const [field, rows] of target.fields) {
+  for (const [field, rows] of target?.fields ?? []) {
     const previous = fields.get(field)
     fields.set(field, previous ? combine(previous, rows) : rows)
   }
+  const type = local.entity.entityType
+  const logical = logicalFields(type, fields)
   const winners = new Map<string, Version>()
-  const values = { ...local.entity.fields, ...target.entity.fields }
-  for (const [field, candidates] of fields) {
+  const values = { ...local.entity.fields, ...target?.entity.fields }
+  for (const field of Object.keys(values)) if (legacyEntityField(type, field) !== field) delete values[field]
+  for (const [field, candidates] of logical) {
     requireEvidence(candidates, lane)
     const winner = resolveCapturedField(candidates, field)
     winners.set(field, winner)
-    values[businessField(local.entity.entityType, field)] = JSON.parse(winner.valueJson)
+    values[field] = JSON.parse(winner.valueJson)
   }
-  const parent = pinParent(local.entity.entityType, winners, fields)
+  const parent = pinParent(type, winners, logical)
   return { entity: { ...local.entity, fields: { ...values, ...parent } }, fields }
 }
 
-/** 删除胜过同代实体；只有两边都有相同代次时才参与字段裁决。 */
+/** 高代次胜过旧代；单侧同样可能有多条候选。 */
 function survivingSide(lane: SyncReplicationLane, a: Side | undefined, b: Side | undefined): Side {
-  if (!a) return b!
-  if (!b || a.entity.generation > b.entity.generation) return a
-  if (b.entity.generation > a.entity.generation) return b
-  return resolveBoth(lane, a, b)
+  if (!a) return projectSide(lane, b!)
+  if (!b || a.entity.generation > b.entity.generation) return projectSide(lane, a)
+  if (b.entity.generation > a.entity.generation) return projectSide(lane, b)
+  return projectSide(lane, a, b)
 }
 
 /** 仅输出协议列，排除本机操作 ID、更新时间与存储状态。 */
@@ -141,12 +180,13 @@ function toWire(row: Version): GenesisFieldVersionSnapshot {
 /** AUTH 与 CORE_META 的实体只能来自本端。授权对象必须先由正式账本接受。 */
 export function mergeLegacyFields(input: {
   space: string; lane: SyncReplicationLane; now: number; deleted: SnapshotTombstoneRow[]
+  verified?: LegacySources; aliases?: { local: ReadonlySet<string>; target: ReadonlySet<string> }
   local: SyncSnapshotShardWire; localBaselineId: string; target: SyncSnapshotShardWire; targetBaselineId: string
 }): LanePayload {
   const { lane } = input
-  const local = indexSide({ ...input, baselineId: input.localBaselineId }, input.local)
+  const local = indexSide({ ...input, aliases: input.aliases?.local, verified: undefined, baselineId: input.localBaselineId }, input.local)
   const core = lane === 'AUTH' || lane === 'CORE_META'
-  const target = core ? new Map<string, Side>() : indexSide({ ...input, baselineId: input.targetBaselineId }, input.target)
+  const target = core ? new Map<string, Side>() : indexSide({ ...input, aliases: input.aliases?.target, baselineId: input.targetBaselineId }, input.target)
   const deleted = new Map(input.deleted.map(row => [row.entityType + ':' + row.entitySyncId, row.generation]))
   const entities: GenesisEntity[] = []
   const fieldVersions: GenesisFieldVersionSnapshot[] = []

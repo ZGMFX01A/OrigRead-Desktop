@@ -111,7 +111,9 @@ it('creates and renames a mapped group without resurrecting deleted generations'
     expect(() => applier.apply({ ...operation, sequence: 3 })).toThrow('Group belongs to another account')
     expect(db.prepare('SELECT name FROM groups WHERE id=?').get(mapping.local_id)).toEqual({ name: 'new' })
     db.prepare('UPDATE groups SET account_id=? WHERE id=?').run(account, mapping.local_id)
-    state.recordTombstone('space', 'group', 'remote', 0, 'deleted')
+    state.recordTombstone({
+      syncSpaceId: 'space', entityType: 'group', entitySyncId: 'remote', generation: 0, versionToken: 'deleted'
+    })
     db.prepare('DELETE FROM groups WHERE id=?').run(mapping.local_id)
     applier.apply(operation)
     expect(db.prepare('SELECT id FROM groups WHERE id=?').get(mapping.local_id)).toBeUndefined()

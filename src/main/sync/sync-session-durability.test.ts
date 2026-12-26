@@ -1,3 +1,5 @@
+import { SyncLocalRecoverySnapshotRequiredError } from './sync-snapshot-install-model'
+import { mergeLegacyFields } from './sync-legacy-merge-fields'
 import { preparePagedTail, replayPagedTail } from './sync-paged-snapshot-tail'
 import { withSnapshotCancellation } from './sync-snapshot-execution'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
@@ -458,7 +460,10 @@ it('订阅删除与对端新增正文并发，复活订阅不能继承旧代文�
   const feed = identity.findByLocalId('space', 'feed', 'parent')!
   const article = identity.findByLocalId('space', 'article', 'child')!
   const versionToken = SyncVersionToken.operation('writer', 'LIBRARY', 1)
-  state.recordTombstone('space', 'feed', feed.syncId, 0, versionToken, 2)
+  state.recordTombstone({
+    syncSpaceId: 'space', entityType: 'feed', entitySyncId: feed.syncId, generation: 0, versionToken,
+    deletedAt: 2
+  })
   identity.updateMappings([{ ...feed, generation: 1 }])
   sql.prepare('DELETE FROM articles WHERE id=?').run('child')
   const local = genesis.run({ ...input, now: 3 })
@@ -576,7 +581,10 @@ function ownerRevival(source: Local) {
   const feed = identity.findByLocalId('space', 'feed', 'feed')!
   const article = identity.findByLocalId('space', 'article', 'article')!
   for (const row of [feed, article]) {
-    state.recordTombstone('space', row.entityType, row.syncId, row.generation, 'removed', 2)
+    state.recordTombstone({
+      syncSpaceId: 'space', entityType: row.entityType, entitySyncId: row.syncId, generation: row.generation,
+      versionToken: 'removed', deletedAt: 2
+    })
     identity.updateMappings([{ ...row, generation: row.generation + 1, updatedAt: 3 }])
   }
   const context = control.currentWritableContext(1, 4)!
@@ -602,7 +610,10 @@ it('无检查点的单 OWNER 工作包复用被删订阅和文章的本机键，
   const localArticle = target.identity.findBySyncId('space', 'article', article.syncId)!
   target.sql.prepare('DELETE FROM articles WHERE id=?').run(localArticle.localId)
   target.sql.prepare('DELETE FROM feeds WHERE id=?').run(localFeed.localId)
-  for (const row of [localFeed, localArticle]) target.state.recordTombstone('space', row.entityType, row.syncId, row.generation, 'removed', 13)
+  for (const row of [localFeed, localArticle]) target.state.recordTombstone({
+    syncSpaceId: 'space', entityType: row.entityType, entitySyncId: row.syncId, generation: row.generation,
+    versionToken: 'removed', deletedAt: 13
+  })
   target.installer.install(1, revived, { now: 14, selectedLanes: READER_LANES })
   expect(target.sql.prepare('SELECT a.id,a.feed_id,a.is_starred FROM articles a JOIN feeds f ON f.id=a.feed_id').all())
     .toEqual([{ id: localArticle.localId, feed_id: localFeed.localId, is_starred: 1 }])
@@ -866,4 +877,66 @@ it.each(['bundle', 'stream'])('旧快照作者授权撤销后，即使本机公�
   expect(() => target.installer.activateAfterTail(1, old)).toThrow('original signed Snapshot')
   await expect(resumeLegacySession(target, bundle, mode)).rejects.toThrow('not active in the AUTH ledger')
   expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+})
+
+/** 保留作者签名，单独替换一个测试分片后重新计算完整根。 */
+function resignLegacy(source: Local, bundle: SyncSnapshotBundleWire, edit: (row: SyncSnapshotShardWire) => SyncSnapshotShardWire) {
+  const shards = bundle.shards.map(edit).map(row => ({ ...row, contentHash: snapshotShardContentHash(row, bundle.hashSchemaVersion) }))
+  const unsigned = { ...bundle, shards, rootHash: snapshotRootHash({ ...bundle, shards }), authorSignature: null }
+  return { ...unsigned, authorSignature: source.keys.signBase64(bundle.authorDeviceId!, snapshotSigningMaterial(unsigned)) }
+}
+
+it('旧包反向发布时，已验签收藏的令牌映射必须带回原始时钟与向量', () => {
+  const source = profile()()
+  const { id, envelope } = provisionalStar(source)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'legacy-token', now: 10 })
+  const token = SyncVersionToken.operation('peer', 'ARTICLE_STATE', 1)
+  const bundle = resignLegacy(source, source.genesis.exportWire(cut.snapshotBundleId), shard => {
+    if (shard.replicationLaneId !== 'ARTICLE_STATE') return shard
+    return { ...shard, fieldVersionStateJson: JSON.stringify({ ['article:' + id]: { isStarred: token } }) }
+  })
+  const receiver = legacyReader(source)
+  receiveStar(receiver, envelope)
+  receiver.state.upsertFieldVersion({ syncSpaceId: 'space', entityType: 'article', entitySyncId: id, entityGeneration: 0,
+    fieldId: 'isStarred', valueJson: 'false', sourceOperationId: null, updatedAt: 1,
+    versionToken: SyncVersionToken.genesis('previous', 'ARTICLE_STATE', id, 'isStarred') })
+  receiver.state.upsertCoverage({ space: 'space', lane: 'LIBRARY', actor: 'compacted' }, { stableGcPrefix: 4 })
+  try {
+    receiver.installer.install(1, bundle, { now: 12, selectedLanes: READER_LANES })
+    throw new Error('expected recovery before overwriting compacted history')
+  } catch (error) {
+    // 必须由安装器返回已核实来源，合并阶段不能向发件人再取另一份证据。
+    if (!(error instanceof SyncLocalRecoverySnapshotRequiredError)) throw error
+    const target = bundle.shards.find(row => row.replicationLaneId === 'ARTICLE_STATE')!
+    const local = { ...target, entityStateJson: '{"entities":[]}', fieldVersionStateJson: '[]' }
+    const merged = mergeLegacyFields({ space: 'space', lane: 'ARTICLE_STATE', now: 13, local, target, deleted: [],
+      verified: error.verified, localBaselineId: 'local', targetBaselineId: cut.genesisBaselineId })
+    expect(merged.fieldVersions.find(row => row.versionToken === token)).toMatchObject({
+      logicalClock: envelope.logicalClock, causalContextJson: envelope.causalContextJson
+    })
+  }
+})
+
+it('暂停文章域时，已签的 AUTH 只能保留单一账本', () => {
+  const source = profile()()
+  const { id } = provisionalStar(source)
+  const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'mixed-auth', now: 10 })
+  const target = legacyReader(source)
+  const selectedLanes = new Set(['CORE_META', 'AUTH'] as const)
+  target.state.upsertCoverage({ space: 'space', lane: 'CORE_META', actor: 'compacted' }, { stableGcPrefix: 1 })
+  for (const attack of ['entity', 'field', 'deletion']) {
+    const bundle = resignLegacy(source, source.genesis.exportWire(cut.snapshotBundleId), shard => {
+      if (shard.replicationLaneId !== 'AUTH') return shard
+      const auth = JSON.parse(shard.entityStateJson)
+      if (attack === 'deletion') {
+        const deleted = [{ entityType: 'article', entitySyncId: id, generation: 0, versionToken: 'deleted' }]
+        return { ...shard, deletionSummaryJson: JSON.stringify(deleted), deletionGenerationSummaryJson: JSON.stringify({ deleted }) }
+      }
+      if (attack === 'field') return { ...shard, fieldVersionStateJson: JSON.stringify({ 'auth_ledger:space:auth': { objects: 'v' } }) }
+      const article = { entityType: 'article', entitySyncId: id, generation: 0, fields: { isStarred: true } }
+      return { ...shard, entityStateJson: JSON.stringify({ ...auth, entities: [...auth.entities, article] }) }
+    })
+    expect(() => target.installer.install(1, bundle, { now: 12, selectedLanes })).toThrow(/AUTH Snapshot/)
+    expect(target.sql.prepare('SELECT 1 FROM articles').get()).toBeUndefined()
+  }
 })

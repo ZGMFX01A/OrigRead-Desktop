@@ -137,13 +137,9 @@ function checkpointPayload(json: string): Record<string, unknown> {
   return payload
 }
 
-/** 旧包的 AUTH 实体必须是唯一的非空账本。 */
+/** 解码器已核验 AUTH 单一归属；此处核验账本对象及其唯一身份。 */
 export function legacyAuthObjects(entities: LegacyEntity[]): SyncAuthProtocolObject[] {
-  const ledgerEntities = entities.filter((entity) => entity.entityType === 'auth_ledger')
-  if (ledgerEntities.length !== 1) {
-    throw new SnapshotCorruptedError('AUTH Snapshot must contain exactly one auth_ledger entity')
-  }
-  const rawObjects = ledgerEntities[0]!.fields.objects
+  const rawObjects = entities[0]!.fields.objects
   if (!Array.isArray(rawObjects) || rawObjects.length === 0) {
     throw new SnapshotCorruptedError('AUTH Snapshot is missing signed ledger objects')
   }

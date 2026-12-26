@@ -22,7 +22,8 @@ export function sortSnapshotFieldVersions(
 }
 
 /** 旧协议的合并摘要与独立摘要必须由相同的墓碑/代次事实派生。 */
-export function deletionSummary(deleted: SnapshotTombstoneRow[], generations: Record<string, number>) {
+type WireDeletion = Omit<SnapshotTombstoneRow, 'versionToken'> & { versionToken?: string }
+export function deletionSummary(deleted: WireDeletion[], generations: Record<string, number>) {
   return { deletionGenerationSummaryJson: stableJson({ schemaVersion: 1, deleted, generations }),
     deletionSummaryJson: stableJson(deleted), generationSummaryJson: stableJson(generations) }
 }

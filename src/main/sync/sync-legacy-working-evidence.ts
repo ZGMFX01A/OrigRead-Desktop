@@ -85,7 +85,7 @@ function verifyOriginal(deps: Dependencies, field: Version, map: boolean): SyncO
 }
 
 /** 旧包中签名过的实体、代次、字段与取值必须同时匹配原操作，不信任同一转发包的其他声明。 */
-function requireEffect(field: Version, original: SyncOperationEnvelope): void {
+export function requireEffect(field: Version, original: SyncOperationEnvelope): void {
   if (original.entityType !== field.entityType || original.entitySyncId !== field.entitySyncId ||
       original.entityGeneration !== field.entityGeneration) throw new Error('SNAPSHOT_CORRUPTED: provisional field identity mismatch')
   const values = evidenceFields(original)

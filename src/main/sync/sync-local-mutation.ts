@@ -154,8 +154,10 @@ export class LocalMutationWriter {
     }
     const versionToken = SyncVersionToken.operation(actorIncarnationId, replicationLaneId, sequence)
     if (change.kind === 'GLOBAL_DELETE') {
-      this.ports.state.recordTombstone(syncSpaceId, entityType, entitySyncId, entityGeneration,
-        versionToken, row.createdAt, sourceOperationId)
+      this.ports.state.recordTombstone({
+        syncSpaceId, entityType, entitySyncId, generation: entityGeneration, versionToken, deletedAt: row.createdAt,
+        sourceOperationId
+      })
       return
     }
     const fields = change.kind === 'UPSERT' ? change.fields : { [change.field]: change.value }

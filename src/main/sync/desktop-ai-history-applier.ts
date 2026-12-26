@@ -373,7 +373,10 @@ export class DesktopAiHistoryApplier {
   private applyDelete(operation: SyncOperationRecord): void {
     const { syncSpaceId, entityType, entitySyncId, entityGeneration: generation } = operation
     const token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
-    this.state.recordTombstone(syncSpaceId, entityType, entitySyncId, generation, token, Date.now(), operation.operationId)
+    this.state.recordTombstone({
+      syncSpaceId, entityType, entitySyncId, generation, versionToken: token,
+      sourceOperationId: operation.operationId
+    })
     this.materializeTombstone({ syncSpaceId, entityType, entitySyncId, generation })
   }
 

@@ -271,8 +271,10 @@ describe('Local mutation identity and rollback boundaries', () => {
     // 重现旧客户端仅写出错误删除、默认组业务行仍在的持久状态。
     const invalid = allocator.allocate(context, 'LIBRARY', { entityType: 'group', entitySyncId: group.syncId,
       entityGeneration: group.generation, mutationType: 'GLOBAL_DELETE', payloadJson: '{}' })
-    state.recordTombstone(SPACE, 'group', group.syncId, group.generation,
-      SyncVersionToken.operation(actorIncarnationId, 'LIBRARY', invalid.sequence))
+    state.recordTombstone({
+      syncSpaceId: SPACE, entityType: 'group', entitySyncId: group.syncId, generation: group.generation,
+      versionToken: SyncVersionToken.operation(actorIncarnationId, 'LIBRARY', invalid.sequence)
+    })
     expect(capture.library.bootstrapCurrentLibraryState(1)).toBe(true)
     const restored = runtime.listPendingOutbox(SPACE).find(row => row.entityType === 'group' && row.entityGeneration === 1)!
     expect(restored.actorIncarnationId).not.toBe(actorIncarnationId)
@@ -345,7 +347,10 @@ describe('Local mutation identity and rollback boundaries', () => {
     const feed = identities.findByLocalId(SPACE, 'feed', 'feed-force')!
     const type = 'rsshub_subscription_source'
     const config = configRuleSyncId(type, feed.syncId)
-    state.recordTombstone(SPACE, type, config, 4, SyncVersionToken.operation('peer', 'CONFIG', 1))
+    state.recordTombstone({
+      syncSpaceId: SPACE, entityType: type, entitySyncId: config, generation: 4,
+      versionToken: SyncVersionToken.operation('peer', 'CONFIG', 1)
+    })
     library.setRssHubSourceUrl('feed-force', 'rsshub://new/route')
     expect(identities.findBySyncId(SPACE, type, config)?.generation).toBe(5)
     expect(runtime.listPendingOutbox(SPACE).find(row => row.entitySyncId === config)?.entityGeneration).toBe(5)

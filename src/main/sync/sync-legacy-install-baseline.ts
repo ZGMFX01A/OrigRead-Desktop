@@ -2,29 +2,16 @@ import { legacyBaselines } from './sync-legacy-genesis'
 import type { SyncSnapshotShardWire } from '../../shared/sync-protocol'
 import type { SyncReplicationLane } from '../../shared/sync-runtime'
 import type { SyncAliasEdgePayloadV1 } from './sync-alias-protocol'
-import { legacyMapRows, projectLegacyAliases, readLegacyRegisters, restoreLegacyRegisters, type LegacyEntity } from './sync-legacy-alias-fields'
+import { projectLegacyAliases, restoreLegacyRegisters, type LegacyEntity } from './sync-legacy-alias-fields'
 import { verifyLegacyWorking, type LegacySources } from './sync-legacy-working-evidence'
-import { decodeLegacyShard, legacyTombstones } from './sync-legacy-install-codec'
+import { decodedRegisters, decodeLegacyShard, legacyTombstones } from './sync-legacy-install-codec'
 import { legacyAuthObjects, requireLedger } from './sync-snapshot-install-auth'
 import { installLegacyBlobs } from './sync-snapshot-install-blobs'
 import { SnapshotDeletions } from './sync-snapshot-install-deletions'
 import { SnapshotEntityBatch } from './sync-snapshot-install-entities'
 import { persistSnapshotCatalog } from './sync-snapshot-install-journal'
-import { type InstallDependencies, type LegacyInstall, SnapshotCorruptedError } from './sync-snapshot-install-model'
+import { type InstallDependencies, type LegacyInstall, type SnapshotTombstone, SnapshotCorruptedError } from './sync-snapshot-install-model'
 import { CONFIG_TYPES, deletionOrder, ENTITY_TYPES, rank } from './sync-snapshot-selection'
-
-/** 旧数组保留所有候选；旧映射只允许使用同一分片中对应业务列的原值。 */
-function decodedRegisters(input: LegacyInstall, raw: unknown, entities: LegacyEntity[]) {
-  if (raw === undefined) return
-  try {
-    const rows = Array.isArray(raw) ? raw : legacyMapRows(raw, entities)
-    const registers = readLegacyRegisters({ space: input.syncSpaceId, now: input.now }, entities, rows)
-    return { registers, map: !Array.isArray(raw) }
-  } catch (error) {
-    // 解码和归属校验失败属于输入损坏；存储失败不在这里包装。
-    throw new SnapshotCorruptedError(`Failed to parse fieldVersionStateJson: ${error instanceof Error ? error.message : String(error)}`)
-  }
-}
 
 /** 只在校验器确实需要临时授权证据时迭代选中阅读库域，不加载暂停的业务字段。 */
 function* workingLanes(input: LegacyInstall) {
@@ -38,6 +25,11 @@ function* workingLanes(input: LegacyInstall) {
 
 /** 包含未经稳定授权的可逆字段时，必须在覆盖任何本机状态前取得原操作与撤销证据。 */
 export function verifyWorkingSources(deps: InstallDependencies, input: LegacyInstall): LegacySources {
+  // 本机稳定前缀领先时不会进入安装事务，必须在分流前完成目标 AUTH 的全部核验。
+  const auth = input.load('AUTH')
+  const { entities } = decodeLegacyShard(auth)
+  legacyTombstones(auth, input.now)
+  requireLedger(deps.runtime, input.syncSpaceId, legacyAuthObjects(entities))
   return verifyLegacyWorking(deps, input.bundle, workingLanes(input))
 }
 
@@ -81,11 +73,9 @@ function restoreAliases(deps: InstallDependencies, input: LegacyInstall, causalM
 
 /** 同一原始分片只做一次业务解码；授权校验不授予权限，别名投影不覆盖成员各自的寄存器。 */
 function projectShard(deps: InstallDependencies, input: LegacyInstall & { originals: LegacySources }, shard: SyncSnapshotShardWire) {
-  const lane = shard.replicationLaneId
   installLegacyBlobs(deps, input, shard)
   const { entities, raw } = decodeLegacyShard(shard)
   entities.sort((a, b) => rank(ENTITY_TYPES, a.entityType) - rank(ENTITY_TYPES, b.entityType))
-  if (lane === 'AUTH') requireLedger(deps.runtime, input.syncSpaceId, legacyAuthObjects(entities))
   const fields = decodedRegisters(input, raw, entities)
   if (!fields) return entities
   const restored = restoreLegacyRegisters(deps.state, fields.registers, input.originals)
@@ -110,7 +100,7 @@ function writeRows(deps: InstallDependencies, input: LegacyInstall, lane: { name
 export function installLegacyBaseline(deps: InstallDependencies, input: LegacyInstall, originals: LegacySources) {
   persistSnapshotCatalog(deps.runtime, input.bundle, input.now)
   const ai = new Map<string, number>()
-  const deletions = new Map<string, string>()
+  const deletions = new Map<string, SnapshotTombstone[]>()
   let config: LegacyEntity[] = []
   let count = 0
   for (const name of input.lanes) {
@@ -119,16 +109,17 @@ export function installLegacyBaseline(deps: InstallDependencies, input: LegacyIn
     if (!input.selected.has(name)) continue
     // 选中域的创世证据将进入后续操作的因果向量，须在提交 READY 前确认可解码。
     legacyBaselines(shard.genesisCoverageJson)
+    if (name === 'AUTH') continue
     const rows = projectShard(deps, { ...input, originals }, shard)
     count += writeRows(deps, input, { name, rows, ai })
     if (name === 'CONFIG') config = rows
-    restoreAliases(deps, input, shard.causalMetadataJson)
-    deletions.set(name, shard.deletionGenerationSummaryJson)
+    if (name === 'CORE_META') restoreAliases(deps, input, shard.causalMetadataJson)
+    deletions.set(name, legacyTombstones(shard, input.now))
   }
   const owner = new SnapshotDeletions(deps)
   const scope = { ...input, hasEntity: (type: string, id: string, generation: number) => ai.get(type + ':' + id) === generation }
   for (const lane of deletionOrder([...deletions.keys()])) {
-    for (const tombstone of legacyTombstones(deletions.get(lane)!)) owner.restore(scope, tombstone)
+    for (const tombstone of deletions.get(lane)!) owner.restore(scope, tombstone)
   }
   // 全部投影落库后才标记原操作为已应用，失败与业务行一起回滚。
   for (const original of originals.values()) {

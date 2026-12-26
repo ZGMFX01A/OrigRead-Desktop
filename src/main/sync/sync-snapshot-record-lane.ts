@@ -9,21 +9,31 @@ const ENTITY_TYPES: Readonly<Record<string, readonly string[]>> = {
     'citation_ref', 'citation_annotation', 'citation_annotation_ref'], AUTH: []
 }
 
+/** 单包与分页的业务域相同，AUTH 的旧账本包装由单包解码器单独识别。 */
+export function isSnapshotEntity(lane: string, type: string): boolean {
+  return Object.hasOwn(ENTITY_TYPES, lane) && ENTITY_TYPES[lane]!.includes(type)
+}
+
 /** 完整记录进入持久索引前检查所属 lane，禁止跨 lane 覆盖暂停域的数据。 */
 export function validateSnapshotRecordLane(lane: string, record: SyncSnapshotRecord): void {
-  const types = ENTITY_TYPES[lane]
-  if (!types) fail()
-  if (['ENTITY', 'FIELD_VERSION', 'TOMBSTONE'].includes(record.kind)) {
-    const type = record.value.entityType
-    const aliasDelete = lane === 'CORE_META' && record.kind === 'TOMBSTONE' && type === 'alias_edge'
-    if (!aliasDelete && !types.includes(String(type))) fail()
+  if (!Object.hasOwn(ENTITY_TYPES, lane)) fail()
+  const { kind, value } = record
+  if (kind === 'TOMBSTONE' && lane === 'CORE_META' && value.entityType === 'alias_edge') return
+  if (['ENTITY', 'FIELD_VERSION', 'TOMBSTONE'].includes(kind)) {
+    if (!isSnapshotEntity(lane, String(value.entityType))) fail()
+    if (kind === 'FIELD_VERSION') validatePagedFieldMetadata(lane, record)
+    return
   }
-  if (record.kind === 'BLOB_REFERENCE' &&
-    (record.value.replicationLaneId !== lane || !types.includes(String(record.value.ownerEntityType)))) fail()
-  if (record.kind === 'AUTH_OBJECT' && lane !== 'AUTH') fail()
-  if (record.kind === 'ALIAS_EDGE' && (lane !== 'CORE_META' ||
-    !Object.values(ENTITY_TYPES).some(allowed => allowed.includes(String(record.value.targetEntityType))))) fail()
-  if (record.kind === 'FIELD_VERSION') validatePagedFieldMetadata(lane, record)
+  validateLink(lane, record)
+}
+
+/** 元数据按拥有者验证，别名关系由核心域携带，端点类型仍须是已知业务实体。 */
+function validateLink(lane: string, { kind, value }: SyncSnapshotRecord): void {
+  if (kind === 'BLOB_REFERENCE' &&
+    (value.replicationLaneId !== lane || !isSnapshotEntity(lane, String(value.ownerEntityType)))) fail()
+  if (kind === 'AUTH_OBJECT' && lane !== 'AUTH') fail()
+  if (kind === 'ALIAS_EDGE' && (lane !== 'CORE_META' ||
+    !Object.values(ENTITY_TYPES).some(allowed => allowed.includes(String(value.targetEntityType))))) fail()
 }
 
 /** 错误必须在安装清理业务表之前暴露，不能把遗漏实体当成成功。 */

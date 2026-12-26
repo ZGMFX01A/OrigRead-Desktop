@@ -180,7 +180,10 @@ export class DesktopSyncAliasResolver {
       'SELECT local_account_id FROM sync_local_space_binding WHERE sync_space_id=?'
     ).get(space)
     for (const member of members) {
-      this.state.recordTombstone(space, type, member, generation, token, now, source)
+      this.state.recordTombstone({
+        syncSpaceId: space, entityType: type, entitySyncId: member, generation, versionToken: token, deletedAt: now,
+        sourceOperationId: source
+      })
       if (type === 'article') {
         this.state.forgetArticleParent(space, member, generation)
         this.blobs.removeOwnerReferences(space, 'ARTICLE_STATE', type, member, generation)
@@ -217,15 +220,14 @@ export class DesktopSyncAliasResolver {
     { entityType, syncId, generation }: Pick<SyncIdentityMappingRecord, 'entityType' | 'syncId' | 'generation'>,
     now = Date.now()): void {
     const members = this.componentMembers(syncSpaceId, entityType, syncId, generation)
-    const tombstones = [...members].map((member) => this.database.prepare(`
-      SELECT entity_sync_id,generation,version_token,deleted_at,source_operation_id
-      FROM sync_entity_tombstone
-      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND generation=?
-    `).get(syncSpaceId, entityType, member, generation) as
-      { entity_sync_id: string; generation: number; version_token: string; deleted_at: number; source_operation_id: string | null } | undefined)
-      .filter((row): row is { entity_sync_id: string; generation: number; version_token: string; deleted_at: number; source_operation_id: string | null } => Boolean(row))
-      .sort((a, b) => a.version_token.localeCompare(b.version_token))
-    const witness = tombstones.at(-1)
+    // 与单行 upsert 同一顺序；真实操作见证必须覆盖同代的旧格式占位符。
+    const witness = this.database.prepare(`
+      SELECT t.version_token,t.source_operation_id FROM json_each(?) m
+      CROSS JOIN sync_entity_tombstone t ON t.entity_sync_id=m.value
+      WHERE t.sync_space_id=? AND t.entity_type=? AND t.generation=?
+      ORDER BY t.version_token NOT GLOB 'TOMBSTONE|*' DESC,t.version_token DESC,t.deleted_at DESC LIMIT 1
+    `).get(JSON.stringify([...members]), syncSpaceId, entityType, generation) as
+      { version_token: string; source_operation_id: string | null } | undefined
     if (!witness) return
     this.projectDelete({ space: syncSpaceId, type: entityType, generation, now,
       token: witness.version_token, source: witness.source_operation_id }, members)

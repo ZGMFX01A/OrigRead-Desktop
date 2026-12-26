@@ -1,3 +1,5 @@
+import { SyncLocalRecoverySnapshotRequiredError } from './sync-snapshot-install-model'
+import type { LegacySources } from './sync-legacy-working-evidence'
 import { installLegacyBaseline, verifyWorkingSources } from './sync-legacy-install-baseline'
 import { prepareLegacyTail, replayLegacyTail, resumeLegacyTail } from './sync-legacy-install-tail'
 import { installConfig } from './sync-snapshot-install-config'
@@ -44,24 +46,37 @@ export function executeLegacyInstall(deps: InstallDependencies, request: Request
     return { snapshotBundleId, syncSpaceId, materializedEntities: 0, rebasedLanes: [...selected] }
   }
   const originals = verifyWorkingSources(deps, input)
-  // 旧目录可能只投影过一部分域。旧断点可证明应保留的尾部，不能证明本次选择的基线已物化。
   const interrupted = staged && binding.lifecycleState === 'REBASE_PREPARE' ? resumeLegacyTail(deps, input) : undefined
-  const tail = prepareLegacyTail(deps, input, interrupted)
+  return preserveEvidence(originals, () => {
+    // 预检失败不应把仍可恢复的活动绑定改为暂停。
+    const tail = prepareLegacyTail(deps, input, interrupted)
+    try {
+      const materializedEntities = deps.runtime.transaction(() => {
+        // 同根扩域也必须随投影与回执原子提交，崩溃时不能留下无法区分的准备状态。
+        deps.runtime.upsertBinding({ ...binding, lifecycleState: 'REBASE_PREPARE', updatedAt: now })
+        const { count, config } = installLegacyBaseline(deps, input, originals)
+        if (selected.has('CONFIG')) replaceConfig(deps, input, config)
+        replayLegacyTail(deps, input, tail)
+        stageInstalledSnapshot(deps.runtime, binding, ready)
+        return count
+      })
+      return { snapshotBundleId, syncSpaceId, materializedEntities, rebasedLanes: input.lanes.filter(lane => selected.has(lane)) }
+    } catch (error) {
+      // 旧文件型配置仓库不共享 SQLite 回滚，不能让半安装状态重新对外可见。
+      deps.runtime.upsertBinding({ ...binding, lifecycleState: 'PAUSED', updatedAt: now })
+      throw error
+    }
+  })
+}
+
+/** 同一个已验签分片在被拒绝覆盖时转入合并，不把旧令牌表中的空时钟写入显式列表。 */
+function preserveEvidence<T>(verified: LegacySources, install: () => T): T {
   try {
-    const materializedEntities = deps.runtime.transaction(() => {
-      // 同根扩域也必须随投影与回执原子提交，崩溃时不能留下无法区分的准备状态。
-      deps.runtime.upsertBinding({ ...binding, lifecycleState: 'REBASE_PREPARE', updatedAt: now })
-      const { count, config } = installLegacyBaseline(deps, input, originals)
-      if (selected.has('CONFIG')) replaceConfig(deps, input, config)
-      replayLegacyTail(deps, input, tail)
-      stageInstalledSnapshot(deps.runtime, binding, ready)
-      return count
-    })
-    return { snapshotBundleId, syncSpaceId, materializedEntities, rebasedLanes: input.lanes.filter(lane => selected.has(lane)) }
+    return install()
   } catch (error) {
-    // 旧文件型配置仓库不共享 SQLite 回滚，不能让半安装状态重新对外可见。
-    deps.runtime.upsertBinding({ ...binding, lifecycleState: 'PAUSED', updatedAt: now })
-    throw error
+    // 只有明确要求恢复的异常才能携带预检结果，普通安装错误沿原路径传播。
+    if (!(error instanceof SyncLocalRecoverySnapshotRequiredError)) throw error
+    throw new SyncLocalRecoverySnapshotRequiredError(error.message, verified, { cause: error })
   }
 }
 

@@ -104,8 +104,14 @@ describe('DesktopSyncAliasResolver', () => {
         { entity_sync_id: 'b', generation: 0 }
       ])
 
-      state.recordTombstone('space-alias', 'group', 'a', 1, 'newer-generation', 20)
-      state.recordTombstone('space-alias', 'group', 'a', 0, 'stale-generation', 21)
+      state.recordTombstone({
+        syncSpaceId: 'space-alias', entityType: 'group', entitySyncId: 'a', generation: 1,
+        versionToken: 'newer-generation', deletedAt: 20
+      })
+      state.recordTombstone({
+        syncSpaceId: 'space-alias', entityType: 'group', entitySyncId: 'a', generation: 0,
+        versionToken: 'stale-generation', deletedAt: 21
+      })
       expect(database.prepare(`
         SELECT generation,version_token FROM sync_entity_tombstone
         WHERE sync_space_id=? AND entity_type='group' AND entity_sync_id='a'
@@ -137,4 +143,41 @@ describe('DesktopSyncAliasResolver', () => {
       database.close()
     }
   })
+})
+
+it('同代合成删除与真实操作交换到达顺序都不覆盖真实见证', () => {
+  const { database, state } = fixture()
+  try {
+    const proven = 'OPERATION_V1|writer|LIBRARY|1'
+    const inferred = 'TOMBSTONE|MERGE|feed|old|0'
+    for (const [entitySyncId, order] of [['left', [proven, inferred]], ['right', [inferred, proven]]] as const) {
+      for (const versionToken of order) {
+        state.recordTombstone({ syncSpaceId: 'space', entityType: 'feed', entitySyncId, generation: 0, versionToken })
+      }
+      const row = database.prepare("SELECT version_token FROM sync_entity_tombstone WHERE sync_space_id='space' AND entity_sync_id=?")
+        .get(entitySyncId)
+      expect(row?.version_token).toBe(proven)
+    }
+  } finally { database.close() }
+})
+
+it('同代别名共享真实删除见证，不受旧包安装顺序影响', () => {
+  const { database, state } = fixture()
+  try {
+    const aliases = new DesktopSyncAliasResolver(database, state)
+    const space = 'space-alias'
+    const real = 'OPERATION_V1|writer|LIBRARY|1'
+    for (const order of ['old-first', 'real-first']) {
+      const a = order + '-a', b = order + '-b'
+      aliases.applyEdge(space, edge(a, b))
+      for (const id of order === 'old-first' ? [a, b] : [b, a]) {
+        state.recordTombstone({ syncSpaceId: space, entityType: 'group', entitySyncId: id,
+          generation: 0, versionToken: id === a ? 'TOMBSTONE|old' : real })
+        aliases.reconcileDeleteWins(space, { entityType: 'group', syncId: id, generation: 0 })
+      }
+      const rows = database.prepare('SELECT version_token FROM sync_entity_tombstone WHERE sync_space_id=? AND entity_sync_id IN (?,?)')
+        .all(space, a, b)
+      expect(rows.map(row => row.version_token)).toEqual([real, real])
+    }
+  } finally { database.close() }
 })

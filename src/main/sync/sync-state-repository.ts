@@ -693,15 +693,12 @@ export class SyncStateRepository {
     `).run(syncSpaceId, entityType, aliasSyncId, canonicalSyncId, generation, now)
   }
 
-  recordTombstone(
-    syncSpaceId: string,
-    entityType: string,
-    entitySyncId: string,
-    generation: number,
-    versionToken: string,
-    now = Date.now(),
-    sourceOperationId: string | null = null
-  ): void {
+  /** 高代次优先；同代先保留真实来源，再遵循原令牌顺序。兼容旧包的本机标记不能夺取级联删除权。 */
+  recordTombstone(row: {
+    readonly syncSpaceId: string; readonly entityType: string; readonly entitySyncId: string
+    readonly generation: number; readonly versionToken: string; readonly deletedAt?: number; readonly sourceOperationId?: string | null
+  }): void {
+    const { syncSpaceId, entityType, entitySyncId, generation, versionToken, deletedAt = Date.now(), sourceOperationId = null } = row
     this.database.prepare(`
       INSERT INTO sync_entity_tombstone(
         sync_space_id,entity_type,entity_sync_id,generation,version_token,deleted_at,source_operation_id
@@ -710,10 +707,10 @@ export class SyncStateRepository {
       ON CONFLICT(sync_space_id,entity_type,entity_sync_id) DO UPDATE SET
         generation=excluded.generation,version_token=excluded.version_token,
         deleted_at=excluded.deleted_at,source_operation_id=excluded.source_operation_id
-      WHERE excluded.generation > sync_entity_tombstone.generation
-         OR (excluded.generation = sync_entity_tombstone.generation
-             AND excluded.version_token > sync_entity_tombstone.version_token)
-    `).run(syncSpaceId, entityType, entitySyncId, generation, versionToken, now, sourceOperationId)
+      WHERE (excluded.generation, excluded.version_token NOT GLOB 'TOMBSTONE|*', excluded.version_token)
+          > (sync_entity_tombstone.generation, sync_entity_tombstone.version_token NOT GLOB 'TOMBSTONE|*',
+             sync_entity_tombstone.version_token)
+    `).run(syncSpaceId, entityType, entitySyncId, generation, versionToken, deletedAt, sourceOperationId)
   }
 
   saveCursor(endpointId: string, syncSpaceId: string, cursor: SyncCursor | null, updatedAt = Date.now()): void {

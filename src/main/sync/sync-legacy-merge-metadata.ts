@@ -1,4 +1,8 @@
+import { syncPayloadBlobRefs, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
+import type { SyncAliasEdgePayloadV1 } from './sync-alias-protocol'
 import type { SyncSnapshotShardWire } from '../../shared/sync-protocol'
+import { SnapshotCorruptedError } from './sync-snapshot-install-model'
+import { isSnapshotEntity } from './sync-snapshot-record-lane'
 import { stableJson, type GenesisEntity, type SnapshotTombstoneRow } from './sync-genesis-model'
 
 type Raw = Record<string, unknown>
@@ -43,26 +47,45 @@ function deletionRows(value: unknown): Raw[] {
 }
 
 /** 同一分片的删除和代次摘要只解码一次。 */
-function readSummary(shard: SyncSnapshotShardWire, now: number) {
+export function readLegacySummary(shard: SyncSnapshotShardWire, now: number) {
   const combined = shard.deletionGenerationSummaryJson?.trim() ? JSON.parse(shard.deletionGenerationSummaryJson) : {}
   const direct = parseJsonObject(shard.generationSummaryJson)
   const entries = Object.keys(direct).length ? direct : combined.generations ?? {}
   const generations = new Map(Object.entries(entries).map(([key, value]) => [key, generation(value)]))
-  const deleted = deletionRows(shard.deletionSummaryJson?.trim() ? JSON.parse(shard.deletionSummaryJson) : combined)
+  const directRows = shard.deletionSummaryJson?.trim() ? JSON.parse(shard.deletionSummaryJson) : undefined
+  const deleted = deletionRows(directRows ?? combined)
+  requireDeletionOwners(shard.replicationLaneId, deleted)
+  if (directRows !== undefined) requireDeletionOwners(shard.replicationLaneId, deletionRows(combined))
   const rows = deleted.map(row => tombstone(row, generations, now))
   // 旧摘要缺少原代次或令牌时保留兼容表示，但不能凭补出的默认值为另一实体生成删除证明。
-  const witnesses = rows.filter((_, index) => deleted[index]!.generation != null && deleted[index]!.versionToken != null)
+  const witnesses = rows.filter(row => !row.versionToken.startsWith('TOMBSTONE|'))
   return { generations, deleted: rows, witnesses }
+}
+
+/** 旧包合并与安装共用删除边界；AUTH 无业务删除权，别名边删除仅属于 CORE_META。 */
+function requireDeletionOwners(lane: string, rows: Raw[]): void {
+  for (const row of rows) {
+    const type = row.entityType
+    if (lane === 'CORE_META' ? type === 'alias_edge' : typeof type === 'string' && isSnapshotEntity(lane, type)) continue
+    throw new SnapshotCorruptedError(lane + ' Snapshot cannot delete ' + type)
+  }
 }
 
 /** 早期删除记录只有实体身份，沿用原客户端首代删除语义及历史合并 token。 */
 function tombstone(row: Raw, generations: ReadonlyMap<string, number>, now: number): SnapshotTombstoneRow {
   const entityType = String(row.entityType ?? ''), entitySyncId = String(row.entitySyncId ?? '')
   if (!entityType || !entitySyncId) throw new Error('Snapshot tombstone identity is incomplete')
-  const key = snapshotEntityKey(entityType, entitySyncId)
-  const value = row.generation == null ? Math.max(1, generations.get(key) ?? 1) : generation(row.generation)
-  const versionToken = String(row.versionToken ?? ('TOMBSTONE|MERGE|' + entityType + '|' + entitySyncId + '|' + value))
+  const value = row.generation == null ? inferredGeneration(generations, entityType, entitySyncId) : generation(row.generation)
+  // 无代次的删除只能按本片摘要恢复。安装后重新导出时也不能让推断代次变成原作者的声明。
+  const proven = row.generation != null && typeof row.versionToken === 'string' && row.versionToken.trim()
+  const versionToken = proven ? String(row.versionToken) : 'TOMBSTONE|MERGE|' + entityType + '|' + entitySyncId + '|' + value
   return { entityType, entitySyncId, generation: value, versionToken, deletedAt: Number(row.deletedAt ?? now) }
+}
+
+/** 首版若缺明确删除代次，按完整身份、旧裸键依次取原切点摘要，最低沿用首代删除。 */
+function inferredGeneration(generations: ReadonlyMap<string, number>, type: string, id: string): number {
+  const key = snapshotEntityKey(type, id)
+  return Math.max(1, generations.get(key) ?? generations.get(id) ?? 1)
 }
 
 /** 同代墓碑以版本、删除时刻决胜，不取决于合并顺序。 */
@@ -95,12 +118,42 @@ function compareSnapshotTombstones(left: SnapshotTombstoneRow, right: SnapshotTo
 
 /** 两个输入的存活实体与删除记录共同约束最终代次。 */
 export function mergeSummaries(local: SyncSnapshotShardWire, target: SyncSnapshotShardWire, now: number) {
-  const left = readSummary(local, now), right = readSummary(target, now)
-  const deleted = mergeSnapshotTombstones(left.deleted, right.deleted)
+  const left = readLegacySummary(local, now), right = readLegacySummary(target, now)
   const generations = left.generations
   for (const [key, value] of right.generations) generations.set(key, Math.max(generations.get(key) ?? 0, value))
   const witnesses = [...left.witnesses, ...right.witnesses]
-  return { deleted, generations, witnesses }
+  const unproven = new Set([...left.deleted, ...right.deleted])
+  for (const witness of witnesses) unproven.delete(witness)
+  // 同代有实际删除来源时，不能让用于兼容的合成令牌按字典序挤掉它。
+  const proven = new Set(witnesses.map(deletionIdentity))
+  const usable = [...unproven].filter(row => !proven.has(deletionIdentity(row)))
+  const deleted = mergeSnapshotTombstones(witnesses, usable)
+  return { deleted, generations, witnesses, unproven }
+}
+
+/** 删除见证按类型、身份及代次匹配，复活后的新代次不能借旧墓碑推导。 */
+function deletionIdentity(row: SnapshotTombstoneRow): string {
+  return JSON.stringify([row.entityType, row.entitySyncId, row.generation])
+}
+
+/** 旧墓碑明确保留本次解释出的代次，防止复活后的摘要抬高删除代次。缺失见证不授予下轮级联权。 */
+export function forwardingDeletions(deleted: SnapshotTombstoneRow[], unproven: ReadonlySet<SnapshotTombstoneRow>) {
+  return deleted.map(row => {
+    if (!unproven.has(row)) return row
+    const { versionToken, ...unwitnessed } = row
+    return unwitnessed
+  })
+}
+
+/** CORE_META 是全局别名的唯一来源，不能挪用另一侧的成员关系解释本机旧行。 */
+export function aliasMembers(core: SyncSnapshotShardWire): Set<string> {
+  const members = new Set<string>()
+  const edges = parseJsonObject(core.causalMetadataJson).aliasEdges as SyncAliasEdgePayloadV1[] | undefined
+  for (const edge of edges ?? []) {
+    members.add(JSON.stringify([edge.targetEntityType, edge.leftSyncId, edge.leftGeneration]))
+    members.add(JSON.stringify([edge.targetEntityType, edge.rightSyncId, edge.rightGeneration]))
+  }
+  return members
 }
 
 /** 只合并真实前缀，不使用时间或操作数量推算范围。 */
@@ -144,29 +197,41 @@ function mergeManifests(rows: unknown[]) {
   return manifests
 }
 
-/** 只保留本代存活实体的引用，按完整协议引用键去重。 */
-function mergeReferences(rows: unknown[], entities: GenesisEntity[], deleted: SnapshotTombstoneRow[]) {
-  const alive = new Map(entities.map(entity => [snapshotEntityKey(entity.entityType, entity.entitySyncId), entity.generation]))
-  const tombstones = new Map(deleted.map(row => [snapshotEntityKey(row.entityType, row.entitySyncId), row.generation]))
+/** 正文和聊天附件均以当前字段为准。字段败者可以保留供撤销，但不能重复占用附件。 */
+function requiredLinks(entities: GenesisEntity[], lane: string): Set<string> {
+  const links = new Set<string>()
+  for (const { entityType, entitySyncId, generation, fields } of entities) {
+    const owner = [lane, entityType, entitySyncId, generation]
+    if (entityType === 'article' && typeof fields.fullContentHash === 'string') {
+      links.add(JSON.stringify([...owner, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, fields.fullContentHash]))
+    }
+    for (const ref of syncPayloadBlobRefs(fields)) links.add(JSON.stringify([...owner, ref.referenceKind, ref.manifest.hash]))
+  }
+  return links
+}
+
+/** 只有存活实体当前代次的真实业务列才能保留相应引用，缺少匹配引用不得签发。 */
+function mergeReferences(rows: unknown[], entities: GenesisEntity[], domain: string) {
+  const expected = requiredLinks(entities, domain)
   const references = new Map<string, Raw>()
   for (const raw of rows) {
     const row = raw as Raw
     const { ownerEntityType: type, ownerEntitySyncId: id, hash, referenceKind, replicationLaneId: lane } = row
     if (!type || !id || !hash || !referenceKind || !lane) throw new Error('Snapshot Blob reference identity is incomplete')
-    const owner = snapshotEntityKey(String(type), String(id))
-    const value = generation(row.ownerEntityGeneration)
-    if (alive.get(owner) !== value || (tombstones.get(owner) ?? -1) >= value) continue
-    references.set([lane, type, id, value, referenceKind, hash].join('\u0000'), row)
+    if (lane !== domain) throw new Error('SNAPSHOT_CORRUPTED: Snapshot Blob reference belongs to another lane')
+    const key = JSON.stringify([lane, type, id, generation(row.ownerEntityGeneration), referenceKind, hash])
+    if (expected.has(key)) references.set(key, row)
   }
+  if (expected.size !== references.size) throw new Error('SNAPSHOT_CORRUPTED: recovery winner has no matching Blob reference')
   return [...references.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, value]) => value)
 }
 
 /** 合并后的引用数只按存活引用重新统计，没有清单的引用不能签名发布。 */
 export function mergeBlobIndexes(pair: { local: SyncSnapshotShardWire; target: SyncSnapshotShardWire },
-  entities: GenesisEntity[], deleted: SnapshotTombstoneRow[]) {
+  entities: GenesisEntity[]) {
   const sides = [pair.local, pair.target]
   const manifests = mergeManifests(sides.flatMap(side => parseJsonArray(side.blobManifestIndexJson)))
-  const references = mergeReferences(sides.flatMap(side => parseJsonArray(side.blobReferenceIndexJson)), entities, deleted)
+  const references = mergeReferences(sides.flatMap(side => parseJsonArray(side.blobReferenceIndexJson)), entities, pair.local.replicationLaneId)
   const counts = new Map<string, number>()
   for (const row of references) {
     const hash = String(row.hash)

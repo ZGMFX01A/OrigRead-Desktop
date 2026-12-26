@@ -1,7 +1,9 @@
 import type { SyncSnapshotShardWire } from '../../shared/sync-protocol'
-import type { LegacyEntity } from './sync-legacy-alias-fields'
+import { legacyMapRows, readLegacyRegisters, type LegacyEntity } from './sync-legacy-alias-fields'
 import { SnapshotCorruptedError, type SnapshotTombstone } from './sync-snapshot-install-model'
+import { isSnapshotEntity } from './sync-snapshot-record-lane'
 import { rank } from './sync-snapshot-selection'
+import { readLegacySummary } from './sync-legacy-merge-metadata'
 
 type Raw = Record<string, unknown>
 
@@ -47,7 +49,7 @@ function articles(rows: Raw[]): LegacyEntity[] {
       publishedAt: article.date,
       description: article.description ?? '',
       contentHtml: article.contentHtml ?? '',
-      fullContentHash: article.fullContentHash ?? null,
+      fullContentHash: article.fullContentHash,
       imageUrl: article.imageUrl ?? null,
       isUnread: article.isUnread,
       isStarred: article.isStarred,
@@ -138,12 +140,48 @@ function androidGenerations(shard: SyncSnapshotShardWire, entities: LegacyEntity
   return entities.map(entity => ({ ...entity, generation: generations.get(entity.entityType + ':' + entity.entitySyncId) ?? 0 }))
 }
 
+/** 旧协议的 AUTH 只有账本这一条实体，没有业务版本；暂停域不能通过其他分片写入。 */
+function requireOwners(lane: string, entities: LegacyEntity[], raw: unknown): void {
+  if (lane !== 'AUTH') {
+    const wrong = entities.find(row => !isSnapshotEntity(lane, row.entityType))
+    if (wrong) throw new SnapshotCorruptedError('Snapshot entity ' + wrong.entityType + ' does not belong to ' + lane)
+    return
+  }
+  if (entities.length !== 1 || entities[0]!.entityType !== 'auth_ledger') {
+    throw new SnapshotCorruptedError('AUTH Snapshot must contain exactly one auth_ledger entity')
+  }
+  if (!emptyVersions(raw)) throw new SnapshotCorruptedError('AUTH Snapshot cannot carry business field versions')
+}
+
+/** 只接受旧列表和旧映射明示的空集合，不能把无效结构当作没有业务版本。 */
+function emptyVersions(raw: unknown): boolean {
+  if (raw === undefined) return true
+  if (Array.isArray(raw)) return !raw.length
+  if (!raw || typeof raw !== 'object') return false
+  const fields = Object.hasOwn(raw, 'fields') ? (raw as Raw).fields : raw
+  return !!fields && typeof fields === 'object' && !Array.isArray(fields) && !Object.keys(fields).length
+}
+
+/** 旧数组保留所有候选；旧映射只允许使用同一分片中对应业务列的原值。 */
+export function decodedRegisters(input: { syncSpaceId: string; now: number }, raw: unknown, entities: LegacyEntity[]) {
+  if (raw === undefined) return
+  try {
+    const rows = Array.isArray(raw) ? raw : legacyMapRows(raw, entities)
+    const registers = readLegacyRegisters({ space: input.syncSpaceId, now: input.now }, entities, rows)
+    return { registers, map: !Array.isArray(raw) }
+  } catch (error) {
+    // 解码和归属校验失败属于输入损坏；存储失败不在这里包装。
+    throw new SnapshotCorruptedError(`Failed to parse fieldVersionStateJson: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 /** 临时授权检查与正式落库共用解码边界，字段数组每次解码只解析一次。 */
 export function decodeLegacyShard(shard: SyncSnapshotShardWire) {
   const { replicationLaneId: lane, entityStateJson, fieldVersionStateJson } = shard
   const entities = parseLegacyEntities(entityStateJson, lane)
   try {
     const raw = fieldVersionStateJson?.trim() && fieldVersionStateJson.trim() !== '{}' ? JSON.parse(fieldVersionStateJson) : undefined
+    requireOwners(lane, entities, raw)
     if (lane !== 'LIBRARY' && lane !== 'ARTICLE_STATE') return { entities, raw }
     if (!entities.some(entity => entity.generation === undefined)) return { entities, raw }
     return { entities: androidGenerations(shard, entities, raw), raw }
@@ -155,17 +193,9 @@ export function decodeLegacyShard(shard: SyncSnapshotShardWire) {
 }
 
 /** 旧分片没有全局删除游标，须在域内按阅读库反向依赖稳定排序。 */
-export function legacyTombstones(json: string): SnapshotTombstone[] {
-  if (!json?.trim()) return []
-  let parsed: { deleted?: SnapshotTombstone[] }
-  try {
-    parsed = JSON.parse(json)
-  } catch (error) {
-    // 非分页协议将删除清单作为独立 JSON 字段传输，错误须定位到原字段。
-    throw new SnapshotCorruptedError(`Failed to parse deletionGenerationSummaryJson: ${error instanceof Error ? error.message : String(error)}`)
-  }
-  if (!Array.isArray(parsed.deleted)) return []
+export function legacyTombstones(shard: SyncSnapshotShardWire, now: number): SnapshotTombstone[] {
+  const { deleted } = readLegacySummary(shard, now)
   const order = ['article', 'feed', 'group']
-  return [...parsed.deleted].sort((a, b) => rank(order, a.entityType) - rank(order, b.entityType)
-    || a.entitySyncId.localeCompare(b.entitySyncId))
+  return deleted.sort((a, b) => rank(order, a.entityType) - rank(order, b.entityType)
+    || a.entitySyncId.localeCompare(b.entitySyncId)) as SnapshotTombstone[]
 }

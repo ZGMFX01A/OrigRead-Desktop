@@ -168,15 +168,13 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
     mapping: SyncIdentityMappingRecord
   ): void {
     this.blobs.removeOwnerReferences(outbox.syncSpaceId, 'AI_HISTORY', mapping.entityType, mapping.syncId, mapping.generation)
-    this.state.recordTombstone(
-      outbox.syncSpaceId,
-      mapping.entityType,
-      mapping.syncId,
-      mapping.generation,
-      SyncVersionToken.operation(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence),
-      outbox.createdAt,
-      operationId(outbox.syncSpaceId, outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence)
-    )
+    this.state.recordTombstone({
+      syncSpaceId: outbox.syncSpaceId, entityType: mapping.entityType, entitySyncId: mapping.syncId,
+      generation: mapping.generation,
+      versionToken: SyncVersionToken.operation(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence),
+      deletedAt: outbox.createdAt,
+      sourceOperationId: operationId(outbox.syncSpaceId, outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence)
+    })
   }
 
   /** 读取当前本地账号，用于选择写入空间。 */

@@ -115,7 +115,7 @@ export class LegacySessionSnapshots {
       if (!(cause instanceof SyncLocalRecoverySnapshotRequiredError)) {
         throw new Error('REBASE_UNSAFE: baseline Snapshot installation failed: ' + cause, { cause })
       }
-      await this.recover({ ...input, target: this.exactTarget(target) })
+      await this.recover({ ...input, target: { ...this.exactTarget(target), verified: cause.verified } })
       if ('shardDescriptors' in target) this.deps.runtime.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
       return
     }

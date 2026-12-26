@@ -1,3 +1,4 @@
+import type { LegacySources } from './sync-legacy-working-evidence'
 import type { SyncLocalLanePolicy } from './sync-local-lane-policy'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
@@ -33,6 +34,11 @@ export class SyncRebaseUnsafeError extends Error {
 
 export class SyncLocalRecoverySnapshotRequiredError extends Error {
   readonly code = 'LOCAL_RECOVERY_REQUIRED' as const
+
+  /** 反向合并只能沿用本次安装已经核实的原操作，不能取下一轮移动后的头。 */
+  constructor(message: string, readonly verified?: LegacySources, options?: ErrorOptions) {
+    super(message, options)
+  }
 }
 
 export interface SnapshotInstallResult {
