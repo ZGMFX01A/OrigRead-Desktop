@@ -375,6 +375,7 @@ export class LlmChatRepository {
     )
   }
 
+  /** 原子关闭旧回答并建立本地流式占位；同步只记录旧回答退出，终态再发布新回答。 */
   appendRegeneratedAssistant(
     conversationId: string,
     previousAssistantMessageId: string,
@@ -383,54 +384,70 @@ export class LlmChatRepository {
   ): { previous: LlmMessageRecord; assistant: LlmMessageRecord } {
     const id = conversationId.trim()
     const previousId = previousAssistantMessageId.trim()
-    return this.transaction(() => {
-      const messageNow = this.nextMessageTimestamp(id, now)
-      const row = this.database.prepare(`
-        SELECT * FROM llm_messages
-        WHERE conversation_id=? AND history_active=1
-        ORDER BY created_at DESC,id DESC
-        LIMIT 1
-      `).get(id) as Row | undefined
-      const previous = row ? messageFromRow(row) : null
-      if (!previous || previous.id !== previousId || previous.role !== 'ASSISTANT') {
-        throw new Error('只能重新生成当前活动分支的最后一条 Assistant 消息')
-      }
-      if (previous.status === 'STREAMING') throw new Error('当前回答仍在生成中')
+    const mutate = (): { previous: LlmMessageRecord; assistant: LlmMessageRecord } =>
+      this.transaction(() => this.createRegeneratedAssistant(id, previousId, requestTask, now))
+    if (!this.syncMutations) return mutate()
+    return this.syncMutations.capture(
+      'message',
+      previousId,
+      'FIELD_SET',
+      JSON.stringify({ field: 'historyActive', value: false }),
+      mutate
+    )
+  }
 
-      this.database.prepare(`
-        UPDATE llm_messages SET history_active=0,updated_at=?
-        WHERE id=? AND conversation_id=? AND history_active=1
-      `).run(messageNow, previousId, id)
+  private createRegeneratedAssistant(
+    conversationId: string,
+    previousAssistantMessageId: string,
+    requestTask: LlmMessageRecord['requestTask'],
+    now: number
+  ): { previous: LlmMessageRecord; assistant: LlmMessageRecord } {
+    const messageNow = this.nextMessageTimestamp(conversationId, now)
+    const row = this.database.prepare(`
+      SELECT * FROM llm_messages
+      WHERE conversation_id=? AND history_active=1
+      ORDER BY created_at DESC,id DESC
+      LIMIT 1
+    `).get(conversationId) as Row | undefined
+    const previous = row ? messageFromRow(row) : null
+    if (!previous || previous.id !== previousAssistantMessageId || previous.role !== 'ASSISTANT') {
+      throw new Error('只能重新生成当前活动分支的最后一条 Assistant 消息')
+    }
+    if (previous.status === 'STREAMING') throw new Error('当前回答仍在生成中')
 
-      const assistant: LlmMessageRecord = {
-        id: randomUUID(),
-        conversationId: id,
-        role: 'ASSISTANT',
-        content: '',
-        requestTask,
-        providerId: null,
-        model: null,
-        reasoning: null,
-        status: 'STREAMING',
-        errorMessage: null,
-        historyActive: true,
-        webSearchStatus: null,
-        webSearchQuery: null,
-        webSearchProviderName: null,
-        webSearchResultCount: null,
-        webSearchErrorMessage: null,
-        promptTokens: null,
-        completionTokens: null,
-        durationMs: null,
-        tokenUsageEstimated: false,
-        finishReason: null,
-        createdAt: messageNow,
-        updatedAt: messageNow
-      }
-      this.insertMessage(assistant)
-      this.touchConversation(id, messageNow)
-      return { previous: { ...previous, historyActive: false, updatedAt: messageNow }, assistant }
-    })
+    this.database.prepare(`
+      UPDATE llm_messages SET history_active=0,updated_at=?
+      WHERE id=? AND conversation_id=? AND history_active=1
+    `).run(messageNow, previousAssistantMessageId, conversationId)
+
+    const assistant: LlmMessageRecord = {
+      id: randomUUID(),
+      conversationId,
+      role: 'ASSISTANT',
+      content: '',
+      requestTask,
+      providerId: null,
+      model: null,
+      reasoning: null,
+      status: 'STREAMING',
+      errorMessage: null,
+      historyActive: true,
+      webSearchStatus: null,
+      webSearchQuery: null,
+      webSearchProviderName: null,
+      webSearchResultCount: null,
+      webSearchErrorMessage: null,
+      promptTokens: null,
+      completionTokens: null,
+      durationMs: null,
+      tokenUsageEstimated: false,
+      finishReason: null,
+      createdAt: messageNow,
+      updatedAt: messageNow
+    }
+    this.insertMessage(assistant)
+    this.touchConversation(conversationId, messageNow)
+    return { previous: { ...previous, historyActive: false, updatedAt: messageNow }, assistant }
   }
 
   replaceConversationArticles(conversationId: string, records: readonly LlmConversationArticleRecord[]): void {

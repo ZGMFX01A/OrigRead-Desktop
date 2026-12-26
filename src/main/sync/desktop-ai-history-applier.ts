@@ -11,7 +11,7 @@ import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncApplyDeferredError } from './sync-apply-coordinator'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
-import { SyncStateRepository } from './sync-state-repository'
+import { SyncStateRepository, type SyncFieldVersionRecord } from './sync-state-repository'
 import { SyncVersionResolver, SyncVersionToken, type SyncFieldCandidate } from './sync-version-token'
 import { canonicalJson, sha256Hex, operationId } from './sync-operation-canonicalizer'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
@@ -29,6 +29,17 @@ const AI_ENTITY_TYPES = new Set<SyncEntityType>([
   'citation_annotation',
   'citation_annotation_ref'
 ])
+
+/** 必需的 AI 历史外键实体表；article 不在此列，因为会话文章保留独立内容快照。 */
+const REQUIRED_AI_ENTITY_TABLES: Partial<Record<SyncEntityType, string>> = {
+  conversation: 'llm_conversations',
+  message: 'llm_messages',
+  tool_call: 'llm_tool_calls',
+  context_ref: 'llm_context_refs',
+  evidence_block: 'llm_evidence_blocks',
+  citation_ref: 'llm_citation_refs',
+  citation_annotation: 'llm_citation_annotations'
+}
 
 export class DesktopAiHistoryApplier {
   private readonly identities: SyncIdentityRepository
@@ -210,8 +221,11 @@ export class DesktopAiHistoryApplier {
       }
       const column = field === 'providerId' ? 'provider_id' : field === 'skillId' ? 'skill_id' : field
       const value = field === 'title' ? (text(payload.value) ?? 'New chat') : nullableText(payload.value)
-      this.database.prepare(`UPDATE llm_conversations SET ${column}=?,updated_at=? WHERE id=?`)
+      const result = this.database.prepare(`UPDATE llm_conversations SET ${column}=?,updated_at=? WHERE id=?`)
         .run(value, Date.now(), mapping.localId)
+      if (Number(result.changes) !== 1) {
+        throw new SyncApplyDeferredError('Missing Conversation row for FIELD_SET')
+      }
       return
     }
     if (operation.operationType !== 'UPSERT') throw new SyncApplyDeferredError('Conversation only supports UPSERT/FIELD_SET/delete')
@@ -240,8 +254,11 @@ export class DesktopAiHistoryApplier {
     const mapping = this.ensureOwnerMapping(operation)
     if (operation.operationType === 'FIELD_SET') {
       if (payload.field !== 'historyActive') throw new SyncApplyDeferredError('Unsupported Message FIELD_SET')
-      this.database.prepare('UPDATE llm_messages SET history_active=?,updated_at=? WHERE id=?')
+      const result = this.database.prepare('UPDATE llm_messages SET history_active=?,updated_at=? WHERE id=?')
         .run(payload.value === true ? 1 : 0, Date.now(), mapping.localId)
+      if (Number(result.changes) !== 1) {
+        throw new SyncApplyDeferredError('Missing Message row for FIELD_SET')
+      }
       return
     }
     if (operation.operationType !== 'UPSERT') throw new SyncApplyDeferredError('Message only supports UPSERT/FIELD_SET/delete')
@@ -334,14 +351,17 @@ export class DesktopAiHistoryApplier {
     const conversationId = this.requireLocalId(operation.syncSpaceId, 'conversation', text(payload.conversationSyncId))
     const assistantId = this.requireLocalId(operation.syncSpaceId, 'message', text(payload.assistantMessageSyncId))
     const contextId = this.requireLocalId(operation.syncSpaceId, 'context_ref', text(payload.contextRefSyncId))
-    const evidenceId = this.optionalLocalId(operation.syncSpaceId, 'evidence_block', text(payload.evidenceBlockSyncId))
+    const targetKind = text(payload.targetKind) ?? 'CONTEXT_REF'
+    const evidenceId = targetKind === 'EVIDENCE_BLOCK'
+      ? this.requireLocalId(operation.syncSpaceId, 'evidence_block', text(payload.evidenceBlockSyncId))
+      : null
     this.database.prepare(
       'INSERT INTO llm_citation_refs(id,conversation_id,assistant_message_id,context_ref_id,evidence_block_id,target_kind,' +
       'protocol_id,display_order,quote_snapshot,source_url,locator_json,schema_version,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ' +
       'ON CONFLICT(id) DO UPDATE SET protocol_id=excluded.protocol_id,display_order=excluded.display_order,' +
       'quote_snapshot=excluded.quote_snapshot,source_url=excluded.source_url,locator_json=excluded.locator_json'
     ).run(
-      mapping.localId, conversationId, assistantId, contextId, evidenceId, text(payload.targetKind) ?? 'CONTEXT_REF',
+      mapping.localId, conversationId, assistantId, contextId, evidenceId, targetKind,
       text(payload.protocolId) ?? mapping.localId, nullableNumber(payload.displayOrder), text(payload.quoteSnapshot) ?? '',
       nullableText(payload.sourceUrl),
       payload.locator == null ? null : JSON.stringify(this.materializeLocator(operation.syncSpaceId, objectValue(payload.locator))),
@@ -433,60 +453,126 @@ export class DesktopAiHistoryApplier {
   }
 
   private mergeOperationPayload(operation: SyncOperationRecord): SyncOperationRecord {
+    const scope = {
+      syncSpaceId: operation.syncSpaceId,
+      entityType: operation.entityType,
+      entitySyncId: operation.entitySyncId,
+      entityGeneration: operation.entityGeneration
+    }
+    const mergeInputs = this.mergeInputsForEntity(operation, scope)
+    const storedRows = [...this.state.iterateEntityFieldCandidates({
+      syncSpaceId: scope.syncSpaceId,
+      entityType: scope.entityType,
+      entitySyncId: scope.entitySyncId,
+      generation: scope.entityGeneration
+    })]
+    const operationByToken = new Map(mergeInputs.map((row) => [
+      SyncVersionToken.operation(row.actorIncarnationId, row.replicationLaneId, row.sequence), row
+    ]))
+    const storedByToken = new Map(storedRows.map((row) => [row.versionToken, row]))
+    const stored = this.storedFieldCandidateMap(storedRows)
+    this.retainIncomingFieldCandidates(scope, mergeInputs, operationByToken)
+    const winners = resolvePayloadFields(mergeInputs, stored)
+    this.persistFieldWinners(scope, winners, operationByToken, storedByToken)
+    return this.operationWithWinningPayload(operation, winners)
+  }
+
+  private mergeInputsForEntity(
+    operation: SyncOperationRecord,
+    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
+  ): SyncOperationRecord[] {
     const runtime = new SyncRuntimeRepository(this.database)
-    const retained = runtime.listAllOperationsForRecovery(operation.syncSpaceId).filter((row) =>
-      row.entityType === operation.entityType && row.entitySyncId === operation.entitySyncId &&
-      row.entityGeneration === operation.entityGeneration && row.buildStatus !== 'REJECTED' &&
-      [undefined, 'APPLIED'].includes(this.state.findInbox(row.operationId)?.state))
-    const local = runtime.listGenesisCandidates(operation.syncSpaceId).filter((row) =>
-      row.entityType === operation.entityType && row.entitySyncId === operation.entitySyncId &&
-      row.entityGeneration === operation.entityGeneration).map((row) => ({ ...operation,
-        operationId: operationId(operation.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence),
-        actorIncarnationId: row.actorIncarnationId, replicationLaneId: row.replicationLaneId,
-        sequence: row.sequence, logicalClock: row.sequence, operationType: row.mutationType,
-        causalContextJson: row.causalContextJson,
-        payloadJson: resolveLlmSyncPayloadReferences(this.identities, operation.syncSpaceId, row.payloadJson)
-      }))
-    const mergeInputs = [...retained, ...local, operation]
+    const retained = runtime.listOperationsForEntityForRecovery(scope).filter((row) =>
+      row.buildStatus !== 'REJECTED' && [undefined, 'APPLIED'].includes(this.state.findInbox(row.operationId)?.state))
+    const local = runtime.listGenesisCandidatesForEntity(scope).map((row) => ({
+      ...operation,
+      operationId: operationId(operation.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence),
+      actorIncarnationId: row.actorIncarnationId,
+      replicationLaneId: row.replicationLaneId,
+      sequence: row.sequence,
+      logicalClock: row.sequence,
+      operationType: row.mutationType,
+      causalContextJson: row.causalContextJson,
+      payloadJson: resolveLlmSyncPayloadReferences(this.identities, operation.syncSpaceId, row.payloadJson)
+    }))
+    return [...retained, ...local, operation]
+  }
+
+  private storedFieldCandidateMap(rows: SyncFieldVersionRecord[]): Map<string, SyncFieldCandidate[]> {
     const stored = new Map<string, SyncFieldCandidate[]>()
-    const storedRows = this.state.listFieldCandidates(operation.syncSpaceId).filter((row) =>
-      row.entityType === operation.entityType && row.entitySyncId === operation.entitySyncId && row.entityGeneration === operation.entityGeneration)
-    for (const row of storedRows) {
+    for (const row of rows) {
       const context = JSON.parse(row.causalContextJson ?? '{}')
-      const candidate: SyncFieldCandidate = { versionToken: row.versionToken, valueJson: row.valueJson,
-        logicalClock: row.logicalClock ?? 0, observedGenesisBaselinesByLane: context.observedGenesisBaselinesByLane,
-        causalContext: Object.fromEntries((context.lanes ?? []).map((lane: { replicationLaneId: string; actors: Array<{ actorIncarnationId: string; prefix: number }> }) =>
-          [lane.replicationLaneId, Object.fromEntries(lane.actors.map((actor) => [actor.actorIncarnationId, actor.prefix]))])) }
+      const candidate: SyncFieldCandidate = {
+        versionToken: row.versionToken,
+        valueJson: row.valueJson,
+        logicalClock: row.logicalClock ?? 0,
+        observedGenesisBaselinesByLane: context.observedGenesisBaselinesByLane,
+        causalContext: Object.fromEntries((context.lanes ?? []).map((lane: {
+          replicationLaneId: string
+          actors: Array<{ actorIncarnationId: string; prefix: number }>
+        }) => [lane.replicationLaneId, Object.fromEntries(
+          lane.actors.map((actor) => [actor.actorIncarnationId, actor.prefix])
+        )]))
+      }
       stored.set(row.fieldId, [...(stored.get(row.fieldId) ?? []), candidate])
     }
-    for (const [field, candidates] of payloadFieldCandidates(mergeInputs)) for (const candidate of candidates) {
-      const source = mergeInputs.find((row) => SyncVersionToken.operation(row.actorIncarnationId, row.replicationLaneId, row.sequence) === candidate.versionToken)!
-      this.state.retainFieldCandidate({ syncSpaceId: operation.syncSpaceId, entityType: operation.entityType,
-        entitySyncId: operation.entitySyncId, entityGeneration: operation.entityGeneration, fieldId: field,
-        versionToken: candidate.versionToken, valueJson: candidate.valueJson, sourceOperationId: source.operationId,
-        causalContextJson: source.causalContextJson, logicalClock: source.logicalClock, updatedAt: Date.now() })
+    return stored
+  }
+
+  private retainIncomingFieldCandidates(
+    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
+    mergeInputs: SyncOperationRecord[],
+    operationByToken: Map<string, SyncOperationRecord>
+  ): void {
+    for (const [fieldId, candidates] of payloadFieldCandidates(mergeInputs)) {
+      for (const candidate of candidates) {
+        const source = operationByToken.get(candidate.versionToken)
+        if (!source) throw new Error('Missing AI_HISTORY operation for field candidate ' + candidate.versionToken)
+        this.state.retainFieldCandidate({
+          ...scope,
+          fieldId,
+          versionToken: candidate.versionToken,
+          valueJson: candidate.valueJson,
+          sourceOperationId: source.operationId,
+          causalContextJson: source.causalContextJson,
+          logicalClock: source.logicalClock,
+          updatedAt: Date.now()
+        })
+      }
     }
-    const winners = resolvePayloadFields(mergeInputs, stored)
-    for (const [field, winner] of winners) {
-      const winnerSource = mergeInputs.find((row) =>
-        SyncVersionToken.operation(
-          row.actorIncarnationId,
-          row.replicationLaneId,
-          row.sequence
-        ) === winner.versionToken
-      )
-      this.state.upsertFieldVersion({ syncSpaceId: operation.syncSpaceId, entityType: operation.entityType,
-        entitySyncId: operation.entitySyncId, fieldId: field, entityGeneration: operation.entityGeneration,
-        versionToken: winner.versionToken, sourceOperationId: winnerSource?.operationId ?? null,
+  }
+
+  private persistFieldWinners(
+    scope: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>,
+    winners: Map<string, SyncFieldCandidate>,
+    operationByToken: Map<string, SyncOperationRecord>,
+    storedByToken: Map<string, SyncFieldVersionRecord>
+  ): void {
+    for (const [fieldId, winner] of winners) {
+      const winnerSource = operationByToken.get(winner.versionToken)
+      const storedSource = storedByToken.get(winner.versionToken)
+      this.state.upsertFieldVersion({
+        ...scope,
+        fieldId,
+        versionToken: winner.versionToken,
+        sourceOperationId: winnerSource?.operationId ?? storedSource?.sourceOperationId ?? null,
         valueJson: winner.valueJson,
-        causalContextJson: winnerSource?.causalContextJson ?? storedRows.find((row) => row.versionToken === winner.versionToken)?.causalContextJson ?? null,
-        logicalClock: winnerSource?.logicalClock ?? storedRows.find((row) => row.versionToken === winner.versionToken)?.logicalClock ?? null,
-        updatedAt: Date.now() })
+        causalContextJson: winnerSource?.causalContextJson ?? storedSource?.causalContextJson ?? null,
+        logicalClock: winnerSource?.logicalClock ?? storedSource?.logicalClock ?? null,
+        updatedAt: Date.now()
+      })
     }
+  }
+
+  private operationWithWinningPayload(
+    operation: SyncOperationRecord,
+    winners: Map<string, SyncFieldCandidate>
+  ): SyncOperationRecord {
     const payload = JSON.parse(operation.payloadJson) as Record<string, unknown>
-    return { ...operation, payloadJson: canonicalJson(JSON.stringify(operation.operationType === 'FIELD_SET'
+    const mergedPayload = operation.operationType === 'FIELD_SET'
       ? { ...payload, value: JSON.parse(winners.get(String(payload.field))!.valueJson) }
-      : Object.fromEntries([...winners].map(([field, winner]) => [field, JSON.parse(winner.valueJson)])))) }
+      : Object.fromEntries([...winners].map(([field, winner]) => [field, JSON.parse(winner.valueJson)]))
+    return { ...operation, payloadJson: canonicalJson(JSON.stringify(mergedPayload)) }
   }
 
   private materializePayload(operation: SyncOperationRecord): Record<string, unknown> {
@@ -554,6 +640,10 @@ export class DesktopAiHistoryApplier {
     if (!syncId) throw new SyncApplyDeferredError('Missing ' + entityType + ' Sync ID dependency')
     const mapping = this.identities.findBySyncId(syncSpaceId, entityType, syncId)
     if (!mapping) throw new SyncApplyDeferredError('Missing ' + entityType + ' mapping ' + syncId)
+    const table = REQUIRED_AI_ENTITY_TABLES[entityType]
+    if (table && !this.database.prepare(`SELECT 1 FROM ${table} WHERE id=? LIMIT 1`).get(mapping.localId)) {
+      throw new SyncApplyDeferredError('Missing ' + entityType + ' entity ' + syncId)
+    }
     return mapping.localId
   }
 

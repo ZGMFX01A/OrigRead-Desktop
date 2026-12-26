@@ -338,6 +338,20 @@ export class SyncRuntimeRepository {
     return rows.map(toOutbox)
   }
 
+  /** 字段合并只需要当前实体代次尚未纳入 Genesis 的本地候选。 */
+  listGenesisCandidatesForEntity(
+    input: Pick<SyncOutboxRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
+  ): SyncOutboxRecord[] {
+    const rows = this.database.prepare(`
+      SELECT * FROM sync_outbox
+      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
+        AND status IN ('PENDING_BUILD','BUILT') AND genesis_included_at IS NULL
+      ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence
+    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration)
+      as unknown as Array<Record<string, unknown>>
+    return rows.map(toOutbox)
+  }
+
   markOutboxBuilt(outboxId: string, updatedAt: number): boolean {
     const result = this.database.prepare(`
       UPDATE sync_outbox SET status='BUILT',updated_at=?
@@ -829,6 +843,19 @@ export class SyncRuntimeRepository {
       WHERE sync_space_id=?
       ORDER BY replication_lane_id,actor_incarnation_id,sequence
     `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
+    return rows.map(toOperation)
+  }
+
+  /** AI 历史字段合并按实体与代次读取，不装载空间内的其它聊天操作。 */
+  listOperationsForEntityForRecovery(
+    input: Pick<SyncOperationRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
+  ): SyncOperationRecord[] {
+    const rows = this.database.prepare(`
+      SELECT * FROM sync_operation_log
+      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
+      ORDER BY replication_lane_id,actor_incarnation_id,sequence
+    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration)
+      as unknown as Array<Record<string, unknown>>
     return rows.map(toOperation)
   }
 
