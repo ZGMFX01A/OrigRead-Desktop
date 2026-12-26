@@ -10,7 +10,7 @@ import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { SyncMemoryHub } from './sync-memory-session'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncSessionCoordinator } from './sync-session-coordinator'
 import { SyncStateRepository } from './sync-state-repository'
@@ -91,7 +91,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const runtime = new SyncRuntimeRepository(db)
       const state = new SyncStateRepository(db)
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-      const runtimeCoordinator = new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db),
+      const runtimeCoordinator = localRuntimeCoordinator(runtime, new SyncIdentityRepository(db),
         new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'resume'))
       runtimeCoordinator.prepareSpace(1, 'space', 1)
       const localDeviceId = runtime.findDeviceIdentity()!.deviceId
@@ -177,7 +177,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
     try {
       const runtime = new SyncRuntimeRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'paused')
-      const control = new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness)
+      const control = localRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness)
       control.prepareSpace(1, 'paused-space', 1)
       const context = control.beginGenesisCapture(1, 'paused-genesis', 2)
       const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
@@ -215,7 +215,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const sourceRuntime = new SyncRuntimeRepository(sourceDb)
       const sourceIdentity = new SyncIdentityRepository(sourceDb)
       const sourceWitness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'source')
-      const sourceCoordinator = new DesktopSyncRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
+      const sourceCoordinator = localRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
       const sourceAllocator = new DesktopSyncOutboxAllocator(sourceRuntime, sourceWitness)
       sourceCoordinator.prepareSpace(1, 'space-relay', 1)
       const sourceContext = sourceCoordinator.beginGenesisCapture(1, 'genesis-relay', 2)
@@ -293,7 +293,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const sourceRuntime = new SyncRuntimeRepository(sourceDb)
       const sourceIdentity = new SyncIdentityRepository(sourceDb)
       const sourceWitness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'source-large')
-      const sourceCoordinator = new DesktopSyncRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
+      const sourceCoordinator = localRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
       const sourceAllocator = new DesktopSyncOutboxAllocator(sourceRuntime, sourceWitness)
       sourceCoordinator.prepareSpace(1, 'space-large', 1)
       const sourceContext = sourceCoordinator.beginGenesisCapture(1, 'genesis-large', 2)
@@ -392,7 +392,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const runtime = new SyncRuntimeRepository(db)
       const identity = new SyncIdentityRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'rewind-witness')
-      const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+      const coordinator = localRuntimeCoordinator(runtime, identity, witness)
       const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
       coordinator.prepareSpace(1, 'space-rewind', 1)
       const context = coordinator.beginGenesisCapture(1, 'genesis-rewind', 2)
@@ -435,7 +435,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
         const peerRuntime = new SyncRuntimeRepository(peerDb)
         const peerIdentity = new SyncIdentityRepository(peerDb)
         const peerWitness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'peer-witness')
-        const peerCoordinator = new DesktopSyncRuntimeCoordinator(peerRuntime, peerIdentity, peerWitness)
+        const peerCoordinator = localRuntimeCoordinator(peerRuntime, peerIdentity, peerWitness)
         const peerAllocator = new DesktopSyncOutboxAllocator(peerRuntime, peerWitness)
         peerCoordinator.prepareSpace(1, 'space-rewind', 1)
         const peerState = new SyncStateRepository(peerDb)
@@ -524,7 +524,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const runtime = new SyncRuntimeRepository(db)
       const identity = new SyncIdentityRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'test-witness-baseline')
-      const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+      const coordinator = localRuntimeCoordinator(runtime, identity, witness)
       coordinator.prepareSpace(1, 'space-baseline', 1)
       const localDeviceId = runtime.findDeviceIdentity()!.deviceId
 
@@ -624,7 +624,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const runtime = new SyncRuntimeRepository(db)
       const identity = new SyncIdentityRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'test-witness-fail')
-      const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+      const coordinator = localRuntimeCoordinator(runtime, identity, witness)
       coordinator.prepareSpace(1, 'space-fail', 1)
       const localDeviceId = runtime.findDeviceIdentity()!.deviceId
 
@@ -695,7 +695,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const runtime = new SyncRuntimeRepository(db)
       const identity = new SyncIdentityRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'test-witness-drain')
-      const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+      const coordinator = localRuntimeCoordinator(runtime, identity, witness)
       const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
       coordinator.prepareSpace(1, 'space-drain', 1)
       const localDeviceId = runtime.findDeviceIdentity()!.deviceId

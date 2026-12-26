@@ -31,15 +31,6 @@ export class SyncWriterJournal {
     return rows.map(toWriterState)
   }
 
-  /** 读取单条写入序列，供分配器和见证核对。 */
-  findWriterState(syncSpaceId: string, actorIncarnationId: string, lane: SyncReplicationLane): SyncLaneWriterStateRecord | null {
-    const row = this.database.prepare(`
-      SELECT * FROM sync_lane_writer_state
-      WHERE sync_space_id=? AND actor_incarnation_id=? AND replication_lane_id=?
-    `).get(syncSpaceId, actorIncarnationId, lane) as Record<string, unknown> | undefined
-    return row ? toWriterState(row) : null
-  }
-
   /** 与对应变更在同一事务中保存已分配的序号。 */
   upsertWriterState(value: SyncLaneWriterStateRecord): void {
     this.database.prepare(`

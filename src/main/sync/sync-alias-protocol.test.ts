@@ -6,7 +6,7 @@ import { SyncIdentityRepository } from './sync-identity-repository'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
 import {
   DesktopSyncAliasMutationCapture,
@@ -25,7 +25,7 @@ function fixture() {
   const identities = new SyncIdentityRepository(database)
   const state = new SyncStateRepository(database)
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'alias-test')
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identities, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identities, witness)
   coordinator.prepareSpace(1, 'space-alias', 1)
   coordinator.markActive(1, 2)
   return { database, runtime, identities, state, witness, coordinator }

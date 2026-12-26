@@ -20,7 +20,7 @@ import { DesktopSyncRunHistory } from './sync-run-history'
 import { DesktopSyncLanListener } from './desktop-sync-lan-listener'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { SyncIdentityRepository } from './sync-identity-repository'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { computeActiveGrant } from './sync-active-grant'
 import { pairingCancelPayload, pairingConfirmPayload, pairingConfirmResponsePayload, verifyWithSpkiKey } from './sync-pairing'
@@ -51,7 +51,7 @@ const createOwner = (deviceId: string, spaceId: string, databasePath: string) =>
   const identity = new SyncIdentityRepository(database.connection)
   const witness = new DesktopSyncRollbackWitnessStore(secrets, `pairing-${deviceId}`)
   witness.replaceDevice(deviceId, `witness-${deviceId}`)
-  const runtimeCoordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+  const runtimeCoordinator = localRuntimeCoordinator(runtime, identity, witness)
   runtimeCoordinator.prepareSpace(1, spaceId, now)
 
   const publicKeySpkiBase64 = keys.publicKeySpkiBase64(deviceId)

@@ -235,16 +235,6 @@ export class SyncRuntimeRepository {
     return row ? toActor(row) : null
   }
 
-  /** 读取空间内全部 Actor，包括历史写者。 */
-  listActors(syncSpaceId: string): SyncActorRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_actor_incarnation
-      WHERE sync_space_id=?
-      ORDER BY created_at ASC,actor_incarnation_id ASC
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toActor)
-  }
-
   /** 按写者身份核对所属设备和状态。 */
   findActor(actorIncarnationId: string): SyncActorRecord | null {
     const row = this.database.prepare(`

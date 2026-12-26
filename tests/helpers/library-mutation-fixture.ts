@@ -10,7 +10,7 @@ import { SyncIdentityRepository } from '../../src/main/sync/sync-identity-reposi
 import { DesktopSyncLocalBlobStore } from '../../src/main/sync/sync-local-blob-store'
 import { DesktopSyncOutboxAllocator } from '../../src/main/sync/sync-outbox-allocator'
 import { DesktopSyncRollbackWitnessStore } from '../../src/main/sync/sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from '../../src/main/sync/sync-runtime-coordinator'
+import { localRuntimeCoordinator } from '../../src/main/sync/sync-runtime-fixture'
 import { SyncRuntimeRepository } from '../../src/main/sync/sync-runtime-repository'
 import { SyncStateRepository } from '../../src/main/sync/sync-state-repository'
 
@@ -20,7 +20,7 @@ export function libraryMutationFixture(db: Pick<DesktopDatabase, 'connection'>, 
   const runtime = new SyncRuntimeRepository(database)
   const identities = new SyncIdentityRepository(database)
   const witness = new DesktopSyncRollbackWitnessStore(secrets, root)
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identities, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identities, witness)
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
   const state = new SyncStateRepository(database)
   const blobs = new DesktopSyncBlobStateService(database)

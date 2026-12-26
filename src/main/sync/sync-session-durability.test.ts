@@ -31,7 +31,7 @@ import { DesktopOperationBuilder } from './sync-operation-builder'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { DesktopSyncBlobTransferCoordinator } from './sync-blob-transfer-coordinator'
@@ -72,7 +72,7 @@ function profile() {
     const runtime = new SyncRuntimeRepository(sql)
     const state = new SyncStateRepository(sql)
     const identity = new SyncIdentityRepository(sql)
-    const control = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+    const control = localRuntimeCoordinator(runtime, identity, witness)
     const blobs = new DesktopSyncLocalBlobStore(join(dir, 'blobs'))
     const blobState = new DesktopSyncBlobStateService(sql)
     const builder = new DesktopOperationBuilder(runtime)

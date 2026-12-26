@@ -30,7 +30,7 @@ import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
 import { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { snapshotInstallRuntime } from './sync-snapshot-install-runtime'
 import { SyncStateRepository } from './sync-state-repository'
@@ -46,7 +46,7 @@ function device() {
   const identities = new SyncIdentityRepository(database)
   const state = new SyncStateRepository(database)
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), userData)
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identities, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identities, witness)
   const blobRoot = join(userData, 'blobs')
   const blobs = new DesktopSyncLocalBlobStore(blobRoot)
   const store = new SyncPagedSnapshotStore(database)

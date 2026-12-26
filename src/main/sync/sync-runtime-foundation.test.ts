@@ -1,7 +1,8 @@
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { encodeGenesisFrontiers } from './sync-genesis-codec'
 import { DesktopDatabase } from '../database/database'
 import { LlmChatRepository } from '../llm/chat-repository'
 import { MemorySecretStore } from '../security/secret-store'
@@ -10,7 +11,7 @@ import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopLlmSyncMutationCapture } from './llm-sync-mutation-capture'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { relationLocalId } from './sync-canonical-identity'
@@ -21,7 +22,7 @@ function fixture() {
   const runtime = new SyncRuntimeRepository(database.connection)
   const identity = new SyncIdentityRepository(database.connection)
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'test-profile')
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identity, witness)
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
   return { database, runtime, identity, witness, coordinator, allocator }
 }
@@ -282,5 +283,97 @@ describe('R10 SYNC-1 runtime foundation', () => {
       blobs.cleanup()
       database.close()
     }
+  })
+})
+
+/** 退役作者在多个域保留不同前缀，未登记的写者行不能替代该作者真正已应用的远端历史。 */
+function prepareWriters(runtime: SyncRuntimeRepository, count: number) {
+  const syncSpaceId = 'space-cut'
+  const state = new SyncStateRepository(runtime.databaseHandle())
+  const retired: Record<string, number> = {}
+  for (let index = 1; index <= count; index++) {
+    const actorIncarnationId = 'retired-' + index
+    runtime.insertActor({ syncSpaceId, actorIncarnationId, deviceId: 'old', status: 'RETIRED', createdAt: 1, retiredAt: 2 })
+    runtime.outbox.upsertWriterState({ syncSpaceId, actorIncarnationId, replicationLaneId: 'LIBRARY',
+      lastSequence: index, updatedAt: 2 })
+    retired[actorIncarnationId] = index
+  }
+  runtime.outbox.upsertWriterState({ syncSpaceId, actorIncarnationId: 'retired-1', replicationLaneId: 'AUTH',
+    lastSequence: 2, updatedAt: 3 })
+  runtime.outbox.upsertWriterState({ syncSpaceId, actorIncarnationId: 'remote', replicationLaneId: 'AUTH',
+    lastSequence: 99, updatedAt: 3 })
+  runtime.insertActor({ syncSpaceId: 'another', actorIncarnationId: 'foreign', deviceId: 'old',
+    status: 'RETIRED', createdAt: 1, retiredAt: 2 })
+  runtime.outbox.upsertWriterState({ syncSpaceId, actorIncarnationId: 'foreign', replicationLaneId: 'LIBRARY',
+    lastSequence: 12, updatedAt: 3 })
+  state.upsertCoverage({ space: syncSpaceId, lane: 'AUTH', actor: 'remote' }, { appliedPrefix: 4, receivedPrefix: 8 })
+  state.upsertCoverage({ space: syncSpaceId, lane: 'AUTH', actor: 'retired-1' }, { appliedPrefix: 5 })
+  state.upsertCoverage({ space: syncSpaceId, lane: 'CONFIG', actor: 'other' }, { appliedPrefix: 6 })
+  state.upsertCoverage({ space: syncSpaceId, lane: 'CONFIG', actor: 'pending' }, { receivedPrefix: 7 })
+  state.upsertCoverage({ space: 'another', lane: 'LIBRARY', actor: 'remote' }, { appliedPrefix: 9 })
+  return retired
+}
+
+describe('Genesis 前沿冻结', () => {
+  it('创建会话失败时账户绑定与可写阶段一起回滚', () => {
+    const { database, runtime, coordinator } = fixture()
+    try {
+      coordinator.prepareSpace(1, 'space-cut', 100)
+      coordinator.markActive(1, 101)
+      const before = runtime.findBinding(1)
+      database.connection.exec(`CREATE TEMP TRIGGER stop_genesis BEFORE INSERT ON sync_genesis_session
+        BEGIN SELECT RAISE(ABORT, 'session write failed'); END`)
+      expect(() => coordinator.beginGenesisCapture(1, 'cut', 102)).toThrow('session write failed')
+      expect(runtime.findBinding(1)).toEqual(before)
+      expect(runtime.snapshots.findGenesisSession('cut')).toBeNull()
+    } finally { database.close() }
+  })
+
+  it.each([1, 128])('含 %i 位退休写者时一次查询全部域，仅合并已登记写者和已应用前缀', count => {
+    const { database, runtime, coordinator } = fixture()
+    try {
+      coordinator.prepareSpace(1, 'space-cut', 100)
+      const { actorIncarnationId } = coordinator.beginGenesisCapture(1, 'cut', 101)
+      const retired = prepareWriters(runtime, count)
+      runtime.outbox.upsertWriterState({ syncSpaceId: 'space-cut', actorIncarnationId,
+        replicationLaneId: 'ARTICLE_STATE', lastSequence: 3, updatedAt: 102 })
+      new SyncStateRepository(database.connection).upsertCoverage({
+        space: 'space-cut', lane: 'ARTICLE_STATE', actor: actorIncarnationId
+      }, { appliedPrefix: 1 })
+      const prepare = vi.spyOn(database.connection, 'prepare')
+      const cut = coordinator.captureGenesisCut(1, 103)
+      const reads = prepare.mock.calls.filter(([sql]) => /sync_lane_writer_state|sync_coverage/i.test(sql))
+      prepare.mockRestore()
+      expect(reads).toHaveLength(1)
+      const expected = { LIBRARY: retired, AUTH: { 'retired-1': 5, remote: 4 }, CONFIG: { other: 6 },
+        ARTICLE_STATE: { [actorIncarnationId]: 3 }, CORE_META: {}, AI_HISTORY: {} }
+      expect(cut.laneFrontiers).toEqual(expected)
+      expect(runtime.snapshots.findGenesisSession('cut')?.laneFrontiersJson).toBe(encodeGenesisFrontiers(expected))
+    } finally { database.close() }
+  })
+
+  it('整笔回滚不留切点；失败后重入复用已冻结前沿和原始时间，不再读取写者', () => {
+    const { database, runtime, coordinator } = fixture()
+    try {
+      coordinator.prepareSpace(1, 'space-cut', 100)
+      const { actorIncarnationId } = coordinator.beginGenesisCapture(1, 'cut', 101)
+      expect(() => runtime.writeTransaction(() => {
+        coordinator.captureGenesisCut(1, 102)
+        throw new Error('publication interrupted')
+      })).toThrow('publication interrupted')
+      expect(runtime.snapshots.findGenesisSession('cut')).toMatchObject({ stage: 'CAPTURING', laneFrontiersJson: '{}' })
+      const frozen = coordinator.captureGenesisCut(1, 103)
+      const session = runtime.snapshots.findGenesisSession('cut')!
+      runtime.snapshots.upsertGenesisSession({ ...session, stage: 'FAILED', errorMessage: 'interrupted' })
+      runtime.outbox.upsertWriterState({ syncSpaceId: 'space-cut', actorIncarnationId,
+        replicationLaneId: 'LIBRARY', lastSequence: 1, updatedAt: 104 })
+      const prepare = vi.spyOn(database.connection, 'prepare')
+      expect(coordinator.captureGenesisCut(1, 105)).toEqual(frozen)
+      expect(coordinator.captureGenesisCut(1, 106)).toEqual(frozen)
+      expect(prepare.mock.calls.some(([sql]) => /sync_lane_writer_state|sync_coverage/i.test(sql))).toBe(false)
+      prepare.mockRestore()
+      expect(runtime.snapshots.findGenesisSession('cut')).toMatchObject({ stage: 'CUT_CAPTURED', capturedAt: 103,
+        laneFrontiersJson: session.laneFrontiersJson, errorMessage: null })
+    } finally { database.close() }
   })
 })

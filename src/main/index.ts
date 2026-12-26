@@ -2890,12 +2890,11 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   const syncWitnessSecretStore = createProfileWitnessStore({ appDataPath, userDataPath,
     hasPersistentDevice: syncRuntimeRepository.findDeviceIdentity() !== null })
   const syncRollbackWitness = new DesktopSyncRollbackWitnessStore(syncWitnessSecretStore, userDataPath)
-  const syncRuntimeCoordinator = new DesktopSyncRuntimeCoordinator(
-    syncRuntimeRepository,
-    syncIdentityRepository,
-    syncRollbackWitness,
-    (localAccountId) => accountRepository?.get(localAccountId)?.type === 'local'
-  )
+  const syncRuntimeCoordinator = new DesktopSyncRuntimeCoordinator({
+    runtime: syncRuntimeRepository, identity: syncIdentityRepository, witness: syncRollbackWitness,
+    // 账户仓库在稍后初始化；每次写入按实时账户类型决定是否参与同步。
+    isAccountSyncEligible: localAccountId => accountRepository?.get(localAccountId)?.type === 'local'
+  })
   const syncOutboxAllocator = new DesktopSyncOutboxAllocator(syncRuntimeRepository, syncRollbackWitness)
   const syncLocalBlobStore = new DesktopSyncLocalBlobStore(join(userDataPath, 'sync-blobs-v1'))
   const syncStateRepository = new SyncStateRepository(desktopDatabase.connection)

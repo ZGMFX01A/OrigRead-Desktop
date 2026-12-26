@@ -36,7 +36,7 @@ import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { SyncOutboundQueue, type OutboundTarget } from './sync-outbound-queue'
 import { DesktopSyncRunHistory } from './sync-run-history'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncSessionCoordinator, type SyncSessionRunResult } from './sync-session-coordinator'
 import { SyncStateRepository } from './sync-state-repository'
@@ -72,7 +72,7 @@ function fixture(realClock = false) {
   const signer = new DesktopSyncOperationSigner(runtime, keys)
   const apply = new SyncApplyCoordinator(runtime, state)
   const witness = new DesktopSyncRollbackWitnessStore(secrets, 'jobs')
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identity, witness)
   coordinator.prepareSpace(1, 'space', 1)
   runtime.upsertBinding({ ...runtime.findBinding(1)!, lifecycleState: 'ACTIVE' })
   const sessions = new SyncSessionCoordinator({

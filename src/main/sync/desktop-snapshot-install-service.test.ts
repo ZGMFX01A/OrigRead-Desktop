@@ -14,7 +14,7 @@ import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import { createSnapshotInstaller } from './sync-snapshot-install-runtime'
 import { SyncRebaseUnsafeError } from './desktop-snapshot-install-service'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
@@ -119,7 +119,7 @@ describe('DesktopSnapshotInstallService', () => {
       const runtime = new SyncRuntimeRepository(db)
       const state = new SyncStateRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
-      new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness).prepareSpace(1, 'alias-parent', 100)
+      localRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness).prepareSpace(1, 'alias-parent', 100)
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const root = bootstrapOwnerAuth({ runtime, state, keys }, 'alias-parent', 100)
       const signed = aliasParentBundle(keys, root, ids)
@@ -163,7 +163,7 @@ describe('DesktopSnapshotInstallService', () => {
       const sourceRuntime = new SyncRuntimeRepository(sourceDb)
       const sourceIdentity = new SyncIdentityRepository(sourceDb)
       const sourceWitness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'src-witness')
-      const sourceCoord = new DesktopSyncRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
+      const sourceCoord = localRuntimeCoordinator(sourceRuntime, sourceIdentity, sourceWitness)
       const sourceFilter = new ArticleFilterRepository(join(tempDir, 'filter-rules.json'))
       const sourceKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
       const sourceRssHub = new RssHubSettingsRepository(sourceDb)
@@ -203,7 +203,7 @@ describe('DesktopSnapshotInstallService', () => {
       const targetState = new SyncStateRepository(targetDb)
       const targetIdentity = new SyncIdentityRepository(targetDb)
       const targetWitness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'tgt-witness')
-      const targetCoord = new DesktopSyncRuntimeCoordinator(targetRuntime, targetIdentity, targetWitness)
+      const targetCoord = localRuntimeCoordinator(targetRuntime, targetIdentity, targetWitness)
       targetCoord.prepareSpace(1, 'space-snap-test', 100)
       targetState.registerPeer({
         syncSpaceId: 'space-snap-test',
@@ -326,7 +326,7 @@ describe('DesktopSnapshotInstallService', () => {
     const state = new SyncStateRepository(db)
     const identity = new SyncIdentityRepository(db)
     const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
-    const coord = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+    const coord = localRuntimeCoordinator(runtime, identity, witness)
     coord.prepareSpace(1, 'space-tamper', 100)
     const authKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     const root = bootstrapOwnerAuth({ runtime, state, keys: authKeys }, 'space-tamper', 100)
@@ -406,7 +406,7 @@ describe('DesktopSnapshotInstallService', () => {
     const state = new SyncStateRepository(db)
     const identity = new SyncIdentityRepository(db)
     const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
-    const coord = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+    const coord = localRuntimeCoordinator(runtime, identity, witness)
     coord.prepareSpace(1, 'space-missing-dep', 100)
     const authKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     const root = bootstrapOwnerAuth({ runtime, state, keys: authKeys }, 'space-missing-dep', 100)
@@ -494,7 +494,7 @@ describe('DesktopSnapshotInstallService', () => {
     const state = new SyncStateRepository(db)
     const identity = new SyncIdentityRepository(db)
     const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'witness')
-    const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+    const coordinator = localRuntimeCoordinator(runtime, identity, witness)
     coordinator.prepareSpace(1, 'space-unsafe-test', 100)
 
     const bundle: SyncSnapshotBundleWire = {

@@ -19,7 +19,7 @@ import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopOperationBuilder } from './sync-operation-builder'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
@@ -37,7 +37,7 @@ describe('DesktopGenesisSnapshotService', () => {
     const runtime = new SyncRuntimeRepository(database.connection)
     const identity = new SyncIdentityRepository(database.connection)
     const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'genesis-test')
-    const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+    const coordinator = localRuntimeCoordinator(runtime, identity, witness)
     const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
     const signingKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     const dir = mkdtempSync(join(tmpdir(), 'origread-genesis-snapshot-'))
@@ -114,7 +114,7 @@ function profile() {
   const runtime = new SyncRuntimeRepository(database)
   const identity = new SyncIdentityRepository(database)
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'cut')
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
+  const coordinator = localRuntimeCoordinator(runtime, identity, witness)
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
   const signingKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
   const signer = new DesktopSyncOperationSigner(runtime, signingKeys)

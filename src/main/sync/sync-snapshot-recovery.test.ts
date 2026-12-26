@@ -45,7 +45,7 @@ import { recoveryBundle } from './sync-paged-recovery-merge'
 import { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { pagedSnapshotRoot, pagedSnapshotSigningMaterial } from './sync-paged-snapshot-wire'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
+import { localRuntimeCoordinator } from './sync-runtime-fixture'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { openSnapshotControlDatabase } from './sync-snapshot-control-database'
 import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
@@ -86,7 +86,7 @@ function fixture(seed?: { database: DatabaseSync; keys: DesktopSyncDeviceSigning
   const policy = new SyncLocalLanePolicy(database)
   const keys = seed?.keys ?? new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'recovery')
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(database), witness)
+  const coordinator = localRuntimeCoordinator(runtime, new SyncIdentityRepository(database), witness)
   const blobRoot = join(userData, 'blobs')
   const signer = new DesktopSyncOperationSigner(runtime, keys)
   const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator, articleFilters: new ArticleFilterRepository(join(userData, 'filters.json'), database),
@@ -139,7 +139,7 @@ it('旧版 FROZEN 在签名前退出，重开库只从同一 raw 补齐历史，
     const database = reopened.connection
     const runtime = new SyncRuntimeRepository(database)
     const store = new SyncPagedSnapshotStore(database)
-    const coordinator = new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(database), f.witness)
+    const coordinator = localRuntimeCoordinator(runtime, new SyncIdentityRepository(database), f.witness)
     const source = new DesktopGenesisSnapshotService({ runtime, coordinator, operationBuilder: new DesktopOperationBuilder(runtime),
       signingKeys: f.keys, signer: new DesktopSyncOperationSigner(runtime, f.keys), snapshotOwners: jobs.spaceOwner,
       articleFilters: new ArticleFilterRepository(join(f.userData, 'filters.json'), database), pagedGenesis: { store, pageWorkerUrl } })
