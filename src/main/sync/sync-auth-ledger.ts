@@ -1,20 +1,28 @@
 import { lanEndpointId } from './sync-lan-endpoint'
 import {
-  coverageDominates, mergeSyncCoverage, normalizeSyncCoverage, SYNC_PROTOCOL_VERSION,
+  coverageDominates, mergeSyncCoverage, SYNC_PROTOCOL_VERSION,
   type SyncAuthProtocolObject, type SyncCoverage
 } from '../../shared/sync-protocol'
-import { canonicalJson } from './sync-operation-canonicalizer'
-import {
-  validateSyncAuthProtocolObject,
-  canonicalAuthObjectContent,
-  verifyOwnerRecoveryProof,
-  verifyOwnerTransferAcceptance,
-  verifySyncAuthSignature
-} from './sync-auth-wire'
-import { SyncRuntimeRepository, computeActiveGrant } from './sync-runtime-repository'
+import { canonicalJsonValue } from './sync-operation-canonicalizer'
+import { authChange, authorKey, type AuthChange } from './sync-auth-transition'
+import { latestStabilityCoverage } from './sync-operation-authorization'
+import { type SyncRuntimeRepository, computeActiveGrant } from './sync-runtime-repository'
 import type { SyncApplyCoordinator } from './sync-apply-coordinator'
-import { SyncStateRepository } from './sync-state-repository'
+import type { SyncStateRepository } from './sync-state-repository'
 import type { DesktopSyncOperationSigner } from './sync-operation-signer'
+
+export { latestStabilityCoverage } from './sync-operation-authorization'
+
+interface CheckpointOptions {
+  readonly now?: number
+  readonly acceptedSnapshotBundleId?: string
+  readonly verifiedExternalCoverage?: SyncCoverage
+}
+
+interface LedgerScope {
+  readonly space: string
+  readonly now: number
+}
 
 /** 授权历史按任期、任期内序号依次验证。 */
 const order = (a: SyncAuthProtocolObject, b: SyncAuthProtocolObject): number =>
@@ -32,18 +40,18 @@ function signNext(head: SyncAuthProtocolObject, signer: DesktopSyncOperationSign
   })
 }
 
-/** Persist only verified single-writer history. Pairing is a trust anchor, not a grant. */
+/** 每批授权与其直接影响的业务回滚、设备身份、端点和稳定状态只能一同提交。 */
 export class DesktopAuthLedgerService {
-  constructor(private readonly runtime: SyncRuntimeRepository, private readonly state: SyncStateRepository, private readonly apply?: SyncApplyCoordinator) {}
+  constructor(
+    private readonly runtime: SyncRuntimeRepository,
+    private readonly state: SyncStateRepository,
+    private readonly apply?: Pick<SyncApplyCoordinator, 'applyRevocationRollback'>
+  ) {}
 
   /** 常规同步可确认本机签名日志；恢复证明还需绑定已接受的快照。 */
-  issueStabilityCheckpoint(
-    space: string,
-    signer: DesktopSyncOperationSigner,
-    now = Date.now(),
-    acceptedSnapshotBundleId?: string,
-    verifiedExternalCoverage?: SyncCoverage
-  ): SyncAuthProtocolObject | null {
+  issueStabilityCheckpoint(space: string, signer: DesktopSyncOperationSigner,
+    options: CheckpointOptions = {}): SyncAuthProtocolObject | null {
+    const { now = Date.now(), acceptedSnapshotBundleId, verifiedExternalCoverage } = options
     return this.runtime.writeTransaction(() => {
       if (verifiedExternalCoverage && !acceptedSnapshotBundleId) {
         throw new Error('AUTH_FAILED: external stable coverage requires an accepted Snapshot')
@@ -56,7 +64,7 @@ export class DesktopAuthLedgerService {
       // 先合并已证明的下限，再检查它之后的连续签名日志；本机安装的普通快照不构成授权。
       const initial = mergeSyncCoverage(previous, this.state.getCoverage(space).retained, verifiedExternalCoverage ?? {})
       const accepted = this.runtime.getSignedCoverage(space, initial)
-      if (canonicalJson(JSON.stringify(accepted)) === canonicalJson(JSON.stringify(previous)) &&
+      if (canonicalJsonValue(accepted) === canonicalJsonValue(previous) &&
         acceptedSnapshotBundleId == null) return null
       const object = signNext(head, signer, {
         objectType: 'AUTH_STABILITY_CHECKPOINT',
@@ -65,7 +73,7 @@ export class DesktopAuthLedgerService {
           ...(acceptedSnapshotBundleId ? { acceptedSnapshotBundleId } : {})
         })
       })
-      this.append(space, [object], now)
+      this.commitChanges({ space, now }, history, [object])
       return object
     })
   }
@@ -90,161 +98,97 @@ export class DesktopAuthLedgerService {
       const revoke = signNext(proof ?? head, signer, {
         objectType: 'MEMBER_REVOKE', targetDeviceId, revokeCutoffByActorLane: cutoff, payloadJson: '{}'
       })
-      this.append(space, proof ? [proof, revoke] : [revoke])
+      this.commitChanges({ space, now: Date.now() }, history, proof ? [proof, revoke] : [revoke])
       return revoke
     })
   }
 
-  append(space: string, incoming: SyncAuthProtocolObject[], now = Date.now()): void {
-    // 重放已有授权也会刷新对端身份，必须与历史读取共用同一个写事务。
+  /** 重放已有授权也会刷新对端身份，必须在建立历史读视图前获得写锁。 */
+  append(space: string, incoming: readonly SyncAuthProtocolObject[], now = Date.now()): void {
     this.runtime.writeTransaction(() => {
-      const history = this.runtime.listAuthObjects(space)
-      for (const object of [...incoming].sort(order)) {
-        validateSyncAuthProtocolObject(object)
-        if (object.syncSpaceId !== space) throw new Error('AUTH_SPACE_MISMATCH')
-        const existing = history.find((entry) => entry.authObjectId === object.authObjectId)
-        if (existing) {
-          if (canonicalAuthObjectContent(existing) !== canonicalAuthObjectContent(object)) throw new Error('AUTH_COLLISION')
-          continue
-        }
-        const head = history.at(-1)
-        const transition = object.objectType === 'OWNER_TRANSFER' || object.objectType === 'OWNER_RECOVERY'
-        if (head) {
-          if (object.objectType === 'SPACE_ROOT') throw new Error('AUTH_FAILED: immutable Space root')
-          if (transition) {
-            if (object.authEpoch !== head.authEpoch + 1 || (object.authSequence ?? 0) !== 0) throw new Error('AUTH_EPOCH_CONFLICT')
-            if (!object.targetDeviceId || object.ownerDeviceId !== object.targetDeviceId) throw new Error('AUTH_FAILED: owner transition target mismatch')
-            const stable = latestStabilityCoverage(history)
-            if (!coverageDominates(object.previousEpochFinalAcceptedPrefixByActorLane, stable)) {
-              throw new Error('AUTH_FAILED: owner transition crosses stable history')
-            }
-            if (!this.apply && this.state.provisionalEffects(space, epochCut(object)).length) {
-              throw new Error('REBASE_UNSAFE: owner transition rollback is not configured')
-            }
-          } else {
-            if (object.authEpoch !== head.authEpoch || object.ownerDeviceId !== head.ownerDeviceId || object.authorDeviceId !== head.ownerDeviceId) {
-              throw new Error('AUTH_FAILED: only the current owner may mutate the current epoch')
-            }
-            if ((object.authSequence ?? 0) !== (head.authSequence ?? 0) + 1) throw new Error('AUTH_SEQUENCE_GAP')
-          }
-        } else if (object.objectType !== 'SPACE_ROOT' || object.authEpoch !== 0 || (object.authSequence ?? 0) !== 0 || object.authorDeviceId !== object.ownerDeviceId) {
-          throw new Error('AUTH_FAILED: initial SPACE_ROOT required')
-        }
-        const author = [...history].reverse().find((entry) =>
-          (entry.objectType === 'SPACE_ROOT' && entry.ownerDeviceId === object.authorDeviceId) ||
-          (['MEMBER_GRANT', 'OWNER_TRANSFER', 'OWNER_RECOVERY'].includes(entry.objectType) && entry.targetDeviceId === object.authorDeviceId))
-        const payload = author ? JSON.parse(author.payloadJson) as Record<string, unknown> : {}
-        const key = author
-          ? (payload.ownerPublicKeySpkiBase64 ?? payload.publicKeySpkiBase64)
-          : this.state.findPeer(space, object.authorDeviceId)?.publicKeySpkiBase64
-        if (typeof key !== 'string' || !verifySyncAuthSignature(object, key)) throw new Error('AUTH_FAILED: untrusted author signature')
-        if (object.objectType === 'SPACE_ROOT') {
-          const root = JSON.parse(object.payloadJson) as Record<string, unknown>
-          if ((root.ownerPublicKeySpkiBase64 ?? root.publicKeySpkiBase64) !== key) throw new Error('AUTH_FAILED: root identity mismatch')
-        }
-        if (transition) {
-          const transitionPayload = JSON.parse(object.payloadJson) as Record<string, unknown>
-          const targetKey = transitionPayload.publicKeySpkiBase64
-          const trustedTarget = object.targetDeviceId ? this.state.findPeer(space, object.targetDeviceId) : null
-          if (typeof targetKey !== 'string' || !trustedTarget || trustedTarget.publicKeySpkiBase64 !== targetKey) {
-            throw new Error('AUTH_FAILED: owner transition target key is not confirmed')
-          }
-          if (object.objectType === 'OWNER_TRANSFER') {
-            if (object.authorDeviceId !== head?.ownerDeviceId) throw new Error('AUTH_FAILED: only current owner can transfer ownership')
-            const acceptance = transitionPayload.ownerAcceptanceSignature
-            if (typeof acceptance !== 'string' || !verifyOwnerTransferAcceptance(
-              space, object.authEpoch, object.targetDeviceId!, object.previousEpochFinalAcceptedPrefixByActorLane, acceptance, targetKey
-            )) throw new Error('AUTH_FAILED: invalid owner transfer acceptance')
-          } else {
-            const root = history.find((entry) => entry.objectType === 'SPACE_ROOT')
-            const rootPayload = root ? JSON.parse(root.payloadJson) as Record<string, unknown> : {}
-            const rootKey = rootPayload.spaceRootPublicKey
-            const proof = transitionPayload.recoveryProof
-            if (typeof rootKey !== 'string' || typeof proof !== 'string' || !verifyOwnerRecoveryProof(
-              space, object.authEpoch, object.targetDeviceId!, object.previousEpochFinalAcceptedPrefixByActorLane, proof, rootKey
-            )) throw new Error('AUTH_FAILED: invalid owner recovery proof')
-          }
-          this.apply?.applyRevocationRollback(space, epochCut(object), now)
-        }
-        if (object.objectType === 'MEMBER_REVOKE') {
-          if (!object.targetDeviceId) throw new Error('AUTH_FAILED: revoke target is missing')
-          const cut = { deviceId: object.targetDeviceId, coverage: object.revokeCutoffByActorLane ?? {} }
-          const affected = this.state.provisionalEffects(space, cut)
-          const target = { space, deviceId: object.targetDeviceId }
-          const checkpointStable = checkpointStableForDevice(this.runtime, target, latestStabilityCoverage(history))
-          if (!coverageDominates(object.revokeCutoffByActorLane ?? {}, checkpointStable)) {
-            throw new Error('AUTH_FAILED: revoke crosses AuthStabilityCheckpoint')
-          }
-          const stable = this.state.getCoverage(space).stableGc
-          if (affected.some((op) => op.sequence <= (stable[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))) throw new Error('AUTH_FAILED: revoke crosses stable history')
-          if (affected.length) {
-            if (!this.apply) throw new Error('REBASE_UNSAFE: revocation rollback is not configured')
-            this.apply.applyRevocationRollback(space, cut, now)
-          }
-        }
-        const accepted = object.objectType === 'AUTH_STABILITY_CHECKPOINT' ? checkpointCoverage(object) : null
-        if (accepted && !coverageDominates(accepted, latestStabilityCoverage(history))) {
-          throw new Error('AUTH_FAILED: stability checkpoint cannot move backwards')
-        }
-        this.runtime.upsertAuthObject(object, now)
-        history.push(object)
-        const trustedDeviceId =
-          object.objectType === 'SPACE_ROOT'
-            ? object.ownerDeviceId
-            : ['MEMBER_GRANT', 'MEMBER_REVOKE', 'OWNER_TRANSFER', 'OWNER_RECOVERY'].includes(object.objectType)
-              ? object.targetDeviceId
-              : null
-        if (trustedDeviceId) {
-          const trusted = this.state.findTrustedDevice(space, trustedDeviceId)
-          if (trusted) {
-            const nextState = object.objectType === 'MEMBER_REVOKE' ? 'REVOKED' : 'TRUSTED'
-            if (trusted.trustState !== nextState || trusted.authEpoch !== object.authEpoch) {
-              this.state.updateTrustedDeviceState({
-                syncSpaceId: space, deviceId: trustedDeviceId, trustState: nextState, authEpoch: object.authEpoch, lastSeenAt: now
-              })
-            }
-            if (nextState === 'REVOKED') {
-              const endpoint = this.state.findEndpoint(lanEndpointId(this.state, space, trustedDeviceId))
-              if (endpoint && endpoint.syncSpaceId === space && endpoint.enabled) {
-                this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: now })
-              }
-            }
-          }
-        }
-        if (accepted) this.state.promoteStableAuthorization(space, accepted, object.authObjectId)
-      }
-      for (const object of history) {
-        const payload = JSON.parse(object.payloadJson) as Record<string, unknown>
-        const device = object.objectType === 'SPACE_ROOT' ? object.ownerDeviceId : object.targetDeviceId
-        const publicKey = payload.ownerPublicKeySpkiBase64 ?? payload.publicKeySpkiBase64
-        if (device && typeof publicKey === 'string') this.state.registerPeer({
-          syncSpaceId: space, deviceId: device, publicKeySpkiBase64: publicKey,
-          status: computeActiveGrant(history, device) ? 'ACTIVE' : 'REVOKED',
-          authEpoch: history.at(-1)?.authEpoch ?? 0, updatedAt: now,
-        })
-      }
+      this.commitChanges({ space, now }, this.runtime.listAuthObjects(space), [...incoming].sort(order))
     })
   }
+
+  /** 调用方持有写事务。每条通过验签并完成必要回滚后才成为下一条的可信账本头。 */
+  private commitChanges(scope: LedgerScope, previous: readonly SyncAuthProtocolObject[],
+    incoming: readonly SyncAuthProtocolObject[]): void {
+    const { space, now } = scope
+    const history = [...previous]
+    for (const entry of incoming) {
+      const change = authChange(this.state, { space, history }, entry)
+      if (change.kind === 'REPLAY') continue
+      if (change.kind === 'REVOKE') this.revokeEffects(scope, history, change)
+      if (change.kind === 'EPOCH') this.transitionEpoch(scope, change)
+      this.runtime.upsertAuthObject(entry, now)
+      history.push(entry)
+      if (change.kind === 'STABLE') this.state.promoteStableAuthorization(space, change.coverage, entry.authObjectId)
+      else updateTrust(this.state, entry, now)
+    }
+    refreshPeers(this.state, history, scope)
+  }
+
+  /** 旧任期最终接收前缀外的临时效果必须与新任期一同切换。 */
+  private transitionEpoch({ space, now }: LedgerScope, change: Extract<AuthChange, { kind: 'EPOCH' }>): void {
+    const cut = { newEpoch: change.newEpoch, coverage: change.coverage }
+    if (this.apply) this.apply.applyRevocationRollback(space, cut, now)
+    else if (this.state.provisionalEffects(space, cut).length) {
+      throw new Error('REBASE_UNSAFE: owner transition rollback is not configured')
+    }
+  }
+
+  /** 撤销不得穿过目标设备已经获得的稳定证明，也不得撤销稳定 GC 已消除来源的操作。 */
+  private revokeEffects({ space, now }: LedgerScope, history: readonly SyncAuthProtocolObject[],
+    change: Extract<AuthChange, { kind: 'REVOKE' }>): void {
+    const { deviceId, coverage } = change
+    const targetProof = checkpointStableForDevice(this.runtime, { space, deviceId }, latestStabilityCoverage(history))
+    if (!coverageDominates(coverage, targetProof)) throw new Error('AUTH_FAILED: revoke crosses AuthStabilityCheckpoint')
+    const cut = { deviceId, coverage }
+    const affected = this.state.provisionalEffects(space, cut)
+    if (!affected.length) return
+    const stable = this.state.getCoverage(space).stableGc
+    if (affected.some(op => op.sequence <= (stable[op.replicationLaneId]?.[op.actorIncarnationId] ?? 0))) {
+      throw new Error('AUTH_FAILED: revoke crosses stable history')
+    }
+    if (!this.apply) throw new Error('REBASE_UNSAFE: revocation rollback is not configured')
+    this.apply.applyRevocationRollback(space, cut, now)
+  }
 }
 
-/** 签名只证明来源。逐个校验通道、作者与非负安全整数前缀后，才可比较或推进稳定授权。 */
-function checkpointCoverage(proof: SyncAuthProtocolObject): SyncCoverage {
-  const payload = JSON.parse(proof.payloadJson) as Record<string, unknown>
-  if (payload?.acceptedPrefixByActorLane == null) {
-    throw new Error('AUTH_FAILED: checkpoint acceptedPrefixByActorLane is missing')
+/** 仅更新已经配对的本地信任；撤销同步禁用该空间的 LAN 端点，不触碰其他空间。 */
+function updateTrust(state: SyncStateRepository, entry: SyncAuthProtocolObject, now: number): void {
+  const { syncSpaceId, authEpoch } = entry
+  const deviceId = entry.objectType === 'SPACE_ROOT' ? entry.ownerDeviceId : entry.targetDeviceId
+  if (!deviceId) return
+  const trusted = state.findTrustedDevice(syncSpaceId, deviceId)
+  if (!trusted) return
+  const trustState = entry.objectType === 'MEMBER_REVOKE' ? 'REVOKED' : 'TRUSTED'
+  if (trusted.trustState !== trustState || trusted.authEpoch !== authEpoch) {
+    state.updateTrustedDeviceState({ syncSpaceId, deviceId, trustState, authEpoch, lastSeenAt: now })
   }
-  try {
-    return normalizeSyncCoverage(payload.acceptedPrefixByActorLane)
-  } catch (cause) {
-    // 非法前缀必须中止整批授权，保留具体通道和作者的诊断信息。
-    throw new Error(`AUTH_FAILED: invalid checkpoint: ${cause}`, { cause })
+  if (trustState !== 'REVOKED') return
+  const endpoint = state.findEndpoint(lanEndpointId(state, syncSpaceId, deviceId))
+  if (endpoint?.syncSpaceId === syncSpaceId && endpoint.enabled) {
+    state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: now })
   }
 }
 
-/** 读取历史证明也使用同一规则，不因最新证明非法而退回更早的切点。 */
-export function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverage {
-  const proof = [...history].reverse().find(entry => entry.objectType === 'AUTH_STABILITY_CHECKPOINT')
-  return proof ? checkpointCoverage(proof) : {}
+/** 重放也应修正目录。每台设备只写最后一次登记的密钥，状态则按完整历史计算。 */
+function refreshPeers(state: SyncStateRepository, history: SyncAuthProtocolObject[], { space, now }: LedgerScope): void {
+  const keys = new Map<string, string>()
+  for (const entry of history) {
+    const deviceId = entry.objectType === 'SPACE_ROOT' ? entry.ownerDeviceId : entry.targetDeviceId
+    if (!deviceId) continue
+    const key = authorKey(entry)
+    if (typeof key === 'string') keys.set(deviceId, key)
+  }
+  for (const [deviceId, publicKeySpkiBase64] of keys) {
+    state.registerPeer({
+      syncSpaceId: space, deviceId, publicKeySpkiBase64,
+      status: computeActiveGrant(history, deviceId) ? 'ACTIVE' : 'REVOKED',
+      authEpoch: history.at(-1)!.authEpoch, updatedAt: now
+    })
+  }
 }
 
 interface RevokeTarget { space: string; deviceId: string }
@@ -276,9 +220,4 @@ function revokeCutoff(runtime: SyncRuntimeRepository, target: RevokeTarget,
     }
   }
   return result
-}
-
-/** 所有权切换仅撤销旧任期最终接收前缀之外的临时效果。 */
-function epochCut(object: SyncAuthProtocolObject) {
-  return { newEpoch: object.authEpoch, coverage: object.previousEpochFinalAcceptedPrefixByActorLane }
 }

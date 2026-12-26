@@ -42,13 +42,11 @@ function signTrustedBundle(keys: DesktopSyncDeviceSigningKeyStore, bundle: SyncS
   }
 }
 
-function bootstrapOwnerAuth(
-  runtime: SyncRuntimeRepository,
-  state: SyncStateRepository,
-  keys: DesktopSyncDeviceSigningKeyStore,
-  syncSpaceId: string,
-  now = 1
-) {
+/** 在已初始化设备的同一数据库内登记配对身份与签名根。 */
+function bootstrapOwnerAuth(owner: {
+  runtime: SyncRuntimeRepository; state: SyncStateRepository; keys: DesktopSyncDeviceSigningKeyStore
+}, syncSpaceId: string, now: number) {
+  const { runtime, state, keys } = owner
   const deviceId = runtime.findDeviceIdentity()?.deviceId
   if (!deviceId) throw new Error('Test device identity is missing')
   const publicKey = keys.publicKeySpkiBase64(deviceId)
@@ -123,7 +121,7 @@ describe('DesktopSnapshotInstallService', () => {
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
       new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness).prepareSpace(1, 'alias-parent', 100)
       const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-      const root = bootstrapOwnerAuth(runtime, state, keys, 'alias-parent', 100)
+      const root = bootstrapOwnerAuth({ runtime, state, keys }, 'alias-parent', 100)
       const signed = aliasParentBundle(keys, root, ids)
       const installer = createSnapshotInstaller({ database: db, runtime, state })
       const lanes = new Set(['CORE_META', 'AUTH', 'LIBRARY'])
@@ -188,12 +186,16 @@ describe('DesktopSnapshotInstallService', () => {
         const sourceState = new SyncStateRepository(sourceDb)
         const ledger = new DesktopAuthLedgerService(sourceRuntime, sourceState)
         const signer = new DesktopSyncOperationSigner(sourceRuntime, sourceKeys)
-        const checkpoint = ledger.issueStabilityCheckpoint('space-snap-test', signer, 110, bundleWire.snapshotBundleId, bundleWire.coverage)
+        const checkpoint = ledger.issueStabilityCheckpoint('space-snap-test', signer, {
+          now: 110, acceptedSnapshotBundleId: bundleWire.snapshotBundleId, verifiedExternalCoverage: bundleWire.coverage
+        })
         if (!checkpoint) throw new Error('Expected owner checkpoint')
         const unsigned = { ...bundleWire, snapshotClass: 'GC_BASELINE' as const,
           authStabilityCheckpoint: checkpoint.authObjectId, authorSignature: null }
         bundleWire = { ...unsigned, authorSignature: sourceKeys.signBase64(unsigned.authorDeviceId!, snapshotSigningMaterial(unsigned)) }
-        ledger.issueStabilityCheckpoint('space-snap-test', signer, 120, bundleWire.snapshotBundleId, bundleWire.coverage)
+        ledger.issueStabilityCheckpoint('space-snap-test', signer, {
+          now: 120, acceptedSnapshotBundleId: bundleWire.snapshotBundleId, verifiedExternalCoverage: bundleWire.coverage
+        })
       }
 
       // 2. 在全新的 Target 端安装该快照
@@ -327,7 +329,7 @@ describe('DesktopSnapshotInstallService', () => {
     const coord = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
     coord.prepareSpace(1, 'space-tamper', 100)
     const authKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const root = bootstrapOwnerAuth(runtime, state, authKeys, 'space-tamper', 100)
+    const root = bootstrapOwnerAuth({ runtime, state, keys: authKeys }, 'space-tamper', 100)
 
     const installService = createSnapshotInstaller({ database: db, runtime, state })
     const bundle: SyncSnapshotBundleWire = {
@@ -407,7 +409,7 @@ describe('DesktopSnapshotInstallService', () => {
     const coord = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
     coord.prepareSpace(1, 'space-missing-dep', 100)
     const authKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-    const root = bootstrapOwnerAuth(runtime, state, authKeys, 'space-missing-dep', 100)
+    const root = bootstrapOwnerAuth({ runtime, state, keys: authKeys }, 'space-missing-dep', 100)
 
     const articleShard = {
       replicationLaneId: 'ARTICLE_STATE' as const,

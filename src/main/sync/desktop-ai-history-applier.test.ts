@@ -8,9 +8,16 @@ import { utf8TextBlobRef } from './sync-blob-payload'
 import { DesktopDatabase } from '../database/database'
 import { LlmChatRepository } from '../llm/chat-repository'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
+import { MemorySecretStore } from '../security/secret-store'
+import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
+import { makeAuth } from './server/server-auth-fixture'
+import { DesktopAuthLedgerService } from './sync-auth-ledger'
 import { SyncApplyCoordinator, SyncApplyDeferredError } from './sync-apply-coordinator'
 import { SyncIdentityRepository } from './sync-identity-repository'
-import { operationId as buildOperationId } from './sync-operation-canonicalizer'
+import {
+  canonicalJson, operationId as buildOperationId, operationSigningDigest, operationSigningMaterial, sha256Hex
+} from './sync-operation-canonicalizer'
+import { toSyncOperationEnvelope } from '../../shared/sync-protocol'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { SyncVersionToken } from './sync-version-token'
@@ -104,6 +111,33 @@ function projectionFixture(blobs?: DesktopSyncLocalBlobStore) {
   const repository = new LlmChatRepository(database.connection)
   const applier = new DesktopAiHistoryApplier(database.connection, state, blobs)
   return { database, runtime, state, identities, repository, applier }
+}
+
+/** 用真实的稳定前缀覆盖三位作者，让旧附件场景经过正常授权判断。 */
+function stableAuthors(runtime: SyncRuntimeRepository, state: SyncStateRepository) {
+  const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+  const owner = { syncSpaceId: 'space', authEpoch: 0, authorDeviceId: 'owner', ownerDeviceId: 'owner' }
+  state.registerPeer({ syncSpaceId: 'space', deviceId: 'owner', status: 'ACTIVE',
+    publicKeySpkiBase64: keys.publicKeySpkiBase64('owner'), authEpoch: 0, updatedAt: 1 })
+  const root = makeAuth(keys, { ...owner, objectType: 'SPACE_ROOT', payload: {} })
+  const grants = ['new', 'delete', 'old'].map((actor, index) => makeAuth(keys, {
+    ...owner, objectType: 'MEMBER_GRANT', targetDeviceId: 'device-' + actor, authSequence: index + 1,
+    payload: { publicKeySpkiBase64: keys.publicKeySpkiBase64('device-' + actor) }
+  }))
+  const proof = makeAuth(keys, { ...owner, objectType: 'AUTH_STABILITY_CHECKPOINT', authSequence: grants.length + 1,
+    payload: { acceptedPrefixByActorLane: { AI_HISTORY: { new: 1, delete: 1, old: 2 } } } })
+  new DesktopAuthLedgerService(runtime, state).append('space', [root, ...grants, proof])
+  return keys
+}
+
+/** 让每个操作携带该作者的真实签名及 grant，通过和网络收件一致的入口。 */
+function signedHistory(row: SyncOperationRecord, runtime: SyncRuntimeRepository, keys: DesktopSyncDeviceSigningKeyStore) {
+  const authorDeviceId = 'device-' + row.actorIncarnationId
+  const { authEpoch, authGrantId } = runtime.findActiveGrant(row.syncSpaceId, authorDeviceId)!
+  const payloadJson = canonicalJson(row.payloadJson)
+  const record = { ...row, authorDeviceId, authEpoch, authGrantId, payloadJson, payloadHash: sha256Hex(payloadJson) }
+  const signed = { ...record, signingDigest: operationSigningDigest(record) }
+  return toSyncOperationEnvelope(signed, keys.signBase64(authorDeviceId, operationSigningMaterial(signed)))
 }
 
 /** 引用依赖会话、回答和上下文；证据块与引用正文由用例分别交付。 */
@@ -459,7 +493,8 @@ describe('Desktop AI history projection', () => {
 
   it.each([true, false])('drains stale data without fetching old attachments (delete first=%s)', deleteFirst => {
     const { database, runtime, state, identities, repository, applier } = projectionFixture()
-    const coordinator = new SyncApplyCoordinator(runtime, state, applier, { allowUnanchoredTestOperations: true })
+    const keys = stableAuthors(runtime, state)
+    const coordinator = new SyncApplyCoordinator(runtime, state, applier)
     const conversation = repository.createConversation({ id: 'conversation' })
     identities.insertMapping(mapping('conversation', conversation.id, 'conversation-sync'))
     identities.insertMapping(mapping('article', 'article', 'article-sync'))
@@ -473,11 +508,11 @@ describe('Desktop AI history projection', () => {
       payloadJson: JSON.stringify({ ...payload, title: 'Old', blobRefs: [body] }) })
     const tail = operation({ entityType: 'message', entitySyncId: 'message', actorIncarnationId: 'old', sequence: 2,
       payloadJson: JSON.stringify({ conversationSyncId: 'conversation-sync', role: 'USER', content: 'Tail' }) })
-    // 操作已落收件箱，逐次交付以固定跨作者顺序，不依赖 SQL 的排序。
+    // 逐次交付以固定跨作者顺序，不依赖 SQL 的排序。
     const deliver = (row: SyncOperationRecord) => {
-      const authored = { ...row, authorDeviceId: 'device-' + row.actorIncarnationId }
-      runtime.insertOperationIgnore(authored)
-      state.insertInbox(authored, JSON.stringify(authored))
+      const envelope = signedHistory(row, runtime, keys)
+      const report = coordinator.ingest([envelope], { resolvePeerKey: state.findPeer.bind(state) })
+      expect(report.acceptedOperationIds).toEqual([row.operationId])
       expect(coordinator.applyPending('space').appliedOperationIds).toEqual([row.operationId])
     }
     try {

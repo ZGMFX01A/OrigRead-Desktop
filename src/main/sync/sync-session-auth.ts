@@ -76,13 +76,15 @@ export class SessionAuth {
   /** 只有当前 OWNER 能推进稳定证明；无新前缀不产生额外网络轮次。 */
   async checkpoint(): Promise<void> {
     const { ledger, signer } = this.sources
-    if (ledger.issueStabilityCheckpoint(this.peer.space, signer, this.peer.now)) await this.exchange()
+    if (ledger.issueStabilityCheckpoint(this.peer.space, signer, { now: this.peer.now })) await this.exchange()
   }
 
   /** 恢复接受证明绑定最终发布 ID，不能拿安装用的 preview ID 冒充。 */
   async accept(bundleId: string, verified?: SyncCoverage): Promise<SyncAuthProtocolObject> {
     const { ledger, signer } = this.sources
-    const proof = ledger.issueStabilityCheckpoint(this.peer.space, signer, this.peer.now, bundleId, verified)
+    const proof = ledger.issueStabilityCheckpoint(this.peer.space, signer, {
+      now: this.peer.now, acceptedSnapshotBundleId: bundleId, verifiedExternalCoverage: verified
+    })
     if (!proof) throw new Error('REBASE_UNSAFE: current device is not OWNER for recovery acceptance')
     await this.exchange()
     return proof

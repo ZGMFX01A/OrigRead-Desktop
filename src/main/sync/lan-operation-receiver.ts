@@ -48,7 +48,7 @@ export function receiveLanOperations(batch: Batch, receiver: Receiver): SyncOper
   ledger.issueStabilityCheckpoint(space, signer)
   // 无可应用的操作即结束，依赖尚未满足的记录留给后续会话。
   while (true) {
-    const result = apply.applyPending(space, LAN_BATCH_SIZE, Date.now(), policy)
+    const result = apply.applyPending(space, { limit: LAN_BATCH_SIZE, policyByLane: policy })
     if (result.appliedOperationIds.length) receiver.changed?.(space)
     if (result.failedOperationIds.length) throw new Error(`Sync business application failed: ${result.failedOperationIds.join(',')}`)
     if (!result.appliedOperationIds.length) break

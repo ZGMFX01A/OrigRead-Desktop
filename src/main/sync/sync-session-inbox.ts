@@ -76,7 +76,7 @@ export class SessionInbox {
     if (this.hasMissingGenesis(policy)) return bodies
     const { space, now, limits } = this.round
     for (let batch = 0; batch < limits.maxBatches; batch++) {
-      const result = this.deps.apply.applyPending(space, limits.maxOperations, now, policy)
+      const result = this.deps.apply.applyPending(space, { limit: limits.maxOperations, now, policyByLane: policy })
       this.deps.progress.applied(result)
       if (result.failedOperationIds.length) throw new Error('Sync business application failed: ' + result.failedOperationIds.join(', '))
       for (const [id, request] of result.bodies) bodies.set(id, request)

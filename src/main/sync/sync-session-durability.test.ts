@@ -111,7 +111,7 @@ function promote(local: Local) {
   blobs.putUtf8Text(ref, '证据正文')
   blobState.registerManifest(ref.manifest, 'READY')
   blobState.addReference('space', 'AI_HISTORY', 'evidence_block', 'evidence', 0, ref.referenceKind, ref.manifest.hash)
-  const checkpoint = new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, 6)!
+  const checkpoint = new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, { now: 6 })!
   const cut = genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'second', now: 7 })
   const bundle = genesis.promoteLegacy({ snapshotBundleId: cut.snapshotBundleId, checkpointId: checkpoint.authObjectId,
     snapshotClass: 'GC_BASELINE', now: 8 })
@@ -440,7 +440,8 @@ it('旧端安装因更高本机代次拒绝后，空前缀的远端订阅也必�
     report: async () => { await scope.refresh() } }, { space: 'space', now: 10, streaming: false, acceptsRecovery: true })
   await snapshots.restore({ lanes, localAccountId: 1, pushOperations: () => push.send(),
     retained: async () => { await scope.refresh(); return scope.coverage.retained },
-    accept: async bundle => new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, 10, bundle)! })
+    accept: async bundle => new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer,
+      { now: 10, acceptedSnapshotBundleId: bundle })! })
   const published = await session.getLatestSnapshot({ lanes: [...lanes] })
   expect(published?.snapshotBundleId).toContain(':merge:')
   const library = published!.shards.find(shard => shard.replicationLaneId === 'LIBRARY')!
@@ -516,7 +517,7 @@ it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临
   const stable = mode === 'stable'
   const { id, alias, envelope } = provisionalStar(source, stable)
   if (stable) {
-    new DesktopAuthLedgerService(source.runtime, source.state).issueStabilityCheckpoint('space', source.signer, 5)
+    new DesktopAuthLedgerService(source.runtime, source.state).issueStabilityCheckpoint('space', source.signer, { now: 5 })
     expect(source.state.findInbox(envelope.operationId)?.authorizationState).toBe('STABLE_AUTHORIZED')
   }
   const cut = source.genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'legacy-alias', now: 10 })

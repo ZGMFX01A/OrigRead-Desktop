@@ -229,6 +229,19 @@ it('另一连接先持写锁时，接收端上抛 SQLITE_BUSY，不生成无效�
   expect(apply.ingest([{ ...envelope, payloadHash: '' }], options).rejected[0]?.code).toBe('INVALID_OPERATION')
 })
 
+it('操作入站在读取 AUTH 之前取得写槽，拒绝和收件不能跨越并发撤销', () => {
+  const { database, advance, worker } = openWal()
+  const state = new SyncStateRepository(database)
+  const envelope = signedOperation(seedOwner(new SyncRuntimeRepository(database), state))
+  const runtime = new InterleavedRuntime(database, advance)
+  const apply = new SyncApplyCoordinator(runtime, state)
+  const report = apply.ingest([envelope], { resolvePeerKey: (space, device) => state.findPeer(space, device) })
+  expect(report.acceptedOperationIds).toEqual([envelope.operationId])
+  expect(runtime.conflicts).toMatchObject([{ errcode: SQLITE_BUSY }])
+  expect(new SyncStateRepository(worker).findInboxState(envelope.operationId)).toBe('PENDING')
+  advance()
+})
+
 it('嵌套写入触发 SQLite 整体自动回滚时，保留原始主键冲突', () => {
   const { database, advance } = openWal()
   const runtime = new SyncRuntimeRepository(database)

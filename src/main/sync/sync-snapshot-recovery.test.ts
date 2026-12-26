@@ -192,7 +192,9 @@ it('LAN 选择同刻覆盖请求范围的 VERIFIED 头，不被后来的云端�
     const input = { localAccountId: 1, syncSpaceId: 'space', now: 100 }
     const { snapshotBundleId } = f.genesis.runPaged(input)
     const auth = new DesktopAuthLedgerService(f.runtime, f.state)
-    const checkpointId = auth.issueStabilityCheckpoint('space', f.signer, 101, snapshotBundleId)!.authObjectId
+    const checkpointId = auth.issueStabilityCheckpoint('space', f.signer, {
+      now: 101, acceptedSnapshotBundleId: snapshotBundleId
+    })!.authObjectId
     const scope = { snapshotBundleId, checkpointId, now: 102, snapshotClass: 'GC_BASELINE' as const }
     const full = f.genesis.promotePaged(scope)
     f.genesis.promotePaged({ ...scope, selectedLanes: new Set(['AUTH', 'CORE_META']) })
