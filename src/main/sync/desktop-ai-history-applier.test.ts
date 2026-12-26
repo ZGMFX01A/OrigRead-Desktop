@@ -351,8 +351,12 @@ describe('Desktop AI history projection', () => {
       expect(() => runtime.transaction(() => applier.apply(invalid))).toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
       expect(() => runtime.transaction(() => applier.materializeSnapshotEntity('space', { ...owner, fields })))
         .toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
+      const wrapped = operation({ ...owner, payloadJson: JSON.stringify({ fields, blobRefs: [content, prompt] }) })
+      expect(() => runtime.transaction(() => applier.apply(wrapped))).toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
       expect(database.connection.prepare('SELECT hash FROM sync_blob_reference').all()).toEqual([])
-      const payloadJson = JSON.stringify({ ...target, blobRefs: [content, prompt] })
+      // 旧版入组载荷外层为传输索引，内层才是作者承诺的字段，必须能原样合并。
+      const values = { ...target, blobRefs: [content, prompt] }
+      const payloadJson = JSON.stringify(kind === content.referenceKind ? { fields: values, blobRefs: values.blobRefs } : values)
       runtime.transaction(() => applier.apply(operation({ ...owner, payloadJson })))
       expect(database.connection.prepare('SELECT content_snapshot,prompt_content_snapshot FROM llm_context_refs').get())
         .toEqual({ content_snapshot: 'original', prompt_content_snapshot: 'shortened' })
