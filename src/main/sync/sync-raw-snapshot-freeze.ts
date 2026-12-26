@@ -3,6 +3,7 @@ import { applyMigrations } from '../database/migrations'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
 import { sha256Hex } from './sync-operation-canonicalizer'
 import { existsSync, unlinkSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { copyRawSnapshotTable, type SourceCopyProgress } from './sync-raw-snapshot-copy'
 import { tracedSnapshotDatabase } from './sync-snapshot-trace'
 
@@ -71,16 +72,19 @@ export class SyncRawSnapshotFreeze {
     if (!this.complete(cut)) throw new Error('SNAPSHOT_RAW_INCOMPLETE')
     const path = this.database.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file
     if (typeof path !== 'string' || !path) throw new Error('SNAPSHOT_RAW_SOURCE_PATH_MISSING')
+    // 两次附加都只读活库的已提交数据，批次 BEGIN IMMEDIATE 只为私有副本申请写锁。
+    const live = pathToFileURL(path)
+    live.searchParams.set('mode', 'ro')
     const source = new DatabaseSync(`${path}.snapshot-source-${sha256Hex(cut)}`)
     try {
       applyMigrations(source)
       source.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL')
       source.exec('PRAGMA foreign_keys=OFF')
-      source.prepare('ATTACH DATABASE ? AS raw_source').run(path)
+      source.prepare('ATTACH DATABASE ? AS raw_source').run(live.href)
       this.copy(source, cut, progress)
       source.exec('DETACH DATABASE raw_source; PRAGMA foreign_keys=ON')
       if (source.prepare('PRAGMA foreign_key_check').get()) throw new Error('SNAPSHOT_RAW_FOREIGN_KEY_MISMATCH')
-      source.prepare('ATTACH DATABASE ? AS page_output').run(path)
+      source.prepare('ATTACH DATABASE ? AS page_output').run(live.href)
       return tracedSnapshotDatabase(source)
     } catch (error) {
       // 失败只关闭私有副本，源事实与原始固定切点保留供重入诊断。

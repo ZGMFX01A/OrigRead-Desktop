@@ -5,6 +5,9 @@ import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncRuntimeRepository, type SyncActorRecord } from './sync-runtime-repository'
 import { requireExportableConfig } from './sync-config-export'
 
+/** 未协商批量时，沿用本地尾日志的单次构建规模。 */
+const DEFAULT_BUILD_BATCH = 100
+
 export class SyncDotCollisionError extends Error {}
 export class SyncAuthNotGrantedError extends Error {
   constructor(message: string) {
@@ -27,8 +30,10 @@ export class DesktopOperationBuilder {
     this.blobs = new DesktopSyncBlobStateService(runtime.databaseHandle())
   }
 
-  buildPending(syncSpaceId: string, limit = 100, now = Date.now()): number {
-    return this.runtime.transaction(() => {
+  /** 空批次只读；实际批次先取得写锁再读取待办和授权，避免后台提交使 WAL 视图失效。 */
+  buildPending(syncSpaceId: string, limit = DEFAULT_BUILD_BATCH, now = Date.now()): number {
+    if (!this.runtime.hasPendingOutbox(syncSpaceId)) return 0
+    return this.runtime.writeTransaction(() => {
       const pending = this.runtime.listPendingOutbox(syncSpaceId, limit)
       for (const outbox of pending) {
         const actor = this.runtime.findActor(outbox.actorIncarnationId)
@@ -53,9 +58,9 @@ export class DesktopOperationBuilder {
     })
   }
 
+  /** 签名前固定当前授权与规范化内容，每条操作只读取一次授权历史。 */
   buildOperation(outbox: SyncOutboxRecord, actor: SyncActorRecord, now: number): SyncOperationRecord {
     requireExportableConfig(outbox.entityType, JSON.parse(outbox.payloadJson))
-    const authObjects = this.runtime.listAuthObjects(outbox.syncSpaceId)
     const grant = this.runtime.findActiveGrant(outbox.syncSpaceId, actor.deviceId)
     // Production fails closed; an explicit false is reserved for isolated protocol fixtures.
     const effectiveStrict = this.options?.strictAuth ?? true

@@ -12,6 +12,9 @@ import type {
 } from '../../shared/sync-runtime'
 import { cloneSyncCoverage, type SyncAuthProtocolObject, type SyncCoverage, type SyncRange } from '../../shared/sync-protocol'
 
+/** 空队列探测和锁内构建使用同一范围，已归入 Genesis 的变更不再单独出站。 */
+const PENDING_OUTBOX = `FROM sync_outbox WHERE sync_space_id=? AND status='PENDING_BUILD' AND genesis_included_at IS NULL`
+
 /** 稳定证明、LAN 公告和取页共用日志条件，基线分别由授权账本和传输层提供。 */
 const SIGNED_LOG = `FROM sync_operation_log log
   WHERE log.sync_space_id=? AND log.build_status='SIGNED' AND log.replication_lane_id=? AND log.actor_incarnation_id=?
@@ -327,11 +330,14 @@ export class SyncRuntimeRepository {
     )
   }
 
+  /** 抢占写槽前只探测存在性，不排序或读取正文。 */
+  hasPendingOutbox(syncSpaceId: string): boolean {
+    return Boolean(this.database.prepare(`SELECT 1 ${PENDING_OUTBOX} LIMIT 1`).get(syncSpaceId))
+  }
+
   listPendingOutbox(syncSpaceId: string, limit = 100): SyncOutboxRecord[] {
     const rows = this.database.prepare(`
-      SELECT * FROM sync_outbox
-      WHERE sync_space_id=? AND status='PENDING_BUILD'
-        AND genesis_included_at IS NULL
+      SELECT * ${PENDING_OUTBOX}
       ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence LIMIT ?
     `).all(syncSpaceId, limit) as unknown as Array<Record<string, unknown>>
     return rows.map(toOutbox)

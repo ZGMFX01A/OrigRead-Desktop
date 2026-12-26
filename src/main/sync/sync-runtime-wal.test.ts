@@ -10,21 +10,25 @@ import { MemorySecretStore } from '../security/secret-store'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
+import { DesktopOperationBuilder } from './sync-operation-builder'
 import { operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 import { DesktopSyncOperationSigner } from './sync-operation-signer'
+import { SyncRawSnapshotFreeze } from './sync-raw-snapshot-freeze'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 
 // SQLite 扩展码区分正常写锁竞争与已经失效、无法升级的 WAL 读视图。
 const SQLITE_BUSY = 5
 const SQLITE_BUSY_SNAPSHOT = 517
+// 验证附加的活库由 SQLite 自身拒绝写入，而非仅依赖调用方约定。
+const SQLITE_READONLY = 8
 // 主键冲突必须保留原始扩展码，而不是被失效保存点的错误覆盖。
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555
 
 /** 使用正式迁移及主进程围栏，第二条独立连接在同一文件上提交无关写入。 */
-function openWal() {
+function openWal(filename = 'desktop.sqlite') {
   const directory = mkdtempSync(join(tmpdir(), 'origread-auth-wal-'))
-  const path = join(directory, 'desktop.sqlite')
+  const path = join(directory, filename)
   const main = new DesktopDatabase(path)
   const worker = new DatabaseSync(path)
   onTestFinished(() => {
@@ -41,14 +45,21 @@ function openWal() {
 
 /** 仅在真实账本读取结束时交错另一个写者，不替换数据库查询或授权判断。 */
 class InterleavedRuntime extends SyncRuntimeRepository {
+  readonly conflicts: unknown[] = []
+
   constructor(database: DatabaseSync, private readonly afterRead: () => void) {
     super(database)
   }
 
-  /** 读视图已经固定，下一次对端身份刷新尚未发生。 */
+  /** 读视图已经固定，尚未写入对端身份或本地日志。 */
   override listAuthObjects(space: string) {
     const history = super.listAuthObjects(space)
-    this.afterRead()
+    try {
+      this.afterRead()
+    } catch (error) {
+      // 第二连接无等待；提交后逐次核对竞争原因，不遮盖主连接的原始异常。
+      this.conflicts.push(error)
+    }
     return history
   }
 }
@@ -105,19 +116,70 @@ it('重复授权刷新在读取历史前占用写槽，后台写者不能使 reg
   const { database, advance, worker } = openWal()
   const state = new SyncStateRepository(database)
   const { root } = seedOwner(new SyncRuntimeRepository(database), state)
-  let contention: unknown
-  const runtime = new InterleavedRuntime(database, () => {
-    try {
-      advance()
-    } catch (error) {
-      // 第二连接无等待；在账本提交后核对错误码，不能将其他写入失败误认为正确串行化。
-      contention = error
-    }
-  })
+  const runtime = new InterleavedRuntime(database, advance)
   new DesktopAuthLedgerService(runtime, state).append(root.syncSpaceId, [root], 2)
-  expect(contention).toMatchObject({ errcode: SQLITE_BUSY })
+  expect(runtime.conflicts.length).toBeGreaterThan(0)
+  for (const error of runtime.conflicts) expect(error).toMatchObject({ errcode: SQLITE_BUSY })
   expect(new SyncStateRepository(worker).findPeer(root.syncSpaceId, root.ownerDeviceId)?.updatedAt).toBe(2)
   advance()
+})
+
+it('已读 Outbox 在读取授权前占用写槽，日志与 BUILT 状态一起提交', () => {
+  const { database, advance, worker } = openWal()
+  const setup = new SyncRuntimeRepository(database)
+  const { root } = seedOwner(setup, new SyncStateRepository(database))
+  const syncSpaceId = root.syncSpaceId
+  setup.insertActor({ actorIncarnationId: 'actor', syncSpaceId, deviceId: root.ownerDeviceId,
+    status: 'ACTIVE', createdAt: 1, retiredAt: null })
+  setup.insertOutbox({
+    outboxId: 'actor:ARTICLE_STATE:1', syncSpaceId, actorIncarnationId: 'actor', replicationLaneId: 'ARTICLE_STATE',
+    sequence: 1, entityType: 'article', entitySyncId: 'article', entityGeneration: 0, mutationType: 'FIELD_SET',
+    payloadSchemaVersion: 1, payloadJson: '{"field":"isUnread","value":false}', observedEntityVersionJson: null,
+    causalContextJson: '{"schemaVersion":1,"lanes":[]}', status: 'PENDING_BUILD', createdAt: 2, updatedAt: 2, genesisIncludedAt: null
+  })
+  const runtime = new InterleavedRuntime(database, advance)
+  expect(new DesktopOperationBuilder(runtime).buildPending(syncSpaceId)).toBe(1)
+  expect(runtime.conflicts).toMatchObject([{ errcode: SQLITE_BUSY }])
+  expect(worker.prepare('SELECT status FROM sync_outbox').all()).toEqual([{ status: 'BUILT' }])
+  expect(new SyncRuntimeRepository(worker).listOperationsByStatus(syncSpaceId, 'AWAITING_SIGNATURE'))
+    .toMatchObject([{ authGrantId: root.authObjectId, payloadJson: '{"field":"isUnread","value":false}' }])
+  advance()
+})
+
+it('空 Outbox 不占用其他连接正在使用的写槽', () => {
+  const { database, worker } = openWal()
+  const builder = new DesktopOperationBuilder(new SyncRuntimeRepository(worker))
+  database.exec('BEGIN IMMEDIATE')
+  try { expect(builder.buildPending('space')).toBe(0) } finally { database.exec('ROLLBACK') }
+})
+
+it('活库持有写锁时仍能从固定 cut 复制，私有目标和只读输出索引互不混写', () => {
+  const { database, advance, worker } = openWal('原文 #100%.sqlite')
+  const freeze = new SyncRawSnapshotFreeze(database)
+  advance()
+  freeze.capture('cut')
+  advance()
+  let source: DatabaseSync | undefined
+  let copiedBytes = 0
+  try {
+    source = freeze.open('cut', {
+      // 在批次取完行号、尚未开启副本写事务的窗口抢占活库写锁。
+      beforeBatch: () => {
+        if (!worker.isTransaction) worker.exec('BEGIN IMMEDIATE; INSERT INTO worker_progress DEFAULT VALUES')
+      },
+      committed: bytes => { copiedBytes = bytes }
+    })
+    expect(worker.isTransaction).toBe(true)
+    expect(copiedBytes).toBeGreaterThan(0)
+    expect(source.prepare('SELECT id FROM main.worker_progress').all()).toEqual([{ id: 1 }])
+    expect(source.prepare('SELECT id FROM page_output.worker_progress ORDER BY id').all()).toEqual([{ id: 1 }, { id: 2 }])
+    worker.exec('ROLLBACK')
+    const write = source.prepare('INSERT INTO page_output.worker_progress DEFAULT VALUES')
+    expect(() => write.run()).toThrow(expect.objectContaining({ errcode: SQLITE_READONLY }))
+  } finally {
+    if (worker.isTransaction) worker.exec('ROLLBACK')
+    source?.close()
+  }
 })
 
 it('调用方持有事务时只撤销失败的保存点，成功的内部写入也由调用方决定提交', () => {
