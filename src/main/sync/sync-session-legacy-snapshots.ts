@@ -1,8 +1,9 @@
+import type { SnapshotInstallReady } from './sync-snapshot-install-journal'
 import {
   coverageDominates, type SyncCoverage, type SyncEndpointSession, type SyncSnapshotBundleWire,
   type SyncSnapshotStreamManifestWire
 } from '../../shared/sync-protocol'
-import type { SyncReplicationLane } from '../../shared/sync-runtime'
+import type { SyncReplicationLane, SyncSnapshotBundleRecord } from '../../shared/sync-runtime'
 import type { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import { SyncLocalRecoverySnapshotRequiredError, type DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
@@ -37,18 +38,62 @@ export class LegacySessionSnapshots {
 
   /** 先取稳定基线再取工作快照；双方均支持流式读取时不加载全包。 */
   private async latest(lanes: string[]): Promise<LegacyTarget | null> {
+    return await this.requestSnapshot('GC_BASELINE', lanes) ?? this.requestSnapshot('WORKING', lanes)
+  }
+
+  /** 升级前的单包没有作者回执。只接受原目录对应的已签名包，不能把 latest 当成新的安装目标。 */
+  async recoverAuthor(ready: SnapshotInstallReady): Promise<void> {
+    const { runtime } = this.deps
+    const installer = this.requireInstaller()
+    const { syncSpaceId, snapshotBundleId } = ready
+    const { catalog, lanes } = this.authorScope(ready)
+    const { target, saved } = await this.originalTarget(catalog, lanes)
+    if (!target || target.snapshotBundleId !== snapshotBundleId || target.syncSpaceId !== syncSpaceId ||
+        target.rootHash !== ready.rootHash || target.snapshotClass !== catalog.snapshotClass ||
+        target.policyHash !== catalog.policyHash || target.capturedAt !== catalog.capturedAt) {
+      throw new Error('REBASE_UNSAFE: endpoint cannot provide the original signed Snapshot')
+    }
+    if ('shards' in target) return installer.confirmLegacyAuthor({ bundle: target })
+    const stream = new StreamStage(this.deps, target)
+    const load = saved ? stream.loader() : await stream.prepare(new Set(lanes), 'signature')
+    installer.confirmLegacyAuthor({ manifest: target, load })
+    runtime.deleteSnapshotStreamStage(syncSpaceId, snapshotBundleId)
+  }
+
+  /** 旧目录保存所有分片，签名包含未投影的分片，单靠已安装域无法复原签名材料。 */
+  private authorScope(ready: SnapshotInstallReady) {
+    const { runtime } = this.deps
+    const { syncSpaceId, snapshotBundleId, rootHash } = ready
+    const catalog = runtime.findSnapshotBundle(snapshotBundleId)
+    if (!catalog || catalog.syncSpaceId !== syncSpaceId || catalog.rootHash !== rootHash || syncSpaceId !== this.round.space) {
+      throw new Error('REBASE_UNSAFE: installed Snapshot catalog changed before signature recovery')
+    }
+    const lanes = runtime.listSnapshotShardDescriptors(snapshotBundleId).map(row => row.replicationLaneId)
+    if (!lanes.length) throw new Error('REBASE_UNSAFE: original signed Snapshot required for activation')
+    return { catalog, lanes }
+  }
+
+  /** 断线前若保留了完整流式清单，则直接重验其签名，不从另一传输连接重取分片。 */
+  private async originalTarget(catalog: SyncSnapshotBundleRecord, lanes: string[]) {
+    const stage = this.deps.runtime.findSnapshotStreamStage(catalog.syncSpaceId, catalog.snapshotBundleId)
+    if (stage?.state === 'READY') {
+      return { target: JSON.parse(stage.manifestJson) as SyncSnapshotStreamManifestWire, saved: true }
+    }
+    return { target: await this.requestSnapshot(catalog.snapshotClass, lanes), saved: false }
+  }
+
+  /** 恢复签名按原快照类别和原完整域取证，不混用本轮的工作快照与稳定快照。 */
+  private async requestSnapshot(snapshotClass: LegacyTarget['snapshotClass'], lanes: string[]): Promise<LegacyTarget | null> {
     const { session } = this.deps
     if (this.round.streaming && session.getLatestSnapshotStreamManifest && session.fetchSnapshotStreamShard) {
-      return await session.getLatestSnapshotStreamManifest({ class: 'GC_BASELINE', lanes })
-        ?? session.getLatestSnapshotStreamManifest({ class: 'WORKING', lanes })
+      return session.getLatestSnapshotStreamManifest({ class: snapshotClass, lanes })
     }
     if (!session.getLatestSnapshot) throw new Error('REBASE_UNSAFE: endpoint cannot provide a baseline Snapshot')
-    return await session.getLatestSnapshot({ class: 'GC_BASELINE', lanes })
-      ?? session.getLatestSnapshot({ class: 'WORKING', lanes })
+    return session.getLatestSnapshot({ class: snapshotClass, lanes })
   }
 
   /** 只有本机真正安装的 ID 才交由尾部激活。服务器空历史或显式要求合并时走反向发布。 */
-  async restore(input: Omit<RecoveryInput, 'target'>): Promise<string | undefined> {
+  async restore(input: Omit<RecoveryInput, 'target'>): Promise<SnapshotInstallReady | undefined> {
     const target = await this.latest([...input.lanes])
     if (!target) {
       await this.recover(input)
@@ -72,23 +117,31 @@ export class LegacySessionSnapshots {
       return
     }
     await this.deps.report()
-    return staged
+    if (staged !== target.snapshotBundleId) throw new Error('SNAPSHOT_CONFLICT: installed another Snapshot')
+    return { snapshotBundleId: staged, syncSpaceId: target.syncSpaceId, rootHash: target.rootHash,
+      authorDeviceId: target.authorDeviceId, installedLanes: [...input.lanes] }
+  }
+
+  /** 安装与历史补证必须共用持有本机信任账本的安装器。 */
+  private requireInstaller(): DesktopSnapshotInstallService {
+    if (!this.deps.installer) throw new Error('REBASE_UNSAFE: authenticated Snapshot installer is not configured')
+    return this.deps.installer
   }
 
   /** 流式安装断点只在成功安装后移除；单包分片也只取选定域的附件。 */
   private async install(account: number, target: LegacyTarget, lanes: Lanes): Promise<string> {
-    const { installer, runtime, blobs } = this.deps
-    if (!installer) throw new Error('REBASE_UNSAFE: authenticated Snapshot installer is not configured')
+    const { runtime, blobs } = this.deps
+    const installer = this.requireInstaller()
     if ('shardDescriptors' in target) {
       const load = await new StreamStage(this.deps, target).prepare(lanes)
-      const result = installer.installStream(account, target, load, this.round.now, lanes)
+      const result = installer.installStream(account, target, { load, now: this.round.now, selectedLanes: lanes })
       runtime.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
       return result.snapshotBundleId
     }
     for (const shard of target.shards) {
       if (lanes.has(shard.replicationLaneId as SyncReplicationLane)) await blobs.snapshot('receive', this.round.space, shard)
     }
-    return installer.install(account, target, this.round.now, lanes).snapshotBundleId
+    return installer.install(account, target, { now: this.round.now, selectedLanes: lanes }).snapshotBundleId
   }
 
   /** 旧合并器依赖整包，重新取包必须与刚刚验证的流式根完全对应。 */

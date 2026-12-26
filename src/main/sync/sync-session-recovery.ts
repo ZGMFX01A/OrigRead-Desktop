@@ -2,7 +2,8 @@ import { coverageDominates, mergeSyncCoverage } from '../../shared/sync-protocol
 import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
 import type { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import type { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
-import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
+import { SnapshotAuthorEvidenceRequired } from './sync-snapshot-activation'
+import { readSnapshotInstallReady, type SnapshotInstallReady } from './sync-snapshot-install-journal'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncStateRepository } from './sync-state-repository'
 import type { RecoveryActions, SyncPagedSessionSnapshots } from './sync-paged-session-snapshots'
@@ -37,13 +38,13 @@ interface RecoveryRound {
   allowStableGc?: boolean
 }
 
-/** 仅此对象持有待激活的本机安装 ID；向远端发布的派生 ID 不写入该槽位。 */
+/** 仅此对象持有待激活的本机安装根与范围；向远端发布的派生 ID 不写入该槽位。 */
 export class SessionRecovery {
-  private staged?: string
+  private staged?: SnapshotInstallReady
 
   constructor(private readonly deps: RecoverySources, private readonly round: RecoveryRound) {
     if (deps.runtime.findBindingBySpace(round.space)?.lifecycleState === 'STAGING') {
-      this.staged = readSnapshotInstallReady(deps.runtime.databaseHandle(), round.space)?.snapshotBundleId
+      this.staged = readSnapshotInstallReady(deps.runtime.databaseHandle(), round.space) ?? undefined
     }
   }
 
@@ -100,16 +101,24 @@ export class SessionRecovery {
   }
 
   /** 调用者已确认向量覆盖并排空尾部；有未应用记录时维持安装围栏。 */
-  activate(): void {
+  async activate(): Promise<void> {
     if (!this.staged) return
-    const { installer, state, scope } = this.deps
-    const { localAccountId, space, now } = this.round
-    const paused = scope.paused
-    if (state.listPendingInbox(space, 1, paused).length) {
-      throw new Error('REBASE_UNSAFE: Snapshot Tail still contains deferred operations')
-    }
+    const { installer, scope } = this.deps
+    const { localAccountId, now } = this.round
     if (localAccountId == null || !installer) throw new Error('REBASE_UNSAFE: Snapshot activation context is unavailable')
-    installer.activateAfterTail(localAccountId, this.staged, now, paused)
+    // 尾部待决检查和绑定激活由安装器在同一事务中完成。
+    const { channel } = this.deps
+    const authorize = channel.kind === 'paged' ? () => channel.snapshots.authorizeActivation() : undefined
+    const expected = this.staged
+    const options = { now, pausedLanes: scope.paused, authorize }
+    try {
+      installer.activateAfterTail(localAccountId, expected, options)
+    } catch (error) {
+      // 旧单包未存作者且无本地分页证明时，在写锁外取得原签名。二次激活仍复核当前根、授权和尾部。
+      if (!(error instanceof SnapshotAuthorEvidenceRequired) || channel.kind !== 'legacy') throw error
+      await channel.snapshots.recoverAuthor(expected)
+      installer.activateAfterTail(localAccountId, expected, options)
+    }
   }
 
   /** 两端固定视图合并后先安装，尾部完成后才能激活。 */

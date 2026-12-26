@@ -1,3 +1,4 @@
+import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { articleCandidateKey, feedCanonicalKey } from './sync-canonical-identity'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +10,8 @@ import { applyMigrations } from '../database/migrations'
 import { MemorySecretStore } from '../security/secret-store'
 import { ArticleFilterRepository } from '../filter/article-filter-repository'
 import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
-import { DesktopSnapshotInstallService, SyncRebaseUnsafeError } from './desktop-snapshot-install-service'
+import { createSnapshotInstaller } from './sync-snapshot-install-runtime'
+import { SyncRebaseUnsafeError } from './desktop-snapshot-install-service'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
 import { SyncIdentityRepository } from './sync-identity-repository'
@@ -30,20 +32,8 @@ function testDb() {
   return database
 }
 
-function signTrustedBundle(
-  state: SyncStateRepository,
-  bundle: SyncSnapshotBundleWire,
-  deviceId = 'snapshot-author'
-): SyncSnapshotBundleWire {
-  const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
-  state.registerPeer({
-    syncSpaceId: bundle.syncSpaceId,
-    deviceId,
-    publicKeySpkiBase64: keys.publicKeySpkiBase64(deviceId),
-    status: 'ACTIVE',
-    authEpoch: 0,
-    updatedAt: 1
-  })
+/** 用已经进入正式 AUTH 账本的作者密钥签署整包，不能以手工登记的 ACTIVE 公钥代替授权。 */
+function signTrustedBundle(keys: DesktopSyncDeviceSigningKeyStore, bundle: SyncSnapshotBundleWire, deviceId: string): SyncSnapshotBundleWire {
   const unsigned = { ...bundle, authorDeviceId: deviceId, authorSignature: null }
   return {
     ...unsigned,
@@ -95,7 +85,7 @@ function bootstrapOwnerAuth(
 }
 
 /** 旧 WORKING 包在 CORE_META 声明同代组别名，LIBRARY 可只提供首个身份的本地实体。 */
-function aliasParentBundle(state: SyncStateRepository, root: ReturnType<typeof bootstrapOwnerAuth>, ids: readonly string[]) {
+function aliasParentBundle(keys: DesktopSyncDeviceSigningKeyStore, root: ReturnType<typeof bootstrapOwnerAuth>, ids: readonly string[]) {
   const aliasEdges = [{ targetEntityType: 'group', leftSyncId: 'G1', rightSyncId: 'G2', leftGeneration: 2, rightGeneration: 2 }]
   const entities = new Map<string, unknown[]>([
     ['AUTH', [{ entityType: 'auth_ledger', entitySyncId: 'alias-parent:auth', generation: 0, fields: { objects: [root] } }]],
@@ -109,14 +99,15 @@ function aliasParentBundle(state: SyncStateRepository, root: ReturnType<typeof b
     const shard = { replicationLaneId: lane, frontierJson: '{}', fieldVersionStateJson: '{}', contentHash: '',
       entityStateJson: JSON.stringify({ schemaVersion: 1, lane, entities: entities.get(lane) ?? [] }),
       causalMetadataJson: lane === 'CORE_META' ? JSON.stringify({ aliasEdges }) : '{}',
-      genesisCoverageJson: '{}', deletionGenerationSummaryJson: '[]' }
+      genesisCoverageJson: lane === 'LIBRARY' ? '{"genesisBaselines":["merged-a","merged-b"]}' : '["android-base"]',
+      deletionGenerationSummaryJson: '[]' }
     return { ...shard, contentHash: snapshotShardContentHash(shard) }
   })
   const bundle: SyncSnapshotBundleWire = {
     snapshotBundleId: 'alias-bundle', syncSpaceId: 'alias-parent', snapshotClass: 'WORKING',
     genesisBaselineId: 'alias-base', rootHash: '', policyHash: 'pol', capturedAt: 100, shards, coverage: {}
   }
-  return signTrustedBundle(state, { ...bundle, rootHash: snapshotRootHash(bundle) })
+  return signTrustedBundle(keys, { ...bundle, rootHash: snapshotRootHash(bundle) }, root.authorDeviceId)
 }
 
 describe('DesktopSnapshotInstallService', () => {
@@ -130,17 +121,21 @@ describe('DesktopSnapshotInstallService', () => {
       const state = new SyncStateRepository(db)
       const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
       new DesktopSyncRuntimeCoordinator(runtime, new SyncIdentityRepository(db), witness).prepareSpace(1, 'alias-parent', 100)
-      const root = bootstrapOwnerAuth(runtime, state, new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore()), 'alias-parent', 100)
-      const signed = aliasParentBundle(state, root, ids)
-      const installer = new DesktopSnapshotInstallService(db, runtime, state)
+      const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+      const root = bootstrapOwnerAuth(runtime, state, keys, 'alias-parent', 100)
+      const signed = aliasParentBundle(keys, root, ids)
+      const installer = createSnapshotInstaller({ database: db, runtime, state })
       const lanes = new Set(['CORE_META', 'AUTH', 'LIBRARY'])
       if (deleted) {
         state.recordTombstone('alias-parent', 'group', deleted, 3, 'deleted', 100)
-        expect(() => installer.install(1, signed, 100, lanes)).toThrowError(/Missing group dependency/)
+        expect(() => installer.install(1, signed, { now: 100, selectedLanes: lanes })).toThrowError(/Missing group dependency/)
         expect(db.prepare('SELECT 1 FROM feeds').get()).toBeUndefined()
         return
       }
-      installer.install(1, signed, 100, lanes)
+      installer.install(1, signed, { now: 100, selectedLanes: lanes })
+      expect(runtime.observedGenesisBaselinesByLane('alias-parent')).toEqual({
+        CORE_META: ['android-base'], AUTH: ['android-base'], LIBRARY: ['merged-a', 'merged-b']
+      })
       expect(db.prepare("SELECT count(*) AS n FROM groups WHERE name='Shared'").get()?.n).toBe(1)
       expect(db.prepare('SELECT g.name FROM groups g JOIN feeds f ON f.group_id=g.id').all()).toEqual([{ name: 'Shared' }])
     } finally { db.close() }
@@ -227,20 +222,19 @@ describe('DesktopSnapshotInstallService', () => {
       )
 
       const targetRssHub = new RssHubSettingsRepository(targetDb)
-      const installService = new DesktopSnapshotInstallService(
-        targetDb,
-        targetRuntime,
-        targetState,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        targetRssHub
-      )
+      const installService = createSnapshotInstaller({ database: targetDb, runtime: targetRuntime,
+        state: targetState, rssHubSettings: targetRssHub })
       targetRssHub.setEnabled(false)
-      const partialResult = installService.install(1, bundleWire, 199, new Set(['CORE_META', 'AUTH', 'LIBRARY']))
+      const partialResult = installService.install(1, bundleWire, { now: 199, selectedLanes: new Set(['CORE_META', 'AUTH', 'LIBRARY']) })
       expect(targetRssHub.current().enabled).toBe(false)
+      const observed = targetRuntime.observedGenesisBaselinesByLane(bundleWire.syncSpaceId)
+      expect(observed.LIBRARY).toContain(bundleWire.genesisBaselineId)
+      expect(observed.ARTICLE_STATE).toBeUndefined()
+      expect(observed.CONFIG).toBeUndefined()
+      const firstReceipt = readSnapshotInstallReady(targetDb, bundleWire.syncSpaceId)!
+      // 模拟旧版同根扩域在写 PREPARE 后崩溃：目录和旧回执不能替代 ARTICLE_STATE 物化。
+      targetRuntime.upsertBinding({ ...targetRuntime.findBinding(1)!, lifecycleState: 'REBASE_PREPARE' })
+      expect(() => installService.activateAfterTail(1, firstReceipt)).toThrow('not ready for activation')
       const partialFeed = targetDb.prepare("SELECT id FROM feeds WHERE name='TechNews'").get() as { id: string }
       // 较早设备在旧地址上建立了 v1 身份，之后刷新为当前订阅地址。
       const prior = targetIdentity.findByLocalId('space-snap-test', 'feed', partialFeed.id)!
@@ -250,7 +244,8 @@ describe('DesktopSnapshotInstallService', () => {
         originalInput: 'rsshub://old/route', routePath: '/old/route', preferredInstance: 'https://old.example',
         lastResolvedInstance: 'https://old.example', lastResolvedUrl: 'https://old.example/old/route'
       })
-      const result = installService.install(1, bundleWire, 200)
+      const result = installService.install(1, bundleWire, { now: 200 })
+      expect(targetRuntime.observedGenesisBaselinesByLane(bundleWire.syncSpaceId).ARTICLE_STATE).toContain(bundleWire.genesisBaselineId)
       expect(targetRssHub.current().enabled).toBe(true)
 
       expect(result.snapshotBundleId).toBe(bundleWire.snapshotBundleId)
@@ -299,15 +294,26 @@ describe('DesktopSnapshotInstallService', () => {
       // 6. Snapshot 进入可写的 STAGING；Tail replay 完成前不得提前 ACTIVE。
       expect(targetRuntime.findBinding(1)?.lifecycleState).toBe('STAGING')
       targetRssHub.setEnabled(false)
-      installService.install(1, bundleWire, 201)
+      installService.install(1, bundleWire, { now: 201 })
       expect(targetRssHub.current().enabled).toBe(false)
-      installService.activateAfterTail(1, bundleWire.snapshotBundleId, 201)
+      const ready = readSnapshotInstallReady(targetDb, bundleWire.syncSpaceId)!
+      expect(() => installService.activateAfterTail(1, firstReceipt)).toThrow('scope changed')
+      expect(() => installService.activateAfterTail(1, { ...ready, rootHash: 'previous' })).toThrow('installed root')
+      expect(() => installService.activateAfterTail(1, ready, { pausedLanes: ['ARTICLE_STATE'] })).toThrow('LANE_POLICY_BLOCKED')
+      expect(targetRuntime.findBinding(1)?.lifecycleState).toBe('STAGING')
+      const author = targetState.findPeer(ready.syncSpaceId, ready.authorDeviceId!)!
+      targetState.registerPeer({ ...author, status: 'REVOKED', updatedAt: 201 })
+      expect(() => installService.activateAfterTail(1, ready)).toThrow('AUTH_REVOKED')
+      targetState.registerPeer({ ...author, status: 'ACTIVE', updatedAt: 201 })
+      installService.activateAfterTail(1, ready, { now: 201 })
+      installService.activateAfterTail(1, ready, { now: 202 })
+      expect(targetRuntime.findBinding(1)?.updatedAt).toBe(201)
       expect(targetRuntime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
 
       // 7. 直接绕过 Outbox 的裸业务行不是 Sync 历史，不能伪造 LocalRecovery 条件。
       // 正常生产写入必须经 mutation capture；同一已验证 Snapshot 重装应保持幂等。
       targetDb.prepare("INSERT INTO groups(id, account_id, name, sort_order, is_default) VALUES('local-unmapped', 1, 'Local only', 99, 0)").run()
-      expect(() => installService.install(1, bundleWire, 300)).not.toThrow()
+      expect(() => installService.install(1, bundleWire, { now: 300 })).not.toThrow()
       expect(targetDb.prepare("SELECT id FROM groups WHERE id='local-unmapped'").get()).toBeTruthy()
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
@@ -324,8 +330,10 @@ describe('DesktopSnapshotInstallService', () => {
     const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'w')
     const coord = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
     coord.prepareSpace(1, 'space-tamper', 100)
+    const authKeys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
+    const root = bootstrapOwnerAuth(runtime, state, authKeys, 'space-tamper', 100)
 
-    const installService = new DesktopSnapshotInstallService(db, runtime, state)
+    const installService = createSnapshotInstaller({ database: db, runtime, state })
     const bundle: SyncSnapshotBundleWire = {
       snapshotBundleId: 'snap-tampered',
       syncSpaceId: 'space-tamper',
@@ -389,8 +397,8 @@ describe('DesktopSnapshotInstallService', () => {
       coverage: {}
     }
 
-    const signed = signTrustedBundle(state, bundle)
-    expect(() => installService.install(1, signed, 100)).toThrowError(/hash mismatch/i)
+    const signed = signTrustedBundle(authKeys, bundle, root.authorDeviceId)
+    expect(() => installService.install(1, signed, { now: 100 })).toThrowError(/hash mismatch/i)
     db.close()
   })
 
@@ -472,9 +480,9 @@ describe('DesktopSnapshotInstallService', () => {
       coverage: {}
     }
 
-    const installService = new DesktopSnapshotInstallService(db, runtime, state)
-    const signed = signTrustedBundle(state, bundle)
-    expect(() => installService.install(1, signed, 100)).toThrowError(/Missing feed dependency/)
+    const installService = createSnapshotInstaller({ database: db, runtime, state })
+    const signed = signTrustedBundle(authKeys, bundle, root.authorDeviceId)
+    expect(() => installService.install(1, signed, { now: 100 })).toThrowError(/Missing feed dependency/)
 
     // 验证事务完整回滚，数据库没有残留孤儿文章
     const orphan = db.prepare("SELECT * FROM articles WHERE title='Orphan Article'").get()
@@ -503,8 +511,8 @@ describe('DesktopSnapshotInstallService', () => {
       coverage: {}
     }
 
-    const installService = new DesktopSnapshotInstallService(db, runtime, state)
-    expect(() => installService.install(1, bundle, 100)).toThrow(SyncRebaseUnsafeError)
+    const installService = createSnapshotInstaller({ database: db, runtime, state })
+    expect(() => installService.install(1, bundle, { now: 100 })).toThrow(SyncRebaseUnsafeError)
 
     const binding = runtime.findBinding(1)
     expect(binding?.lifecycleState).not.toBe('ACTIVE')

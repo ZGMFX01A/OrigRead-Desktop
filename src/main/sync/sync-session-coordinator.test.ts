@@ -145,7 +145,9 @@ describe('R10/R11/R12 anti-entropy session', () => {
         installer: { activateAfterTail } as any
       })
       await coordinator.run('space', new SyncMemoryHub().session('space', localDeviceId), { localAccountId: 1, resolvePeerKey: () => null })
-      expect(activateAfterTail).toHaveBeenCalledWith(1, 'bundle', expect.any(Number), [])
+      expect(activateAfterTail).toHaveBeenCalledWith(1, {
+        syncSpaceId: 'space', snapshotBundleId: 'bundle', rootHash: 'root', installedLanes: ['CORE_META', 'AUTH']
+      }, expect.objectContaining({ now: expect.any(Number), pausedLanes: [] }))
     } finally { db.close() }
   })
 
@@ -577,9 +579,9 @@ describe('R10/R11/R12 anti-entropy session', () => {
           state.rebaseSnapshotCoverage(bundle.syncSpaceId, bundle.coverage, 100)
           return { snapshotBundleId: bundle.snapshotBundleId, syncSpaceId: bundle.syncSpaceId, materializedEntities: 1, rebasedLanes: [] }
         },
-        activateAfterTail: (localAccountId: number, snapshotBundleId: string) => {
+        activateAfterTail: (localAccountId: number, ready: { snapshotBundleId: string; rootHash: string }) => {
           expect(localAccountId).toBe(1)
-          expect(snapshotBundleId).toBe('snap-heal-1')
+          expect(ready).toMatchObject({ snapshotBundleId: 'snap-heal-1', rootHash: 'root-1' })
           snapshotActivated = true
         }
       }

@@ -6,7 +6,8 @@ import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncStateRepository } from './sync-state-repository'
 import { preparePagedTail, replayPagedTail } from './sync-paged-snapshot-tail'
 import { readPagedInstallJournal, writePagedInstallJournal } from './sync-paged-install-journal'
-import { readSnapshotInstallReady, recordSnapshotInstallReady } from './sync-snapshot-install-journal'
+import { restoreInstallCoverage } from './sync-snapshot-install-coverage'
+import { installedSnapshot, pendingPagedInstall, persistSnapshotCatalog, stageInstalledSnapshot } from './sync-snapshot-install-journal'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
 import type { SyncSnapshotResourceBudget } from './sync-snapshot-resource-budget'
 import { snapshotTracePhase } from './sync-snapshot-trace'
@@ -22,7 +23,7 @@ interface Dependencies {
   requireRecovery(): never
   prepare(): void
   requirePrepared(): void
-  requireBodies(): void
+  requireBodies?: () => void
   completeSources(): void
   beginFence(): void
 }
@@ -35,20 +36,16 @@ export function executePagedInstall(deps: Dependencies, input: Input): {
   const { manifest, now } = input
   const binding = deps.runtime.findBinding(input.localAccountId)
   if (!binding || binding.syncSpaceId !== manifest.syncSpaceId) throw new Error('SPACE_MISMATCH: paged Snapshot has no matching binding')
-  const ready = readSnapshotInstallReady(deps.database, manifest.syncSpaceId)
   const result = { snapshotBundleId: manifest.snapshotBundleId, syncSpaceId: manifest.syncSpaceId,
     materializedEntities: 0, rebasedLanes: manifest.lanes.map(lane => lane.replicationLaneId) }
-  if (ready?.snapshotBundleId === manifest.snapshotBundleId && ready.rootHash === manifest.rootHash &&
-    ['ACTIVE','STAGING'].includes(binding.lifecycleState) && result.rebasedLanes.every(lane => ready.installedLanes.includes(lane))) {
-    deps.beginFence()
-    deps.requireBodies()
-    return result
-  }
-  const unfinished = deps.database.prepare(`SELECT target_snapshot_bundle_id FROM sync_recovery_capsule
-    WHERE sync_space_id=? AND capsule_id LIKE 'paged-install:%'
-    AND reason IN ('SNAPSHOT_INSTALL_STARTED','SNAPSHOT_BASELINE_READY') LIMIT 1`).get(manifest.syncSpaceId)
-  if (unfinished && unfinished.target_snapshot_bundle_id !== manifest.snapshotBundleId) {
+  const unfinished = pendingPagedInstall(deps.database, manifest.syncSpaceId)
+  if (unfinished && unfinished !== manifest.snapshotBundleId) {
     throw new Error('REBASE_UNSAFE: finish persisted Snapshot installation before changing baseline')
+  }
+  if (!unfinished && installedSnapshot(deps.database, binding, { ...manifest, installedLanes: result.rebasedLanes })) {
+    deps.beginFence()
+    deps.requireBodies?.()
+    return result
   }
   const journal = readPagedInstallJournal(deps.database, manifest)
   const previous = mergeCoverage(journal?.previous, deps.state.getCoverage(manifest.syncSpaceId))
@@ -60,10 +57,7 @@ export function executePagedInstall(deps: Dependencies, input: Input): {
     deps.runtime.upsertBinding({ ...binding, lifecycleState: 'REBASE_PREPARE', updatedAt: now })
   })
   if (!journal?.baselineReady) {
-    deps.runtime.transaction(() => deps.runtime.upsertSnapshotBundle({ snapshotBundleId: manifest.snapshotBundleId, syncSpaceId: manifest.syncSpaceId,
-      genesisSessionId: manifest.snapshotBundleId, genesisBaselineId: manifest.genesisBaselineId, snapshotClass: manifest.snapshotClass,
-      authStabilityCheckpointId: manifest.authStabilityCheckpoint ?? null, rootHash: manifest.rootHash,
-      policyHash: manifest.policyHash, capturedAt: manifest.capturedAt, createdAt: now }))
+    deps.runtime.transaction(() => persistSnapshotCatalog(deps.runtime, manifest, now))
     result.materializedEntities = deps.materialize()
     deps.runtime.transaction(() => {
       deps.state.rebaseSnapshotCoverage(manifest.syncSpaceId, manifest.coverage, now)
@@ -71,7 +65,7 @@ export function executePagedInstall(deps: Dependencies, input: Input): {
     })
   }
   replayPagedTail(deps, manifest, previous)
-  deps.requireBodies()
+  deps.requireBodies?.()
   publishCompleted(deps, { ...input, previous })
   return result
 }
@@ -87,10 +81,11 @@ function publishCompleted(deps: Dependencies, input: Input & { previous: SyncCov
         deps.requirePrepared()
         const binding = deps.runtime.findBinding(input.localAccountId)
         if (!binding || binding.syncSpaceId !== input.manifest.syncSpaceId) throw new Error('SPACE_MISMATCH: install binding changed')
-        restoreCoverage(deps.state, input)
-        recordSnapshotInstallReady(deps.database, input.manifest.syncSpaceId, { snapshotBundleId: input.manifest.snapshotBundleId,
-          rootHash: input.manifest.rootHash, installedLanes: input.manifest.lanes.map(lane => lane.replicationLaneId) }, input.now)
-        deps.runtime.upsertBinding({ ...binding, lifecycleState: 'STAGING', updatedAt: input.now })
+        const { manifest, now } = input
+        const installedLanes = manifest.lanes.map(lane => lane.replicationLaneId)
+        const previous = mergeCoverage(input.previous, deps.state.getCoverage(manifest.syncSpaceId))
+        restoreInstallCoverage(deps.state, { selected: new Set(installedLanes), now, syncSpaceId: manifest.syncSpaceId }, previous)
+        stageInstalledSnapshot(deps.runtime, binding, { ...manifest, installedLanes, now })
       }))
       return
     } catch (error) {
@@ -122,15 +117,4 @@ function mergeCoverage(left: SyncCoverageVector | undefined, right: SyncCoverage
         [actor, Math.max(left?.[kind][lane]?.[actor] ?? 0, right[kind][lane]?.[actor] ?? 0)]))]))
   }
   return merged
-}
-
-/** 原覆盖度只有在原始 tail 已完成后恢复，同时保留安装期间新收到的前缀。 */
-function restoreCoverage(state: SyncStateRepository, input: { manifest: SyncPagedSnapshotManifest; previous: SyncCoverageVector; now: number }): void {
-  const previous = mergeCoverage(input.previous, state.getCoverage(input.manifest.syncSpaceId))
-  for (const lane of input.manifest.lanes.map(value => value.replicationLaneId)) {
-    const actors = new Set(Object.values(previous).flatMap(vector => Object.keys(vector[lane] ?? {})))
-    for (const actor of actors) state.upsertCoverage({ space: input.manifest.syncSpaceId, lane, actor }, {
-      receivedPrefix: previous.received[lane]?.[actor] ?? 0, appliedPrefix: previous.applied[lane]?.[actor] ?? 0,
-      retainedPrefix: previous.retained[lane]?.[actor] ?? 0, stableGcPrefix: previous.stableGc[lane]?.[actor] ?? 0 }, input.now)
-  }
 }

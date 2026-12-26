@@ -7,22 +7,29 @@ import type { SyncSnapshotResourceBudget } from './sync-snapshot-resource-budget
 
 interface Phase { manifest: SyncPagedSnapshotManifest; name: string; budget: SyncSnapshotResourceBudget }
 
-/** DTO 准备在写事务外，数据与稳定记录游标在同一业务库短事务提交。 */
-export function applySnapshotRecords(database: DatabaseSync, phase: Phase,
-  input: { records: Iterable<SyncSnapshotRecord>; write(record: SyncSnapshotRecord): void }): void {
-  const progress = { job: phase.manifest.snapshotBundleId, phase: `${phase.manifest.rootHash}:${phase.name}`, budget: phase.budget }
-  const after = snapshotBatchCursor(database, progress) ?? ''
-  // 恢复游标必须沿用 SQLite BINARY 的 UTF-8 顺序，不能用 JavaScript UTF-16 大小比较。
-  const selected = (function* () { for (const record of input.records) if (Buffer.compare(Buffer.from(record.key), Buffer.from(after)) > 0) yield record })()
-  for (const batch of batches(selected)) {
-    snapshotCheckpoint()
-    commitSnapshotBatch(database, { ...progress, cursor: batch.at(-1)!.key }, () => {
-      for (const record of batch) {
-        snapshotCheckpoint(); input.write(record)
-        snapshotTraceWork({ rows: 1 })
-      }
-    })
+/** 断点命名真实记录。按同一固定视图的原始顺序恢复，也适用于以数值代次排序的字段。 */
+function* afterCursor<T extends SyncSnapshotRecord>(records: Iterable<T>, cursor?: string): Generator<T> {
+  let active = cursor == null
+  for (const record of records) {
+    if (active) yield record
+    else if (record.key === cursor) active = true
   }
+  if (!active) throw new Error('SNAPSHOT_CORRUPTED: installation cursor is absent from the verified record set')
+}
+
+/** 每个有界批次一次准备关联查询；数据与断点必须在同一业务库短事务中提交。 */
+export function applySnapshotRecords<T extends SyncSnapshotRecord>(database: DatabaseSync, phase: Phase,
+  input: { records: Iterable<T>; write(batch: readonly T[]): void }): number {
+  const progress = { job: phase.manifest.snapshotBundleId, phase: `${phase.manifest.rootHash}:${phase.name}`, budget: phase.budget }
+  const cursor = snapshotBatchCursor(database, progress)
+  let count = 0
+  for (const batch of batches(afterCursor(input.records, cursor))) {
+    snapshotCheckpoint()
+    commitSnapshotBatch(database, { ...progress, cursor: batch.at(-1)!.key }, () => input.write(batch))
+    snapshotTraceWork({ rows: batch.length })
+    count += batch.length
+  }
+  return count
 }
 
 /** 无记录阶段也有同库断点，重试不会重复清理已经恢复的引用。 */
@@ -33,8 +40,8 @@ export function snapshotInstallOnce(database: DatabaseSync, phase: Phase, action
 }
 
 /** 单个合法大字段独占批次，其余 DTO 在触及字节或条数边界前结束。 */
-function* batches(records: Iterable<SyncSnapshotRecord>): Generator<readonly SyncSnapshotRecord[]> {
-  let batch: SyncSnapshotRecord[] = []
+function* batches<T extends SyncSnapshotRecord>(records: Iterable<T>): Generator<readonly T[]> {
+  let batch: T[] = []
   let bytes = 0
   for (const record of records) {
     snapshotCheckpoint()

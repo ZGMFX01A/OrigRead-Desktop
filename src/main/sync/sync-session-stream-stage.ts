@@ -18,7 +18,7 @@ export class StreamStage {
   constructor(private readonly deps: StageSources, private readonly manifest: SyncSnapshotStreamManifestWire) {}
 
   /** 全部选定分片和必需附件都就绪后才准许同步安装器按需加载。 */
-  async prepare(lanes: ReadonlySet<string>): Promise<(lane: string) => SyncSnapshotShardWire> {
+  async prepare(lanes: ReadonlySet<string>, purpose: 'install' | 'signature' = 'install'): Promise<(lane: string) => SyncSnapshotShardWire> {
     const { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId, shardDescriptors } = this.manifest
     const { runtime, blobs, peer } = this.deps
     const existing = runtime.findSnapshotStreamStage(syncSpaceId, snapshotBundleId)
@@ -30,13 +30,19 @@ export class StreamStage {
     const stage = { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId, transportPeerDeviceId: peer,
       manifestJson: JSON.stringify(this.manifest), createdAt: existing?.createdAt ?? now }
     runtime.upsertSnapshotStreamStage({ ...stage, state: 'RECEIVING', updatedAt: now })
-    const descriptors = new Map(shardDescriptors.map(descriptor => [descriptor.replicationLaneId, descriptor]))
     for (const descriptor of shardDescriptors) {
       if (!lanes.has(descriptor.replicationLaneId)) continue
       const shard = this.read(descriptor) ?? await this.fetch(descriptor)
-      await blobs.snapshot('receive', syncSpaceId, shard)
+      // 升级前的安装已物化附件，重验签名只需要原分片。
+      if (purpose === 'install') await blobs.snapshot('receive', syncSpaceId, shard)
     }
     runtime.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
+    return this.loader()
+  }
+
+  /** 已持久化的原清单只能按签名描述符读取，不能用另一传输端替代作者。 */
+  loader(): (lane: string) => SyncSnapshotShardWire {
+    const descriptors = new Map(this.manifest.shardDescriptors.map(descriptor => [descriptor.replicationLaneId, descriptor]))
     return lane => {
       const descriptor = descriptors.get(lane)
       if (!descriptor) throw new Error('SNAPSHOT_CORRUPTED: descriptor is missing for lane ' + lane)

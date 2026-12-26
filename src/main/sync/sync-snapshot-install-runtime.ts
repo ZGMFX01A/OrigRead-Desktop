@@ -13,6 +13,23 @@ import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
+import { DesktopSyncAliasResolver } from './sync-alias-protocol'
+import { DesktopSyncBlobStateService } from './sync-blob-state'
+import { SyncLocalLanePolicy } from './sync-local-lane-policy'
+import { SyncIdentityRepository } from './sync-identity-repository'
+import { LibraryRepository } from '../database/library-repository'
+import type { InstallRepositories } from './sync-snapshot-install-model'
+
+/** 主进程、Worker 与离线工具统一装配同库的身份、删除联动和正文引用。 */
+export function createSnapshotInstaller(input: InstallRepositories & { library?: LibraryRepository }): DesktopSnapshotInstallService {
+  const { database, state, articleFilters, websiteParsePreferences } = input
+  const aliases = new DesktopSyncAliasResolver(database, state, localFeedId => {
+    articleFilters?.deleteByFeed(localFeedId)
+    websiteParsePreferences?.delete(localFeedId)
+  })
+  return new DesktopSnapshotInstallService({ ...input, aliases, policy: new SyncLocalLanePolicy(database), identities: new SyncIdentityRepository(database),
+    blobs: new DesktopSyncBlobStateService(database), library: input.library ?? new LibraryRepository(database) })
+}
 
 /** Worker 组装与主进程相同的正式仓库及投影，无替代授权、模拟业务或额外协议。 */
 export function snapshotInstallRuntime(input: { database: DatabaseSync; userData: string; blobRoot: string }): DesktopSnapshotInstallService {
@@ -31,5 +48,7 @@ export function snapshotInstallRuntime(input: { database: DatabaseSync; userData
     ai, files: blobs, filters, website, json, rsshub, preferences
   })
   const apply = new SyncApplyCoordinator(runtime, state, business)
-  return new DesktopSnapshotInstallService(db, runtime, state, filters, ai, business, website, json, rsshub, preferences, { apply })
+  return createSnapshotInstaller({ database: db, runtime, state, articleFilters: filters, aiHistory: ai,
+    businessApplier: business, websiteRules: website, jsonRules: json, rssHubSettings: rsshub,
+    websiteParsePreferences: preferences, apply })
 }

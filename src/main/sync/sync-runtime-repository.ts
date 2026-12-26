@@ -1,3 +1,4 @@
+import { legacyGenesisObservations } from './sync-legacy-genesis'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
@@ -456,22 +457,9 @@ export class SyncRuntimeRepository {
     )
   }
 
-  /** 旧分片直接记录观察数组，分页根则必须通过下方的目录和安装身份核对。 */
+  /** 分片和分页共用空间范围；独立的存储证据决定每个域实际观察到的基线。 */
   private *genesisObservations(space: string) {
-    const rows = this.database.prepare(`SELECT replication_lane_id,genesis_coverage_json
-      FROM sync_snapshot_shard WHERE sync_space_id=?`).iterate(space)
-    for (const row of rows) {
-      let baselines: unknown
-      try { baselines = JSON.parse(String(row.genesis_coverage_json)) }
-      catch {
-        // 沿用旧分片的观察规则：不可解析的历史数组不贡献任何观察，不能将其用作分页根证明。
-        continue
-      }
-      if (!Array.isArray(baselines)) continue
-      for (const baseline of baselines) {
-        if (typeof baseline === 'string' && baseline) yield { replication_lane_id: row.replication_lane_id, baseline }
-      }
-    }
+    yield* legacyGenesisObservations(this.database, space)
     yield* this.pagedGenesisObservations(space)
   }
 
@@ -491,7 +479,8 @@ export class SyncRuntimeRepository {
           AND b.snapshot_bundle_id NOT LIKE 'snapshot:merge:%')
         OR EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.sync_space_id=b.sync_space_id
           AND c.target_snapshot_bundle_id=b.snapshot_bundle_id AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')
-          AND json_extract(c.recovery_state_json,'$.rootHash')=b.root_hash))
+          AND json_extract(c.recovery_state_json,'$.rootHash')=b.root_hash
+          AND r.replication_lane_id IN (SELECT value FROM json_each(c.recovery_state_json,'$.installedLanes'))))
       ORDER BY r.replication_lane_id,r.record_key`).iterate(space)
   }
 
@@ -857,13 +846,12 @@ export class SyncRuntimeRepository {
     return rows.map(toOperation)
   }
 
-  listAllOperationsForRecovery(syncSpaceId: string): SyncOperationRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_operation_log
-      WHERE sync_space_id=?
-      ORDER BY replication_lane_id,actor_incarnation_id,sequence
-    `).all(syncSpaceId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toOperation)
+  /** 断点续装按胶囊中记录的顺序取回原操作，缺失的操作也保留位置交给安装器拒绝。 */
+  recoveryOperations(syncSpaceId: string, ids: string[]): Array<SyncOperationRecord | null> {
+    const rows = this.database.prepare(`SELECT o.* FROM json_each(?) ids
+      LEFT JOIN sync_operation_log o ON o.sync_space_id=? AND o.operation_id=ids.value
+      ORDER BY ids.key`).all(JSON.stringify(ids), syncSpaceId)
+    return rows.map(row => row.operation_id == null ? null : toOperation(row))
   }
 
   /** 仅加载同代可见操作：本地日志没有 Inbox，远端日志必须已应用；未决或撤销的操作不能参与合并。 */

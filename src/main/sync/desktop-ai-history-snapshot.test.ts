@@ -1,3 +1,4 @@
+import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -151,7 +152,7 @@ describe.each([true, false])('AI_HISTORY signed snapshot (paged=%s)', paged => {
     const owner = createRelation(source, true)
     const install = prepareInstall(source, target, paged)
     const result = install()
-    target.installer.activateAfterTail(1, result.snapshotBundleId)
+    target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, result.syncSpaceId)!)
     expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
     expect(target.identities.findBySyncId('space', 'conversation_article', owner.syncId)?.generation).toBe(1)
     expect(target.database.prepare('SELECT title,original_content,created_at FROM llm_conversation_articles').all())
@@ -179,7 +180,7 @@ it.each([true, false])('re-exports the winning attachment timestamp after replay
   const original = seedRelation(source)
   stabilizeHistory(source)
   const baseline = prepareInstall(source, target, true)()
-  target.installer.activateAfterTail(1, baseline.snapshotBundleId)
+  target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, baseline.syncSpaceId)!)
   const conversation = target.repository.listConversations()[0]!
   expect(target.repository.getConversationArticles(conversation.id))
     .toMatchObject([{ title: 'Original', originalContent: 'Old body', position: 1, createdAt: 100 }])
@@ -218,4 +219,120 @@ it.each([true, false])('re-exports the winning attachment timestamp after replay
   const versions = JSON.parse(shard.fieldVersionStateJson) as Array<{ entitySyncId: string; fieldId: string }>
   expect(versions.filter(row => row.entitySyncId === recreate.entitySyncId && row.fieldId === 'createdAt'))
     .toMatchObject([{ entityGeneration: 1, valueJson: '200', versionToken }])
+})
+
+it('分页字段断点失败与胜者一起回滚，续装沿用实体主键再恢复正文与 AI 引用', () => {
+  const source = device()
+  const target = device()
+  createRelation(source, true)
+  const install = prepareInstall(source, target, true)
+  const { database } = target
+  database.exec(`CREATE TEMP TRIGGER interrupt_registers BEFORE INSERT ON sync_snapshot_batch_progress
+    WHEN NEW.phase LIKE '%:registers:ARTICLE_STATE' BEGIN SELECT RAISE(ABORT,'stop-registers'); END`)
+  expect(install).toThrow('stop-registers')
+  const article = database.prepare("SELECT id FROM articles WHERE title='News'").get()
+  expect(article).toBeDefined()
+  expect(database.prepare("SELECT 1 FROM sync_field_version WHERE entity_type='article'").get()).toBeUndefined()
+  expect(database.prepare("SELECT 1 FROM sync_field_candidate WHERE entity_type='article'").get()).toBeUndefined()
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('REBASE_PREPARE')
+  database.exec('DROP TRIGGER interrupt_registers')
+  const result = install()
+  expect(database.prepare("SELECT id FROM articles WHERE title='News'").all()).toEqual([article])
+  expect(database.prepare("SELECT value_json FROM sync_field_version WHERE entity_type='article' AND field_id='isUnread'").get())
+    .toEqual({ value_json: 'true' })
+  expect(database.prepare('SELECT article_id,original_content FROM llm_conversation_articles').get())
+    .toEqual({ article_id: article!.id, original_content: 'New body' })
+  target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, result.syncSpaceId)!)
+  expect(install().materializedEntities).toBe(0)
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+})
+
+it('单包写入完成回执失败时回滚业务行并隔离账户，同一签名输入重试后才能激活', () => {
+  const source = device()
+  const target = device()
+  createRelation(source, true)
+  const install = prepareInstall(source, target, false)
+  const { database } = target
+  database.exec(`CREATE TEMP TRIGGER interrupt_ready BEFORE INSERT ON sync_recovery_capsule
+    WHEN NEW.reason='SNAPSHOT_INSTALL_READY' BEGIN SELECT RAISE(ABORT,'stop-ready'); END`)
+  expect(install).toThrow('stop-ready')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('PAUSED')
+  expect(database.prepare('SELECT 1 FROM articles').get()).toBeUndefined()
+  expect(database.prepare('SELECT 1 FROM llm_conversation_articles').get()).toBeUndefined()
+  database.exec('DROP TRIGGER interrupt_ready')
+  const result = install()
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+  target.installer.activateAfterTail(1, readSnapshotInstallReady(target.database, result.syncSpaceId)!)
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+  expect(database.prepare('SELECT original_content FROM llm_conversation_articles').all()).toEqual([{ original_content: 'New body' }])
+})
+
+it('前一会话的 READY 不能激活后续分页的 STARTED 或新根 STAGING', () => {
+  const source = device()
+  const target = device()
+  createRelation(source, true)
+  prepareInstall(source, target, false)()
+  const prior = readSnapshotInstallReady(target.database, 'space')!
+  const install = prepareInstall(source, target, true)
+  target.database.exec(`CREATE TEMP TRIGGER stop_new_root BEFORE INSERT ON sync_snapshot_batch_progress
+    WHEN NEW.phase LIKE '%:blob-clear:%' BEGIN SELECT RAISE(ABORT,'stop-before-baseline'); END`)
+  expect(install).toThrow('stop-before-baseline')
+  expect(target.database.prepare("SELECT 1 FROM sync_recovery_capsule WHERE reason='SNAPSHOT_INSTALL_STARTED'").get()).toBeDefined()
+  expect(() => target.installer.activateAfterTail(1, prior)).toThrow('not ready for activation')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('REBASE_PREPARE')
+  target.database.exec('DROP TRIGGER stop_new_root')
+  install()
+  const current = readSnapshotInstallReady(target.database, 'space')!
+  expect(current.snapshotBundleId).not.toEqual(prior.snapshotBundleId)
+  expect(() => target.installer.activateAfterTail(1, prior)).toThrow('installed root')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+  target.installer.activateAfterTail(1, current)
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+})
+
+it('本机分页自装保持原始创世 cut 与导出目录，重装仍能定位同一签名根', () => {
+  const local = device()
+  const cut = local.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'self-export' })
+  const manifest = local.genesis.exportPagedManifest({ snapshotBundleId: cut.snapshotBundleId })
+  const install = () => local.installer.installPaged({ localAccountId: 1, manifest, store: local.store })
+  install()
+  expect(install().materializedEntities).toBe(0)
+  const exported = local.runtime.findLatestExportableSnapshotBundle('space', 'WORKING')!
+  expect(exported).toMatchObject({ snapshotBundleId: cut.snapshotBundleId, genesisSessionId: cut.genesisSessionId,
+    genesisBaselineId: cut.genesisBaselineId, rootHash: manifest.rootHash })
+  expect(local.runtime.findGenesisSession(exported.genesisSessionId)?.crossDbCutId).toBe(cut.crossDbCutId)
+  expect(local.genesis.exportPagedManifest({ snapshotBundleId: exported.snapshotBundleId })).toEqual(manifest)
+})
+
+/** 模拟升级前安装后断线：只有分页库保留了原始签名，没有可供回执直接读取的作者。 */
+it('旧 STAGING 重验同根 VERIFIED 作者，传输成员或调用者不能替代被撤销的签名者', () => {
+  const source = device()
+  const target = device()
+  createRelation(source, true)
+  const { snapshotBundleId } = prepareInstall(source, target, true)()
+  const ready = readSnapshotInstallReady(target.database, 'space')!
+  const author = target.state.findPeer('space', ready.authorDeviceId!)!
+  target.database.prepare(`UPDATE sync_recovery_capsule SET recovery_state_json=json_remove(recovery_state_json,'$.authorDeviceId')
+    WHERE capsule_id='snapshot-install:space'`).run()
+  const old = readSnapshotInstallReady(target.database, 'space')!
+  expect(old.authorDeviceId).toBeUndefined()
+  const activate = () => target.installer.activateAfterTail(1, old, { now: 201 })
+  target.state.registerPeer({ ...author, status: 'REVOKED', updatedAt: 200 })
+  expect(activate).toThrow('AUTH_REVOKED')
+  expect(() => target.installer.activateAfterTail(1, { ...old, authorDeviceId: 'transport' })).toThrow('activation author changed')
+  target.state.registerPeer({ ...author, status: 'ACTIVE', updatedAt: 201 })
+  const original = target.store.find(snapshotBundleId)!.manifestJson
+  const update = target.database.prepare('UPDATE sync_paged_snapshot SET manifest_json=? WHERE snapshot_bundle_id=?')
+  update.run(JSON.stringify({ ...JSON.parse(original), rootHash: 'other' }), snapshotBundleId)
+  expect(activate).toThrow('installed root')
+  update.run(JSON.stringify({ ...JSON.parse(original), authorSignature: '' }), snapshotBundleId)
+  expect(activate).toThrow('signature mismatch')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+  update.run(original, snapshotBundleId)
+  activate()
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+  // 旧 ACTIVE 是幂等确认；安装输入已清理也不能退回 STAGING 或再次写绑定。
+  target.database.prepare("UPDATE sync_paged_snapshot SET state='RETIRING' WHERE snapshot_bundle_id=?").run(snapshotBundleId)
+  target.installer.activateAfterTail(1, old, { now: 202 })
+  expect(target.runtime.findBinding(1)?.updatedAt).toBe(201)
 })

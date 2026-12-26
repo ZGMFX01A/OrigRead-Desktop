@@ -142,6 +142,16 @@ export class SyncIdentityRepository {
     return row ? toMappingRecord(row) : null
   }
 
+  /** 只读取当前安装批次的主键，避免逐篇查映射或把整个账户的身份加载到内存。 */
+  findBySyncIds(space: string, type: SyncEntityType, ids: readonly string[]): Map<string, SyncIdentityMappingRecord> {
+    const rows = this.database.prepare(`
+      SELECT sync_space_id,entity_type,local_id,sync_id,canonical_key,generation,created_at,updated_at
+      FROM sync_identity_mapping
+      WHERE sync_space_id=? AND entity_type=? AND sync_id IN (SELECT value FROM json_each(?))
+    `).all(space, type, JSON.stringify(ids)) as unknown as SyncIdentityMappingRow[]
+    return new Map(rows.map(row => [row.sync_id, toMappingRecord(row)]))
+  }
+
   findCanonicalCandidates(
     syncSpaceId: string,
     entityType: SyncEntityType,

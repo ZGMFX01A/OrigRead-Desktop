@@ -84,16 +84,28 @@ export class WebsiteParsePreferenceRepository {
     )
   }
 
+  /** 单条增量与快照共用相同的可同步字段，不覆盖自动规则缓存。 */
   applyUserSyncState(feedId: string, state: WebsiteParsePreferenceUserSyncState | null): void {
-    const existing = this.get(feedId)
-    if (!existing && state === null) return
-    const current = existing ?? defaultPreference(feedId)
-    this.save({
-      ...current,
-      dynamicRenderingEnabled: state?.dynamicRenderingEnabled ?? false,
-      preferredRuleId: state?.preferredRuleId ?? null,
-      preferredRuleName: state?.preferredRuleName ?? null
-    })
+    this.applyUserSyncStates(new Map([[feedId, state]]))
+  }
+
+  /** 一个快照只读写一次偏好文档；缺失项的清除不得创建新的本机记录。 */
+  applyUserSyncStates(states: ReadonlyMap<string, WebsiteParsePreferenceUserSyncState | null>): void {
+    if (!states.size) return
+    const current = this.load()
+    const items = new Map(current.map(item => [item.feedId, item]))
+    const changed: WebsiteParsePreference[] = []
+    for (const [feedId, state] of states) {
+      const existing = items.get(feedId)
+      if (!existing && state === null) continue
+      changed.push({
+        ...(existing ?? defaultPreference(feedId)),
+        dynamicRenderingEnabled: state?.dynamicRenderingEnabled ?? false,
+        preferredRuleId: state?.preferredRuleId ?? null,
+        preferredRuleName: state?.preferredRuleName ?? null
+      })
+    }
+    if (changed.length) this.write([...current.filter(item => !states.has(item.feedId)), ...changed])
   }
 
   setPreferredRule(feedId: string, ruleId: string | null, ruleName: string | null = null): void {
@@ -271,4 +283,3 @@ function increment(value: number): number { return Math.min(MAX_HISTORY_COUNTER,
 function isDefaultUserSyncState(state: WebsiteParsePreferenceUserSyncState): boolean {
   return !state.dynamicRenderingEnabled && state.preferredRuleId == null && state.preferredRuleName == null
 }
-

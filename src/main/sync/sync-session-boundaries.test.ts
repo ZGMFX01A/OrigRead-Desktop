@@ -144,8 +144,10 @@ describe('分页安装和稳定发布', () => {
       expect(events).toEqual([retained ? 'commit:preview' : 'commit:recovery'])
       if (retained) expect(accept).not.toHaveBeenCalled()
       else expect(commit).toHaveBeenCalledWith('recovery', { authObjectId: 'proof' })
-      recovery.activate()
-      expect(activateAfterTail).toHaveBeenCalledWith(1, 'preview', 1, [])
+      await recovery.activate()
+      expect(activateAfterTail).toHaveBeenCalledWith(1, {
+        syncSpaceId: 'space', snapshotBundleId: 'preview', rootHash: 'root', installedLanes: [], authorDeviceId: 'desktop'
+      }, { now: 1, pausedLanes: [], authorize: expect.any(Function) })
     } finally { paged.close(); db.close() }
   })
 

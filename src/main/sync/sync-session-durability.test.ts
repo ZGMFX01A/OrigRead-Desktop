@@ -1,3 +1,10 @@
+import { preparePagedTail, replayPagedTail } from './sync-paged-snapshot-tail'
+import { withSnapshotCancellation } from './sync-snapshot-execution'
+import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot'
+import type { SyncSnapshotBundleWire, SyncSnapshotShardWire } from '../../shared/sync-protocol'
+import type { LegacyEntity } from './sync-legacy-alias-fields'
+import { snapshotRootHash, snapshotShardContentHash, snapshotSigningMaterial, snapshotStreamManifestFromBundle } from './sync-snapshot-wire'
+import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { canonicalJsonValue, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 import { makeAuth } from './server/server-auth-fixture'
@@ -12,7 +19,8 @@ import { DesktopDatabase } from '../database/database'
 import { ArticleFilterRepository } from '../filter/article-filter-repository'
 import { MemorySecretStore } from '../security/secret-store'
 import { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
-import { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
+import { createSnapshotInstaller } from './sync-snapshot-install-runtime'
+import { restoreInstallCoverage } from './sync-snapshot-install-coverage'
 import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncAliasResolver, DesktopSyncLocalEvictionService } from './sync-alias-protocol'
@@ -66,7 +74,7 @@ function profile() {
     const blobState = new DesktopSyncBlobStateService(sql)
     const builder = new DesktopOperationBuilder(runtime)
     const signer = new DesktopSyncOperationSigner(runtime, keys)
-    const installer = new DesktopSnapshotInstallService(sql, runtime, state)
+    const installer = createSnapshotInstaller({ database: sql, runtime, state })
     const genesis = new DesktopGenesisSnapshotService(sql, runtime, control,
       new ArticleFilterRepository(join(dir, 'filters.json')), undefined, builder, keys, blobs,
       undefined, undefined, undefined, undefined, {
@@ -408,8 +416,8 @@ function legacyReader(source: Local) {
   const apply = new SyncApplyCoordinator(target.runtime, target.state, business)
   const ledger = new DesktopAuthLedgerService(target.runtime, target.state, apply)
   ledger.append('space', source.runtime.listAuthObjects('space'), 11)
-  const installer = new DesktopSnapshotInstallService(target.sql, target.runtime, target.state,
-    undefined, undefined, business, undefined, undefined, undefined, undefined, { apply })
+  const installer = createSnapshotInstaller({ database: target.sql, runtime: target.runtime, state: target.state,
+    businessApplier: business, apply })
   return { ...target, apply, ledger, installer, deviceId }
 }
 
@@ -418,6 +426,15 @@ function receiveStar(target: ReturnType<typeof legacyReader>, envelope: ReturnTy
   const result = target.apply.ingest([envelope], { resolvePeerKey: (space, device) => target.state.findPeer(space, device) })
   expect(result.rejected).toEqual([])
   expect(target.state.findInbox(envelope.operationId)?.state).toBe('PENDING')
+}
+
+/** 终态拒绝仍已收到并处理，但不能作为已应用或可转发的日志。 */
+function expectRevokedCoverage(state: SyncStateRepository): void {
+  const coverage = state.getCoverage('space')
+  expect(coverage.applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
+  expect(coverage.retained.ARTICLE_STATE?.peer ?? 0).toBe(0)
+  expect(coverage.received.ARTICLE_STATE?.peer).toBe(1)
+  expect(state.processedPrefix('space', 'ARTICLE_STATE', 'peer')).toBe(1)
 }
 
 it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临时收藏，目标端可撤销：%s', mode => {
@@ -437,8 +454,8 @@ it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临
   const target = legacyReader(source)
   const install = () => mode === 'stream'
     ? target.installer.installStream(1, source.genesis.exportStreamManifest(cut.snapshotBundleId),
-      lane => source.genesis.exportStreamShard(cut.snapshotBundleId, lane), 12, READER_LANES)
-    : target.installer.install(1, bundle, 12, READER_LANES)
+      { load: lane => source.genesis.exportStreamShard(cut.snapshotBundleId, lane), now: 12, selectedLanes: READER_LANES })
+    : target.installer.install(1, bundle, { now: 12, selectedLanes: READER_LANES })
   if (!stable) {
     expect(install).toThrow('lacks original signed operation')
     expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
@@ -453,14 +470,19 @@ it.each(['stable', 'bundle', 'stream'])('单包与流式按已验来源恢复临
   if (stable) return
   expect(current(id)?.sourceOperationId).toBe(envelope.operationId)
   expect(target.state.findInbox(envelope.operationId)).toMatchObject({ state: 'APPLIED', authorizationState: 'PROVISIONAL_AUTHORIZED' })
+  const beforeRevocation = target.state.getCoverage('space')
+  expect(beforeRevocation.applied.ARTICLE_STATE?.peer).toBe(1)
+  expect(beforeRevocation.retained.ARTICLE_STATE?.peer).toBe(1)
   const revoke = makeAuth(source.keys, { syncSpaceId: 'space', authEpoch: 0, authSequence: 2, objectType: 'MEMBER_REVOKE',
     authorDeviceId: target.deviceId, ownerDeviceId: target.deviceId, targetDeviceId: 'author', revokeCutoffByActorLane: {}, payload: {} })
   target.ledger.append('space', [revoke], 13)
   expect(target.state.findInbox(envelope.operationId)?.authorizationState).toBe('REVOKED')
   expect(target.sql.prepare('SELECT is_starred FROM articles').get()?.is_starred).toBe(0)
-  expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
-  expect(target.state.getCoverage('space').received.ARTICLE_STATE?.peer).toBe(1)
-  expect(target.state.processedPrefix('space', 'ARTICLE_STATE', 'peer')).toBe(1)
+  expectRevokedCoverage(target.state)
+  // 若完成事务读到的是撤销前的安装日志，旧包和分页共用的恢复入口不能把拒绝点算回应用或保留进度。
+  target.runtime.transaction(() => restoreInstallCoverage(target.state,
+    { syncSpaceId: 'space', selected: READER_LANES, now: 14 }, beforeRevocation))
+  expectRevokedCoverage(target.state)
 })
 
 it('旧包缺同代真实前任时不借用兄弟身份的值，也不消耗 PENDING 原操作', () => {
@@ -470,7 +492,7 @@ it('旧包缺同代真实前任时不借用兄弟身份的值，也不消耗 PEN
   const cut = source.genesis.run(1, 'space', 'legacy-no-prior', 10)
   const target = legacyReader(source)
   receiveStar(target, envelope)
-  expect(() => target.installer.install(1, source.genesis.exportWire(cut.snapshotBundleId), 12, READER_LANES)).toThrow('lacks predecessor evidence')
+  expect(() => target.installer.install(1, source.genesis.exportWire(cut.snapshotBundleId), { now: 12, selectedLanes: READER_LANES })).toThrow('lacks predecessor evidence')
   expect(target.state.findInbox(envelope.operationId)?.state).toBe('PENDING')
   expect(target.state.getCoverage('space').applied.ARTICLE_STATE?.peer ?? 0).toBe(0)
 })
@@ -506,13 +528,13 @@ it('无检查点的单 OWNER 工作包复用被删订阅和文章的本机键，
   const source = profile()()
   const { feed, article, initial, revived } = ownerRevival(source)
   const target = legacyReader(source)
-  target.installer.install(1, initial, 12, READER_LANES)
+  target.installer.install(1, initial, { now: 12, selectedLanes: READER_LANES })
   const localFeed = target.identity.findBySyncId('space', 'feed', feed.syncId)!
   const localArticle = target.identity.findBySyncId('space', 'article', article.syncId)!
   target.sql.prepare('DELETE FROM articles WHERE id=?').run(localArticle.localId)
   target.sql.prepare('DELETE FROM feeds WHERE id=?').run(localFeed.localId)
   for (const row of [localFeed, localArticle]) target.state.recordTombstone('space', row.entityType, row.syncId, row.generation, 'removed', 13)
-  target.installer.install(1, revived, 14, READER_LANES)
+  target.installer.install(1, revived, { now: 14, selectedLanes: READER_LANES })
   expect(target.sql.prepare('SELECT a.id,a.feed_id,a.is_starred FROM articles a JOIN feeds f ON f.id=a.feed_id').all())
     .toEqual([{ id: localArticle.localId, feed_id: localFeed.localId, is_starred: 1 }])
   for (const row of [localFeed, localArticle]) {
@@ -521,5 +543,258 @@ it('无检查点的单 OWNER 工作包复用被删订阅和文章的本机键，
     })
   }
   expect(target.state.findFieldVersion('space', 'article', article.syncId, 'isStarred')?.versionToken).toMatch(/^OPERATION_V1/)
-  expect(() => target.installer.install(1, initial, 15, READER_LANES)).toThrow(/behind local generation/)
+  expect(() => target.installer.install(1, initial, { now: 15, selectedLanes: READER_LANES })).toThrow(/behind local generation/)
+})
+
+/** 采用 Android GenesisLibraryState / GenesisArticleState 的列表格式：只有父代次，自身代次保存在同片摘要和字段中。 */
+function androidListShard(shard: SyncSnapshotShardWire): SyncSnapshotShardWire {
+  const { entities } = JSON.parse(shard.entityStateJson) as { entities: LegacyEntity[] }
+  if (shard.replicationLaneId === 'LIBRARY') {
+    const groups = entities.filter(row => row.entityType === 'group')
+      .map(row => ({ syncId: row.entitySyncId, name: row.fields.name }))
+    const feeds = entities.filter(row => row.entityType === 'feed').map(({ entitySyncId, fields }) => ({
+      syncId: entitySyncId, groupSyncId: fields.groupSyncId, groupGeneration: fields.groupGeneration, name: fields.name,
+      icon: fields.icon, url: fields.url, sourceType: fields.sourceType, isNotification: fields.isNotification,
+      isFullContent: fields.isFullContent, isBrowser: fields.isBrowser
+    }))
+    return { ...shard, entityStateJson: JSON.stringify({ schemaVersion: 1, groups, feeds }) }
+  }
+  if (shard.replicationLaneId !== 'ARTICLE_STATE') return shard
+  const articles = entities.map(({ entitySyncId, fields }) => ({
+    syncId: entitySyncId, feedSyncId: fields.feedSyncId, feedGeneration: fields.feedGeneration, title: fields.title,
+    author: fields.author, link: fields.url, date: fields.publishedAt, description: fields.description, contentHtml: fields.contentHtml,
+    imageUrl: fields.imageUrl, isUnread: fields.isUnread, isStarred: fields.isStarred, isReadLater: fields.isReadLater,
+    fullContentHash: fields.fullContentHash
+  }))
+  return { ...shard, entityStateJson: JSON.stringify({ schemaVersion: 1, articles }) }
+}
+
+/** 转换后重新签名，矛盾代次也须通过真实完整性检查才会进入业务校验。 */
+function androidBundle(source: Local, original: SyncSnapshotBundleWire, conflict = false) {
+  const shards = original.shards.map(androidListShard).map(shard => {
+    const generationSummaryJson = conflict && shard.replicationLaneId === 'ARTICLE_STATE'
+      ? JSON.stringify(Object.fromEntries(Object.keys(JSON.parse(shard.generationSummaryJson!)).map(id => [id, 0])))
+      : shard.generationSummaryJson
+    const next = { ...shard, generationSummaryJson }
+    return { ...next, contentHash: snapshotShardContentHash(next, original.hashSchemaVersion) }
+  })
+  const unsigned = { ...original, shards, rootHash: snapshotRootHash({ ...original, shards }), authorSignature: null }
+  return { ...unsigned, authorSignature: source.keys.signBase64(original.authorDeviceId!, snapshotSigningMaterial(unsigned)) }
+}
+
+it.each(['bundle', 'stream'])('Android 旧列表按原身份重建订阅、文章与完整正文：%s', mode => {
+  const source = profile()()
+  const { initial, article, feed } = ownerRevival(source)
+  const body = '<p>Android 正文</p>'
+  source.sql.prepare("UPDATE articles SET url=?,published_at=?,full_content_html=? WHERE id='article'")
+    .run('https://example.com/item', 123, body)
+  const cut = source.genesis.run(1, 'space', 'android-revived', 16)
+  const original = source.genesis.exportWire(cut.snapshotBundleId)
+  const target = legacyReader(source)
+  const options = { selectedLanes: READER_LANES, now: 17 }
+  target.installer.install(1, initial, options)
+  const before = readSnapshotInstallReady(target.sql, 'space')!
+  const localArticle = target.identity.findBySyncId('space', 'article', article.syncId)!
+  const localFeed = target.identity.findBySyncId('space', 'feed', feed.syncId)!
+  target.sql.prepare('DELETE FROM articles WHERE id=?').run(localArticle.localId)
+  target.sql.prepare('DELETE FROM feeds WHERE id=?').run(localFeed.localId)
+  const ref = articleFullContentBlobRef(body)
+  target.blobs.putUtf8Text(ref, body)
+  const install = (bundle: SyncSnapshotBundleWire) => mode === 'stream'
+    ? target.installer.installStream(1, snapshotStreamManifestFromBundle(bundle), { ...options,
+      load: lane => bundle.shards.find(row => row.replicationLaneId === lane)! })
+    : target.installer.install(1, bundle, options)
+  expect(() => install(androidBundle(source, original, true))).toThrow('generation does not match')
+  install(androidBundle(source, original))
+  expect(target.identity.findBySyncId('space', 'feed', feed.syncId)).toMatchObject({ generation: 1, localId: localFeed.localId })
+  expect(target.identity.findBySyncId('space', 'article', article.syncId)).toMatchObject({ generation: 1, localId: localArticle.localId })
+  expect(target.sql.prepare('SELECT id,feed_id,full_content_html FROM articles').all()).toEqual([
+    { id: localArticle.localId, feed_id: localFeed.localId, full_content_html: body }
+  ])
+  expect(target.runtime.observedGenesisBaselinesByLane('space').ARTICLE_STATE)
+    .toEqual(expect.arrayContaining([initial.genesisBaselineId, original.genesisBaselineId]))
+  expect(() => target.installer.activateAfterTail(1, before)).toThrow('installed root')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+})
+
+/** 同一签名作者创建两条独立的流；先排序的 A 必须等待 Z 的首个 Dot。 */
+function queuedOperation(local: Local, sample: SyncOperationRecord, dot: { actor: string; sequence: number; dependsOn?: { actor: string; sequence: number } }) {
+  const { actor, sequence } = dot
+  const prior = dot.dependsOn ?? (actor === 'A' && sequence === 1 ? { actor: 'Z', sequence: 1 } : undefined)
+  const dependency = prior ? [{ actorIncarnationId: prior.actor, replicationLaneId: 'ARTICLE_STATE', sequence: prior.sequence }] : []
+  const payloadJson = canonicalJsonValue({ field: 'isStarred', value: sequence !== 2 })
+  const op = { ...sample, payloadJson, payloadHash: sha256Hex(payloadJson), actorIncarnationId: actor, sequence, logicalClock: sequence + 1,
+    operationId: operationId('space', actor, 'ARTICLE_STATE', sequence), dependencyDotsJson: JSON.stringify(dependency),
+    signingDigest: '', authorSignature: null }
+  const signed = { ...op, signingDigest: operationSigningDigest(op),
+    authorSignature: local.keys.signBase64(op.authorDeviceId, operationSigningMaterial(op)) }
+  expect(local.runtime.insertOperationIgnore(signed)).toBe(true)
+  local.state.insertInbox(signed, JSON.stringify(toSyncOperationEnvelope(signed)))
+  local.state.markApplied(signed.operationId)
+  return signed
+}
+
+/** 正式固定视图、入站操作与持久重放队列，取消后可沿同一回执继续。 */
+function pagedTail(count: number) {
+  const open = profile()
+  const local = open()
+  const { envelope } = provisionalStar(local)
+  const { store, snapshotBundleId } = aliasCapture(local)
+  const manifest = JSON.parse(store.find(snapshotBundleId)!.manifestJson) as SyncPagedSnapshotManifest
+  const sample = local.runtime.findOperation(envelope.operationId)!
+  const { state, runtime } = local
+  const last = runtime.transaction(() => {
+    queuedOperation(local, sample, { actor: 'Z', sequence: 1 })
+    for (let sequence = 1; sequence < count; sequence++) queuedOperation(local, sample, { actor: 'A', sequence })
+    return queuedOperation(local, sample, { actor: 'A', sequence: count })
+  })
+  const previous = state.getCoverage('space')
+  const applied: string[] = []
+  // 关闭旧连接后只使用同一文件中的队列和已提交的拒绝记录，不能复用内存中的投影器。
+  const prepare = (owner: Local, pages: SyncPagedSnapshotStore) => {
+    const { state, runtime, sql: database } = owner
+    const business = new DesktopSyncBusinessApplier(database, state, { files: owner.blobs })
+    const deps = { state, runtime, database, budget: pages.lifecycle.budget, apply(op: SyncOperationRecord) {
+      business.apply(op)
+      applied.push(op.actorIncarnationId + ':' + op.sequence)
+    } }
+    pages.reserveInstallation(manifest)
+    preparePagedTail(deps, manifest, previous)
+    return { deps, replay: () => replayPagedTail(deps, manifest, previous) }
+  }
+  const restart = () => {
+    local.db.close()
+    const cold = open()
+    return prepare(cold, new SyncPagedSnapshotStore(cold.sql))
+  }
+  return { ...prepare(local, store), local, applied, last, sample, restart }
+}
+
+it('分页长尾按序号跨批推进并重访阻塞的作者，取消不消耗断点', () => {
+  const count = 257
+  const { applied, replay } = pagedTail(count)
+  const cancellation = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+  Atomics.store(new Int32Array(cancellation), 0, 1)
+  expect(() => withSnapshotCancellation(cancellation, replay)).toThrow('SNAPSHOT_JOB_CANCELLED')
+  expect(applied).toEqual([])
+  replay()
+  replay()
+  expect(applied).toEqual(['Z:1', ...Array.from({ length: count }, (_, index) => 'A:' + (index + 1))])
+})
+
+it.each([false, true])('入队后撤销只免除该 Dot 的重放义务，同根续装不复活旧值，先重启=%s', cold => {
+  const tail = pagedTail(2)
+  tail.deps.state.markRevoked(tail.last.operationId)
+  if (!cold) tail.replay()
+  const { deps: current, replay } = tail.restart()
+  replay()
+  expect(tail.applied).toEqual(['Z:1', 'A:1'])
+  const coverage = current.state.getCoverage('space')
+  expect(coverage.applied.ARTICLE_STATE?.A).toBe(1)
+  expect(coverage.retained.ARTICLE_STATE?.A).toBe(1)
+  expect(coverage.received.ARTICLE_STATE?.A).toBe(2)
+  expect(current.state.processedPrefix('space', 'ARTICLE_STATE', 'A')).toBe(2)
+  expect(current.database.prepare('SELECT replay_required,replayed FROM sync_paged_snapshot_tail WHERE operation_id=?')
+    .get(tail.last.operationId)).toEqual({ replay_required: 0, replayed: 0 })
+  expect(current.database.prepare("SELECT is_starred FROM articles WHERE id='article'").get()?.is_starred).toBe(1)
+})
+
+it('同一流能处理拒绝后的独立操作，但另一作者不能把拒绝当作已应用依赖', () => {
+  const tail = pagedTail(3)
+  const rejected = operationId('space', 'A', 'ARTICLE_STATE', 2)
+  tail.deps.state.markRevoked(rejected)
+  queuedOperation(tail.local, tail.sample, { actor: 'B', sequence: 1, dependsOn: { actor: 'A', sequence: 2 } })
+  const cold = tail.restart()
+  expect(cold.replay).toThrow('unresolved causal dependencies')
+  expect(tail.applied).toEqual(['Z:1', 'A:1', 'A:3'])
+  expect(cold.replay).toThrow('unresolved causal dependencies')
+  expect(cold.deps.state.getCoverage('space').applied.ARTICLE_STATE?.A).toBe(1)
+})
+
+/** 还原升级前的 READY 内容，覆盖本轮没有缺口、因而不会再次安装的恢复路径。 */
+function legacyReceipt(target: ReturnType<typeof legacyReader>) {
+  target.sql.prepare(`UPDATE sync_recovery_capsule SET recovery_state_json=json_remove(recovery_state_json,'$.authorDeviceId')
+    WHERE capsule_id='snapshot-install:space'`).run()
+  const old = readSnapshotInstallReady(target.sql, 'space')!
+  expect(old.authorDeviceId).toBeUndefined()
+  return old
+}
+
+/** 由仍获授权的 OWNER 转发签名原包，收件侧使用真实会话完成取证、验签和激活。 */
+async function resumeLegacySession(target: ReturnType<typeof legacyReader>, bundle: SyncSnapshotBundleWire, mode: string) {
+  const { runtime, state, signer, builder, apply, installer } = target
+  const session = new SyncMemoryHub().session('space', runtime.findDeviceIdentity()!.deviceId)
+  await session.pushSnapshot!(bundle)
+  const hello = await session.negotiateProtocolAndCapabilities()
+  session.negotiateProtocolAndCapabilities = async () => ({ ...hello, remoteDeviceId: target.deviceId,
+    capabilities: { ...hello.capabilities, streamingSnapshots: mode === 'stream' } })
+  if (mode === 'stream') {
+    const latest = session.getLatestSnapshot.bind(session)
+    session.getLatestSnapshotStreamManifest = async request => {
+      const original = await latest(request)
+      return original && snapshotStreamManifestFromBundle(original)
+    }
+    session.fetchSnapshotStreamShard = async (id, lane) => {
+      expect(id).toBe(bundle.snapshotBundleId)
+      return bundle.shards.find(row => row.replicationLaneId === lane)!
+    }
+    session.getLatestSnapshot = async () => { throw new Error('streaming cannot fetch the aggregate payload') }
+  }
+  return new SyncSessionCoordinator({ runtime, state, signer, builder, apply, installer }).run('space', session,
+    { localAccountId: 1, resolvePeerKey: (space, device) => state.findPeer(space, device) })
+}
+
+it.each(['bundle', 'stream'])('跨版本旧 STAGING 只用同根原签名恢复作者，不重装基线：%s', async mode => {
+  const source = profile()()
+  const cut = source.genesis.run(1, 'space', 'upgrade', 1)
+  const target = legacyReader(source)
+  const bundle = source.genesis.exportWire(cut.snapshotBundleId)
+  target.installer.install(1, bundle, { selectedLanes: READER_LANES, now: 13 })
+  const old = legacyReceipt(target)
+  expect(() => target.installer.activateAfterTail(1, { ...old, authorDeviceId: target.deviceId })).toThrow('original signed Snapshot')
+  expect(() => target.installer.confirmLegacyAuthor({ bundle: { ...bundle, authorSignature: 'invalid' } })).toThrow('signature verification')
+  await expect(resumeLegacySession(target, { ...bundle, snapshotBundleId: 'other' }, mode)).rejects.toThrow('original signed Snapshot')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
+  expect(readSnapshotInstallReady(target.sql, 'space')!.authorDeviceId).toBeUndefined()
+  const install = vi.spyOn(target.installer, 'install')
+  const stream = vi.spyOn(target.installer, 'installStream')
+  await resumeLegacySession(target, bundle, mode)
+  expect(readSnapshotInstallReady(target.sql, 'space')!.authorDeviceId).toBe(target.deviceId)
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('ACTIVE')
+  expect(install).not.toHaveBeenCalled()
+  expect(stream).not.toHaveBeenCalled()
+})
+
+it.each(['bundle', 'stream'])('旧快照作者授权撤销后，即使本机公钥仍为 ACTIVE，也不能激活或重装：%s', async mode => {
+  const source = profile()()
+  const cut = source.genesis.run(1, 'space', 'author-grant', 1)
+  const target = legacyReader(source)
+  const authorDeviceId = 'author'
+  const owner = { syncSpaceId: 'space', authEpoch: 0, authorDeviceId: target.deviceId, ownerDeviceId: target.deviceId,
+    targetDeviceId: authorDeviceId }
+  const grant = makeAuth(source.keys, { ...owner, authSequence: 1, objectType: 'MEMBER_GRANT',
+    payload: { publicKeySpkiBase64: source.keys.publicKeySpkiBase64(authorDeviceId) } })
+  target.ledger.append('space', [grant], 12)
+  const peer = target.state.findPeer('space', authorDeviceId)!
+  const unsigned = { ...source.genesis.exportWire(cut.snapshotBundleId), authorDeviceId, authorSignature: null }
+  const bundle = { ...unsigned, authorSignature: source.keys.signBase64(authorDeviceId, snapshotSigningMaterial(unsigned)) }
+  const options = { selectedLanes: READER_LANES, now: 13 }
+  const install = () => mode === 'bundle'
+    ? target.installer.install(1, bundle, options)
+    : target.installer.installStream(1, snapshotStreamManifestFromBundle(bundle), { ...options,
+      load: lane => bundle.shards.find(row => row.replicationLaneId === lane)! })
+  install()
+  const ready = readSnapshotInstallReady(target.sql, 'space')!
+  const revoke = makeAuth(source.keys, { ...owner, authSequence: 2, objectType: 'MEMBER_REVOKE',
+    revokeCutoffByActorLane: {}, payload: {} })
+  target.ledger.append('space', [revoke], 14)
+  target.state.registerPeer({ ...peer, status: 'ACTIVE', updatedAt: 15 })
+  expect(target.runtime.findActiveGrant('space', authorDeviceId)).toBeNull()
+  expect(() => target.installer.activateAfterTail(1, ready)).toThrow('AUTH_REVOKED')
+  expect(install).toThrow('not active in the AUTH ledger')
+  const old = legacyReceipt(target)
+  expect(target.runtime.findActiveGrant('space', target.deviceId)?.isOwner).toBe(true)
+  expect(() => target.installer.activateAfterTail(1, old)).toThrow('original signed Snapshot')
+  await expect(resumeLegacySession(target, bundle, mode)).rejects.toThrow('not active in the AUTH ledger')
+  expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')
 })

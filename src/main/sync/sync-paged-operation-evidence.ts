@@ -87,14 +87,6 @@ function checkCoverage(database: DatabaseSync, input: { manifest: SyncPagedSnaps
   return dot.sequence <= (stable[dot.replicationLaneId]?.[dot.actorIncarnationId] ?? 0)
 }
 
-/** baseline 物化事务内恢复原操作与 Inbox；候选保留 sourceOperationId 供撤销定位。 */
-export function restoreFieldOperationEvidence(deps: Dependencies, input: { space: string; record: SyncSnapshotRecord; now: number }): string | null {
-  const envelope = sourceOperation(input.record)
-  if (!envelope) return null
-  deps.apply.restoreSnapshotOperation(envelope, { now: input.now, resolvePeerKey: (space, device) => deps.state.findPeer(space, device) })
-  return envelope.operationId
-}
-
 /** 每个完整来源只恢复一次，原操作进入真实 Inbox 而不是逐字段宣告 APPLIED。 */
 export function stagePagedSources(deps: Dependencies, input: { manifest: SyncPagedSnapshotManifest; store: SyncPagedSnapshotStore; now: number }): void {
   for (const source of uniqueSources(input)) {
@@ -106,13 +98,22 @@ export function stagePagedSources(deps: Dependencies, input: { manifest: SyncPag
   }
 }
 
-/** 字段恢复只查询轻量原操作 ID，既有稳定且已 GC 的来源仍允许为空。 */
-export function snapshotFieldSourceId(database: DatabaseSync, input: { space: string; record: SyncSnapshotRecord }): string | null {
-  const dot = parseOperationVersionToken(String(input.record.value.versionToken))
-  if (!dot) return null
-  const row = database.prepare(`SELECT operation_id FROM sync_operation_log WHERE sync_space_id=?
-    AND actor_incarnation_id=? AND replication_lane_id=? AND sequence=?`).get(input.space, dot.actorIncarnationId, dot.replicationLaneId, dot.sequence)
-  return row ? String(row.operation_id) : null
+/** 批量按完整 Dot 恢复来源 ID；创世字段与已经合法 GC 的历史无需占用查询位置。 */
+export function snapshotFieldSources(database: DatabaseSync, space: string, records: readonly SyncSnapshotRecord[]) {
+  const dots = new Map<string, NonNullable<ReturnType<typeof parseOperationVersionToken>>>()
+  for (const record of records) {
+    const token = String(record.value.versionToken)
+    const dot = parseOperationVersionToken(token)
+    if (dot) dots.set(token, dot)
+  }
+  const result = new Map<string, string>()
+  if (!dots.size) return result
+  const rows = database.prepare(`SELECT d.key AS token, o.operation_id FROM json_each(?) d
+    JOIN sync_operation_log o ON o.sync_space_id=? AND o.actor_incarnation_id=json_extract(d.value,'$.actorIncarnationId')
+      AND o.replication_lane_id=json_extract(d.value,'$.replicationLaneId') AND o.sequence=json_extract(d.value,'$.sequence')`)
+    .all(JSON.stringify(Object.fromEntries(dots)), space)
+  for (const row of rows) result.set(String(row.token), String(row.operation_id))
+  return result
 }
 
 /** 来源序列只保留当前签名对象，字段验证和因果裁决使用独立轻量索引。 */
@@ -139,14 +140,6 @@ function stableCoverage(runtime: SyncRuntimeRepository, space: string): SyncCove
     }
   }
   return coverage
-}
-
-/** 跨端 payload 必须仍是原始签名操作对象，null 不代表验证成功。 */
-function sourceOperation(record: SyncSnapshotRecord): SyncOperationEnvelope | null {
-  const value = record.value.sourceOperation
-  if (value == null) return null
-  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('SNAPSHOT_CORRUPTED: original operation evidence is malformed')
-  return value as SyncOperationEnvelope
 }
 
 /** Dot、实体代次、时钟、因果上下文和字段值全部与原作者承诺一致。 */

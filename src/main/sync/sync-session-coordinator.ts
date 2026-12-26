@@ -72,7 +72,7 @@ export class SyncSessionCoordinator {
     await pull.receive({
       baseline: () => recovery.baseline(), afterRewind: () => recovery.afterRewind(), push: () => push.send()
     })
-    if (!progress.moreWork) recovery.activate()
+    if (!progress.moreWork) await recovery.activate()
 
     // 先完成普通同步的正文，不能把可选缺件混同为 GC 发布的成功回执。
     await blobs.flush('send')

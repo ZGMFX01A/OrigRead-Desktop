@@ -1,3 +1,4 @@
+import type { SnapshotInstallReady } from './sync-snapshot-install-journal'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import { finishMergeDelivery, markMergePublished, pendingDeliveries } from './sync-paged-merge-delivery'
 import type { SyncEndpointSession, SyncSnapshotShardWire } from '../../shared/sync-protocol'
@@ -122,13 +123,18 @@ export class SyncPagedSessionSnapshots {
   }
 
   /** 当前已经收到的精确清单进入安装；调用方处理真实本地 Recovery 要求。 */
-  async install(localAccountId: number, manifest: SyncPagedSnapshotManifest): Promise<string> {
+  async install(localAccountId: number, manifest: SyncPagedSnapshotManifest): Promise<SnapshotInstallReady> {
     this.hold(manifest.snapshotBundleId)
     this.deps.authorize()
     const result = await this.deps.installer.installPagedAsync({ localAccountId, manifest, store: this.deps.genesis.pagedSnapshotStore,
       now: this.deps.now })
-    return result.snapshotBundleId
+    if (result.snapshotBundleId !== manifest.snapshotBundleId) throw new Error('SNAPSHOT_CONFLICT: installed another Snapshot')
+    return { snapshotBundleId: manifest.snapshotBundleId, syncSpaceId: manifest.syncSpaceId, rootHash: manifest.rootHash,
+      authorDeviceId: manifest.authorDeviceId, installedLanes: manifest.lanes.map(lane => lane.replicationLaneId) }
   }
+
+  /** 激活前仍在同一轮协商范围内，按最新成员关系和本地域策略复核。 */
+  authorizeActivation(): void { this.deps.authorize() }
 
   /** Genesis 没有操作序号，不能只比较 coverage 判断是否需要接收首次已有库。 */
   hasUnobservedGenesis(manifest: SyncPagedSnapshotManifest, observed: Readonly<Record<string, readonly string[]>>): boolean {
@@ -142,7 +148,7 @@ export class SyncPagedSessionSnapshots {
   }
 
   /** 先接续原始合并，再恢复已经生成的预览；每个阶段只依赖自己的持久回执。 */
-  async resumeMerge(input: Pick<RecoveryOptions, 'localAccountId' | 'syncSpaceId' | 'lanes'>): Promise<{ staged?: string; pushed: boolean }> {
+  async resumeMerge(input: Pick<RecoveryOptions, 'localAccountId' | 'syncSpaceId' | 'lanes'>): Promise<{ staged?: SnapshotInstallReady; pushed: boolean }> {
     const { genesis, authorize, peer, now, runtime, installer } = this.deps
     const session = { space: input.syncSpaceId, account: input.localAccountId, lanes: input.lanes, peer }
     const pending = genesis.pendingPagedMerge(session)
@@ -153,7 +159,7 @@ export class SyncPagedSessionSnapshots {
       await genesis.mergePagedRecoveryAsync({ localBundleId: pending.local.snapshotBundleId, target: pending.target, session, now })
     }
     const store = genesis.pagedSnapshotStore
-    let staged: string | undefined
+    let staged: SnapshotInstallReady | undefined
     let pushed = false
     for (const item of pendingDeliveries({ runtime, store }, session)) {
       authorize()
@@ -193,8 +199,8 @@ export class SyncPagedSessionSnapshots {
       session: { space: input.syncSpaceId, account: input.localAccountId, peer: this.deps.peer, lanes: input.lanes }, now: this.deps.now })
   }
 
-  /** 只有真实历史缺口才请求 OWNER 接受；两条路径始终返回本机安装 ID，不能激活对外变体。 */
-  async recover(input: RecoveryOptions): Promise<string> {
+  /** 只有真实历史缺口才请求 OWNER 接受；两条路径始终返回本机安装回执，不能激活对外变体。 */
+  async recover(input: RecoveryOptions): Promise<SnapshotInstallReady> {
     const preview = await this.mergeLocal(input)
     const installed = await this.install(input.localAccountId, preview)
     await input.pushOperations()

@@ -95,7 +95,7 @@ import { createWorkerSnapshotTransfer } from './sync/sync-snapshot-publication-e
 import { SyncPagedSessionSnapshots } from './sync/sync-paged-session-snapshots'
 import { SyncSnapshotPageWriter } from './sync/sync-snapshot-page-writer'
 import { SyncPagedSnapshotCapture } from './sync/sync-paged-snapshot-capture'
-import { DesktopSnapshotInstallService } from './sync/desktop-snapshot-install-service'
+import { createSnapshotInstaller } from './sync/sync-snapshot-install-runtime'
 import { DesktopSyncRunHistory } from './sync/sync-run-history'
 import { DesktopSyncService } from './sync/desktop-sync-service'
 import { isAllowedRendererUrl, isTrustedIpcSender, resolveRuntimeOverrides } from './security/renderer-trust'
@@ -3102,19 +3102,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   const syncApplyCoordinator = new SyncApplyCoordinator(syncRuntimeRepository, syncStateRepository, syncBusinessApplier)
   const syncBlobState = new DesktopSyncBlobStateService(desktopDatabase.connection)
   const syncBlobTransfer = new DesktopSyncBlobTransferCoordinator(syncBlobState)
-  const syncSnapshotInstaller = new DesktopSnapshotInstallService(
-    desktopDatabase.connection,
-    syncRuntimeRepository,
-    syncStateRepository,
-    articleFilterRepository,
-    syncAiHistoryApplier,
-    syncBusinessApplier,
-    websiteRuleRepository,
-    jsonRuleRepository,
-    rssHubSettingsRepository,
-    websitePreferenceRepository,
-    { apply: syncApplyCoordinator }
-  )
+  const syncSnapshotInstaller = createSnapshotInstaller({
+    database: desktopDatabase.connection, runtime: syncRuntimeRepository, state: syncStateRepository,
+    articleFilters: articleFilterRepository, aiHistory: syncAiHistoryApplier, businessApplier: syncBusinessApplier,
+    websiteRules: websiteRuleRepository, jsonRules: jsonRuleRepository, rssHubSettings: rssHubSettingsRepository,
+    websiteParsePreferences: websitePreferenceRepository, apply: syncApplyCoordinator, library: libraryRepository
+  })
   const syncPagedSnapshotStore = new SyncPagedSnapshotStore(desktopDatabase.connection)
   const snapshotDatabasePath = desktopDatabase.connection.prepare('PRAGMA database_list').all().find(row => row.name === 'main')?.file
   if (typeof snapshotDatabasePath !== 'string' || !snapshotDatabasePath) throw new Error('SNAPSHOT_WORKER_REQUIRED: production database is not on disk')
