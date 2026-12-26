@@ -1,5 +1,6 @@
 import type { SyncAuthProtocolObject, SyncCoverage, SyncEndpointSession } from '../../shared/sync-protocol'
 import type { DesktopAuthLedgerService } from './sync-auth-ledger'
+import { canonicalAuthObjectContent } from './sync-auth-wire'
 import type { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { computeActiveGrant, type SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncStateRepository } from './sync-state-repository'
@@ -9,6 +10,32 @@ interface AuthSources {
   state: SyncStateRepository
   signer: DesktopSyncOperationSigner
   ledger: DesktopAuthLedgerService
+}
+
+/** 与正式账本保持相同判定顺序：先验证远端对象，再区分跨空间与同空间分叉。 */
+function requireSameAuthObject(space: string, local: SyncAuthProtocolObject, remote: SyncAuthProtocolObject): void {
+  const content = canonicalAuthObjectContent(remote)
+  if (remote.syncSpaceId !== space) throw new Error('AUTH_SPACE_MISMATCH')
+  if (content !== canonicalAuthObjectContent(local)) throw new Error('AUTH_COLLISION: divergent AUTH history')
+}
+
+/** GET 与 POST 都返回有序的整条历史。先核实公共段，不能把冲突当成需要补发的缺口。 */
+function remoteSuffix(space: string, local: SyncAuthProtocolObject[], remote: SyncAuthProtocolObject[]): SyncAuthProtocolObject[] {
+  if (!Array.isArray(remote)) throw new Error('AUTH_FAILED: invalid AUTH history')
+  const shared = Math.min(local.length, remote.length)
+  for (let index = 0; index < shared; index++) {
+    requireSameAuthObject(space, local[index]!, remote[index]!)
+  }
+  // 账本允许独立提交的批次乱序和重放；完整历史则不能靠排序、去重掩盖缺项。
+  for (let index = Math.max(shared, 1); index < remote.length; index++) {
+    const previous = remote[index - 1]!
+    const next = remote[index]!
+    if (next.authEpoch < previous.authEpoch ||
+      (next.authEpoch === previous.authEpoch && (next.authSequence ?? 0) <= (previous.authSequence ?? 0))) {
+      throw new Error('AUTH_SEQUENCE_GAP: expected ordered AUTH history')
+    }
+  }
+  return remote.slice(shared)
 }
 
 /** 空间的控制面：先验证再交换；每次接纳账本变化都重新确认 LAN 成员。 */
@@ -29,11 +56,20 @@ export class SessionAuth {
     this.requireActive()
     if (!session.getAuthLedger && !session.pushAuthObjects) return
     if (!session.getAuthLedger || !session.pushAuthObjects) throw new Error('Incomplete AUTH endpoint')
-    ledger.append(space, (await session.getAuthLedger()).objects, now)
+    const remote = await session.getAuthLedger()
+    // 空批次仍由正式账本刷新成员投影。撤销必须先落库，随后才可决定是否发送。
+    ledger.append(space, remoteSuffix(space, runtime.listAuthObjects(space), remote.objects), now)
     this.requireActive()
     const history = runtime.listAuthObjects(space)
     if (!history.length) throw new Error('AUTH_FAILED: confirmed Space root and device grant are required')
-    ledger.append(space, (await session.pushAuthObjects(history)).objects, now)
+    const pending = history.slice(remote.objects.length)
+    if (!pending.length) return
+
+    // 稳定证明与撤销不可拆批；完整回执必须覆盖本次提交，允许并发追加已签名的尾巴。
+    const receipt = await session.pushAuthObjects(pending)
+    const incoming = remoteSuffix(space, history, receipt.objects)
+    if (receipt.objects.length < history.length) throw new Error('AUTH_FAILED: incomplete AUTH commit receipt')
+    ledger.append(space, incoming, now)
     this.requireActive()
   }
 
