@@ -14,8 +14,6 @@ import type {
   SyncNetworkDiagnostics
 } from '../../shared/sync-control'
 import type { SyncAuthProtocolObject, SyncDiscoveredPeer } from '../../shared/sync-protocol'
-import { sha256Hex } from './sync-operation-canonicalizer'
-import { authObjectId, authSigningDigest, authSigningMaterial } from './sync-auth-wire'
 import { SyncHttpEndpointSession } from './sync-http-session'
 import { DesktopMdnsDiscoveryProvider, DesktopMdnsAdvertisementProvider } from './sync-discovery'
 import { SyncStateRepository, type SyncEndpointConfigRecord, type SyncTrustedDeviceRecord } from './sync-state-repository'
@@ -676,16 +674,8 @@ export class DesktopSyncService {
   async revokeTrustedDevice(deviceId: string): Promise<void> {
     const localAccountId = this.requirePhaseAAccount()
     const binding = this.runtime.findBinding(localAccountId)
-    const localDevice = this.runtime.findDeviceIdentity()
-    if (!binding || !localDevice) throw new Error('Sync Space or device identity is not initialized')
-
-    const head = this.runtime.listAuthObjects(binding.syncSpaceId).at(-1)
-    if (!head || head.ownerDeviceId !== localDevice.deviceId) {
-      throw new Error('Only the current OWNER device may revoke member authorization')
-    }
-
-    const revokeObject = this.signRevocation({ space: binding.syncSpaceId, owner: localDevice.deviceId, head }, deviceId)
-    this.authLedgerInstance.append(binding.syncSpaceId, [revokeObject])
+    if (!binding) throw new Error('Sync Space or device identity is not initialized')
+    const revokeObject = this.authLedgerInstance.revokeMember(binding.syncSpaceId, deviceId, this.inbound.signer)
 
     // 授权已持久化即中止传输，不因本地展示状态写入失败而继续发送。
     const endpointId = lanEndpointId(this.state, binding.syncSpaceId, deviceId)
@@ -703,41 +693,6 @@ export class DesktopSyncService {
     })
     const endpoint = this.state.findEndpoint(endpointId)
     if (endpoint) this.state.upsertEndpoint({ ...endpoint, enabled: false, updatedAt: Date.now() })
-  }
-
-  /** 固定撤销时刻的授权头与保留前缀，签名材料遵循 R10 MEMBER_REVOKE。 */
-  private signRevocation(input: { space: string; owner: string; head: SyncAuthProtocolObject }, deviceId: string): SyncAuthProtocolObject {
-    const { space, owner, head } = input
-    const payloadJson = '{}'
-    const payloadHash = sha256Hex(payloadJson)
-    const nextSequence = (head.authSequence ?? 0) + 1
-    const objectId = authObjectId(space, head.authEpoch, 'MEMBER_REVOKE', owner, payloadHash, nextSequence)
-
-    const unsignedRevoke: SyncAuthProtocolObject = {
-      protocolVersion: 1,
-      authObjectId: objectId,
-      syncSpaceId: space,
-      authEpoch: head.authEpoch,
-      authSequence: nextSequence,
-      objectType: 'MEMBER_REVOKE',
-      authorDeviceId: owner,
-      ownerDeviceId: head.ownerDeviceId,
-      targetDeviceId: deviceId,
-      previousEpochFinalAcceptedPrefixByActorLane: {},
-      revokeCutoffByActorLane: this.state.getCoverage(space).retained,
-      payloadJson,
-      payloadHash,
-      signingDigest: '',
-      authorSignature: ''
-    }
-
-    const signingDigest = authSigningDigest(unsignedRevoke)
-    const authorSignature = this.keys.signBase64(owner, authSigningMaterial(unsignedRevoke))
-    return {
-      ...unsignedRevoke,
-      signingDigest,
-      authorSignature
-    }
   }
 
   /**

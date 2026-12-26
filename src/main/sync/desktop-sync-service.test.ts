@@ -15,6 +15,10 @@ import { DesktopMdnsDiscoveryProvider } from './sync-discovery'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { makeAuth } from './server/server-auth-fixture'
+import { SyncServerHttp } from './server/sync-server-http'
+import { DesktopAuthLedgerService } from './sync-auth-ledger'
+import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
+import { operationEnvelopeFromRecord } from './sync-operation-wire'
 import { SyncMemoryHub } from './sync-memory-session'
 import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import { DesktopSyncService } from './desktop-sync-service'
@@ -51,9 +55,9 @@ function result(status: SyncSessionRunResult['status'] = 'COMPLETE'): SyncSessio
     remotePolicyByLane: {}, blobBytesReceived: 0, blobBytesSent: 0 }
 }
 
-/** 同一空间下两个云端点，避免借助定时等待推断并发。 */
-function fixture() {
-  vi.useFakeTimers()
+/** 队列测试用受控时钟，签名 HTTP 会话使用真实时间和连接生命周期。 */
+function fixture(realClock = false) {
+  if (!realClock) vi.useFakeTimers()
   const database = new DatabaseSync(':memory:')
   applyMigrations(database)
   const runtime = new SyncRuntimeRepository(database)
@@ -63,7 +67,8 @@ function fixture() {
   const keys = new DesktopSyncDeviceSigningKeyStore(secrets)
   const signer = new DesktopSyncOperationSigner(runtime, keys)
   const apply = new SyncApplyCoordinator(runtime, state)
-  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, new DesktopSyncRollbackWitnessStore(secrets, 'jobs'))
+  const witness = new DesktopSyncRollbackWitnessStore(secrets, 'jobs')
+  const coordinator = new DesktopSyncRuntimeCoordinator(runtime, identity, witness)
   coordinator.prepareSpace(1, 'space', 1)
   runtime.upsertBinding({ ...runtime.findBinding(1)!, lifecycleState: 'ACTIVE' })
   const sessions = new SyncSessionCoordinator({
@@ -82,8 +87,153 @@ function fixture() {
     service.configureEndpoint({ endpointId, displayName: endpointId, kind: 'SERVER', syncSpaceId: 'space',
       url: 'http://localhost/' + endpointId })
   }
-  return { database, service, sessions, state, runtime, signer, apply, keys, accounts }
+  return { database, service, sessions, state, runtime, signer, apply, keys, accounts, coordinator, witness }
 }
+
+/** 两台已配对的设备共享根和授权，两个云端初始都没有业务日志。 */
+function pairedClients(owner: ReturnType<typeof fixture>, member: ReturnType<typeof fixture>) {
+  const ownerDeviceId = owner.runtime.findDeviceIdentity()!.deviceId
+  const targetDeviceId = member.runtime.findDeviceIdentity()!.deviceId
+  const publicKeySpkiBase64 = member.keys.publicKeySpkiBase64(targetDeviceId)
+  const common = { syncSpaceId: 'space', authEpoch: 0, authorDeviceId: ownerDeviceId, ownerDeviceId }
+  const root = makeAuth(owner.keys, { ...common, objectType: 'SPACE_ROOT', payload: {} })
+  const grant = makeAuth(owner.keys, { ...common, objectType: 'MEMBER_GRANT', targetDeviceId, payload: { publicKeySpkiBase64 } })
+  for (const client of [owner, member]) {
+    client.state.registerPeer({ syncSpaceId: 'space', deviceId: ownerDeviceId, authEpoch: 0,
+      publicKeySpkiBase64: owner.keys.publicKeySpkiBase64(ownerDeviceId), status: 'ACTIVE', updatedAt: 1 })
+    new DesktopAuthLedgerService(client.runtime, client.state, client.apply).append('space', [root, grant])
+  }
+  owner.state.upsertTrustedDevice({ id: 'paired', syncSpaceId: 'space', deviceId: targetDeviceId,
+    staticPublicKey: publicKeySpkiBase64, fingerprint: 'fp', displayName: 'member',
+    platform: 'desktop', trustState: 'TRUSTED', pairedAt: 1, lastSeenAt: 1, authEpoch: 0 })
+  return { root, grant, targetDeviceId }
+}
+
+/** 由正式 Outbox 分配成员变更，使用真实设备序号和回退见证。 */
+function allocateMemberChange(member: ReturnType<typeof fixture>) {
+  const { runtime, coordinator, witness } = member
+  const context = coordinator.currentWritableContext(1)!
+  const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
+  runtime.transaction(() => allocator.allocate(context, 'ARTICLE_STATE', {
+    entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET', payloadJson: '{"field":"isStarred","value":true}'
+  }))
+  return context.actorIncarnationId
+}
+
+/** 成员变更只经第一个端点交给 OWNER。 */
+async function uploadMemberChange(member: ReturnType<typeof fixture>) {
+  const actor = allocateMemberChange(member)
+  const result = await member.service.run('a')
+  expect(result.pushedOperationIds).toHaveLength(1)
+  return { ARTICLE_STATE: { [actor]: 1 } }
+}
+
+// OWNER 真签名不能让非数字前缀绕过单调性比较、把后续日志错误标记为稳定。
+it('拒绝签名有效但前缀非法的检查点，保留原账本和收件箱授权', async () => {
+  const owner = fixture(true)
+  const member = fixture(true)
+  try {
+    pairedClients(owner, member)
+    const actor = allocateMemberChange(member)
+    allocateMemberChange(member)
+    new DesktopOperationBuilder(member.runtime).buildPending('space')
+    member.signer.signPending('space')
+    const [first, second] = member.runtime.listSignedOperations('space')
+    const { state, runtime, apply, signer } = owner
+    const ledger = new DesktopAuthLedgerService(runtime, state, apply)
+    const resolvePeerKey = state.findPeer.bind(state)
+    apply.ingest([operationEnvelopeFromRecord(first!)], { resolvePeerKey })
+    const proof = ledger.issueStabilityCheckpoint('space', signer)!
+    expect(JSON.parse(proof.payloadJson).acceptedPrefixByActorLane).toEqual({ ARTICLE_STATE: { [actor]: 1 } })
+    apply.ingest([operationEnvelopeFromRecord(second!)], { resolvePeerKey })
+    const invalid = signer.signAuth({
+      ...proof, authSequence: proof.authSequence! + 1,
+      payloadJson: JSON.stringify({ acceptedPrefixByActorLane: { ARTICLE_STATE: { [actor]: 'invalid' } } })
+    })
+    expect(() => ledger.append('space', [invalid])).toThrow(/Invalid Sync coverage prefix/)
+    expect(runtime.listAuthObjects('space').at(-1)).toEqual(proof)
+    expect(state.findInbox(second!.operationId)?.authorizationState).toBe('PROVISIONAL_AUTHORIZED')
+  } finally {
+    await Promise.all([owner.service.close(), member.service.close()])
+    owner.database.close()
+    member.database.close()
+  }
+})
+
+/** 强制撤销行写失败，验证在它之前追加的证明和收件箱稳定标志也会回滚。 */
+async function checkRevokeRollback(owner: ReturnType<typeof fixture>, target: string) {
+  const { database, runtime, service, state } = owner
+  const history = runtime.listAuthObjects('space')
+  const inbox = database.prepare('SELECT authorization_state, stabilized_by_auth_object_id FROM sync_inbox_operation')
+  const before = inbox.all()
+  database.exec(`CREATE TEMP TRIGGER fail_revoke BEFORE INSERT ON sync_auth_ledger
+    WHEN json_extract(NEW.auth_object_json,'$.objectType')='MEMBER_REVOKE'
+    BEGIN SELECT RAISE(ABORT, 'revoke failure'); END`)
+  await expect(service.revokeTrustedDevice(target)).rejects.toThrow('revoke failure')
+  expect(runtime.listAuthObjects('space')).toEqual(history)
+  expect(inbox.all()).toEqual(before)
+  expect(state.findPeer('space', target)?.status).toBe('ACTIVE')
+  expect(state.findTrustedDevice('space', target)?.trustState).toBe('TRUSTED')
+  database.exec('DROP TRIGGER fail_revoke')
+}
+
+/** 中继故障不能撤回已经生效的撤销，也不能凭稳定证明提前推进云端日志向量。 */
+async function interruptRelay(cloud: SyncServerHttp, owner: ReturnType<typeof fixture>, member: ReturnType<typeof fixture>) {
+  cloud.store.database.exec(`CREATE TEMP TRIGGER fail_relay BEFORE INSERT ON sync_server_operations
+    BEGIN SELECT RAISE(ABORT, 'relay failure'); END`)
+  await expect(owner.service.run('b')).rejects.toThrow(/Sync endpoint 500/)
+  expect(cloud.store.authLedger('space').objects.at(-1)?.objectType).toBe('MEMBER_REVOKE')
+  const { received, retained } = cloud.store.state('space').coverage
+  expect(received).toEqual({})
+  expect(retained).toEqual({})
+  await expect(member.service.run('b')).rejects.toThrow(/Sync endpoint 403/)
+  cloud.store.database.exec('DROP TRIGGER fail_relay')
+}
+
+// 已有稳定证明时直接复用；ACK 中断后从相同 retained 切点补签，再经正式会话验证。
+it.each([true, false])('离线撤销向缺日志的另一云端传播，撤销前已有检查点：%s', async checkpoint => {
+  const owner = fixture(true)
+  const member = fixture(true)
+  const source = new SyncServerHttp({ databasePath: ':memory:', port: 0 })
+  const cloud = new SyncServerHttp({ databasePath: ':memory:', port: 0 })
+  const servers = { a: source, b: cloud }
+  try {
+    const { root, grant, targetDeviceId } = pairedClients(owner, member)
+    for (const [endpointId, server] of Object.entries(servers)) {
+      const { port } = await server.listen()
+      server.store.initializeSpace(root)
+      server.store.appendAuthObjects('space', [grant])
+      for (const client of [owner, member]) client.service.configureEndpoint({
+        endpointId, displayName: endpointId, kind: 'SERVER', syncSpaceId: 'space', url: `http://127.0.0.1:${port}`
+      })
+    }
+    const cut = await uploadMemberChange(member)
+    if (checkpoint) await owner.service.run('a')
+    else {
+      // ACK 写失败发生在本地收件事务提交之后、签发稳定证明之前。
+      source.store.database.exec(`CREATE TEMP TRIGGER fail_ack BEFORE INSERT ON sync_server_peer_coverage
+        WHEN NEW.coverage_kind='received' BEGIN SELECT RAISE(ABORT, 'ack failure'); END`)
+      await expect(owner.service.run('a')).rejects.toThrow(/ack failure/)
+      await checkRevokeRollback(owner, targetDeviceId)
+    }
+    expect(owner.state.getCoverage('space').retained).toEqual(cut)
+    expect(owner.runtime.listAuthObjects('space').at(-1)?.objectType).toBe(checkpoint ? 'AUTH_STABILITY_CHECKPOINT' : 'MEMBER_GRANT')
+    await owner.service.revokeTrustedDevice(targetDeviceId)
+    const history = owner.runtime.listAuthObjects('space')
+    expect(history.map(entry => entry.objectType)).toEqual(['SPACE_ROOT', 'MEMBER_GRANT', 'AUTH_STABILITY_CHECKPOINT', 'MEMBER_REVOKE'])
+    expect(JSON.parse(history.at(-2)!.payloadJson).acceptedPrefixByActorLane).toEqual(cut)
+    expect(history.at(-1)?.revokeCutoffByActorLane).toEqual(cut)
+    if (!checkpoint) await interruptRelay(cloud, owner, member)
+    await owner.service.run('b')
+    expect(cloud.store.findMember('space', targetDeviceId)?.status).toBe('REVOKED')
+    expect(cloud.store.state('space').coverage.retained).toEqual(cut)
+    await expect(member.service.run('b')).rejects.toThrow(/Sync endpoint 403/)
+  } finally {
+    await Promise.all([owner.service.close(), member.service.close(), source.close(), cloud.close()])
+    owner.database.close()
+    member.database.close()
+  }
+})
 
 /** 真实空间根和旧端点，模拟远端已受理、响应仍在路上的初始化。 */
 function cloudFixture() {

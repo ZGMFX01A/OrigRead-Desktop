@@ -1,5 +1,8 @@
 import { lanEndpointId } from './sync-lan-endpoint'
-import type { SyncAuthProtocolObject, SyncCoverage } from '../../shared/sync-protocol'
+import {
+  coverageDominates, mergeSyncCoverage, normalizeSyncCoverage, SYNC_PROTOCOL_VERSION,
+  type SyncAuthProtocolObject, type SyncCoverage
+} from '../../shared/sync-protocol'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import {
   validateSyncAuthProtocolObject,
@@ -11,16 +14,29 @@ import {
 import { SyncRuntimeRepository, computeActiveGrant } from './sync-runtime-repository'
 import type { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { SyncStateRepository } from './sync-state-repository'
-import { mergeSyncCoverage } from '../../shared/sync-protocol'
 import type { DesktopSyncOperationSigner } from './sync-operation-signer'
 
+/** 授权历史按任期、任期内序号依次验证。 */
 const order = (a: SyncAuthProtocolObject, b: SyncAuthProtocolObject): number =>
   a.authEpoch - b.authEpoch || (a.authSequence ?? 0) - (b.authSequence ?? 0)
+
+/** 同任期变更必须紧接已验证的账本头，摘要、对象 ID 和签名统一由设备签名器生成。 */
+function signNext(head: SyncAuthProtocolObject, signer: DesktopSyncOperationSigner,
+  fields: Pick<SyncAuthProtocolObject, 'objectType' | 'targetDeviceId' | 'revokeCutoffByActorLane' | 'payloadJson'>) {
+  return signer.signAuth({
+    protocolVersion: SYNC_PROTOCOL_VERSION, authObjectId: 'pending', syncSpaceId: head.syncSpaceId,
+    authEpoch: head.authEpoch, authSequence: (head.authSequence ?? 0) + 1,
+    authorDeviceId: head.ownerDeviceId, ownerDeviceId: head.ownerDeviceId,
+    previousEpochFinalAcceptedPrefixByActorLane: {}, ...fields,
+    payloadHash: 'pending', signingDigest: 'pending', authorSignature: 'pending'
+  })
+}
 
 /** Persist only verified single-writer history. Pairing is a trust anchor, not a grant. */
 export class DesktopAuthLedgerService {
   constructor(private readonly runtime: SyncRuntimeRepository, private readonly state: SyncStateRepository, private readonly apply?: SyncApplyCoordinator) {}
 
+  /** 常规同步可确认本机签名日志；恢复证明还需绑定已接受的快照。 */
   issueStabilityCheckpoint(
     space: string,
     signer: DesktopSyncOperationSigner,
@@ -46,19 +62,40 @@ export class DesktopAuthLedgerService {
       )
       if (canonicalJson(JSON.stringify(accepted)) === canonicalJson(JSON.stringify(previous)) &&
         acceptedSnapshotBundleId == null) return null
-      const object = signer.signAuth({
-        protocolVersion: 1, authObjectId: 'pending', syncSpaceId: space, authEpoch: head.authEpoch,
-        authSequence: (head.authSequence ?? 0) + 1, objectType: 'AUTH_STABILITY_CHECKPOINT',
-        authorDeviceId: device.deviceId, ownerDeviceId: device.deviceId,
-        previousEpochFinalAcceptedPrefixByActorLane: {},
-        payloadJson: canonicalJson(JSON.stringify({
+      const object = signNext(head, signer, {
+        objectType: 'AUTH_STABILITY_CHECKPOINT',
+        payloadJson: JSON.stringify({
           acceptedPrefixByActorLane: accepted,
           ...(acceptedSnapshotBundleId ? { acceptedSnapshotBundleId } : {})
-        })),
-        payloadHash: 'pending', signingDigest: 'pending', authorSignature: 'pending'
+        })
       })
       this.append(space, [object], now)
       return object
+    })
+  }
+
+  /** 离线撤销和所需的稳定证明原子落账，缺日志的云端可在同一批 AUTH 内验证原切点。 */
+  revokeMember(space: string, targetDeviceId: string, signer: DesktopSyncOperationSigner): SyncAuthProtocolObject {
+    return this.runtime.writeTransaction(() => {
+      const device = this.runtime.findDeviceIdentity()
+      if (!device) throw new Error('Sync Space or device identity is not initialized')
+      const history = this.runtime.listAuthObjects(space)
+      const head = history.at(-1)
+      if (!head || head.ownerDeviceId !== device.deviceId) {
+        throw new Error('Only the current OWNER device may revoke member authorization')
+      }
+      // 收件事务可能先于 ACK 和常规检查点提交。这里只确认保留前缀，不扩展到其他签名日志。
+      const cutoff = this.state.getCoverage(space).retained
+      const previous = latestStabilityCoverage(history)
+      const proof = coverageDominates(previous, cutoff) ? null : signNext(head, signer, {
+        objectType: 'AUTH_STABILITY_CHECKPOINT',
+        payloadJson: JSON.stringify({ acceptedPrefixByActorLane: mergeSyncCoverage(previous, cutoff) })
+      })
+      const revoke = signNext(proof ?? head, signer, {
+        objectType: 'MEMBER_REVOKE', targetDeviceId, revokeCutoffByActorLane: cutoff, payloadJson: '{}'
+      })
+      this.append(space, proof ? [proof, revoke] : [revoke])
+      return revoke
     })
   }
 
@@ -154,16 +191,9 @@ export class DesktopAuthLedgerService {
             this.apply.applyRevocationRollback(space, object.targetDeviceId, object.revokeCutoffByActorLane, now)
           }
         }
-        if (object.objectType === 'AUTH_STABILITY_CHECKPOINT') {
-          const checkpointPayload = JSON.parse(object.payloadJson) as Record<string, unknown>
-          const accepted = checkpointPayload.acceptedPrefixByActorLane
-          if (!accepted || typeof accepted !== 'object' || Array.isArray(accepted)) {
-            throw new Error('AUTH_FAILED: checkpoint acceptedPrefixByActorLane is missing')
-          }
-          const previousStable = latestStabilityCoverage(history)
-          if (!coverageDominates(accepted as SyncCoverage, previousStable)) {
-            throw new Error('AUTH_FAILED: stability checkpoint cannot move backwards')
-          }
+        const accepted = object.objectType === 'AUTH_STABILITY_CHECKPOINT' ? checkpointCoverage(object) : null
+        if (accepted && !coverageDominates(accepted, latestStabilityCoverage(history))) {
+          throw new Error('AUTH_FAILED: stability checkpoint cannot move backwards')
         }
         this.runtime.upsertAuthObject(object, now)
         history.push(object)
@@ -188,18 +218,7 @@ export class DesktopAuthLedgerService {
             }
           }
         }
-        if (object.objectType === 'AUTH_STABILITY_CHECKPOINT') {
-          const payload = JSON.parse(object.payloadJson) as Record<string, unknown>
-          const accepted = payload.acceptedPrefixByActorLane
-          if (!accepted || typeof accepted !== 'object' || Array.isArray(accepted)) {
-            throw new Error('AUTH_FAILED: checkpoint acceptedPrefixByActorLane is missing')
-          }
-          this.state.promoteStableAuthorization(
-            space,
-            accepted as Record<string, Record<string, number>>,
-            object.authObjectId
-          )
-        }
+        if (accepted) this.state.promoteStableAuthorization(space, accepted, object.authObjectId)
       }
       for (const object of history) {
         const payload = JSON.parse(object.payloadJson) as Record<string, unknown>
@@ -215,20 +234,24 @@ export class DesktopAuthLedgerService {
   }
 }
 
-function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverage {
-  for (const object of [...history].reverse()) {
-    if (object.objectType !== 'AUTH_STABILITY_CHECKPOINT') continue
-    const payload = JSON.parse(object.payloadJson) as Record<string, unknown>
-    const accepted = payload.acceptedPrefixByActorLane
-    if (accepted && typeof accepted === 'object' && !Array.isArray(accepted)) return accepted as SyncCoverage
+/** 签名只证明来源。逐个校验通道、作者与非负安全整数前缀后，才可比较或推进稳定授权。 */
+function checkpointCoverage(proof: SyncAuthProtocolObject): SyncCoverage {
+  const payload = JSON.parse(proof.payloadJson) as Record<string, unknown>
+  if (payload?.acceptedPrefixByActorLane == null) {
+    throw new Error('AUTH_FAILED: checkpoint acceptedPrefixByActorLane is missing')
   }
-  return {}
+  try {
+    return normalizeSyncCoverage(payload.acceptedPrefixByActorLane)
+  } catch (cause) {
+    // 非法前缀必须中止整批授权，保留具体通道和作者的诊断信息。
+    throw new Error(`AUTH_FAILED: invalid checkpoint: ${cause}`, { cause })
+  }
 }
 
-function coverageDominates(left: SyncCoverage, right: SyncCoverage): boolean {
-  return Object.entries(right).every(([lane, actors]) =>
-    Object.entries(actors).every(([actor, prefix]) => (left[lane]?.[actor] ?? 0) >= prefix)
-  )
+/** 读取历史证明也使用同一规则，不因最新证明非法而退回更早的切点。 */
+function latestStabilityCoverage(history: SyncAuthProtocolObject[]): SyncCoverage {
+  const proof = [...history].reverse().find(entry => entry.objectType === 'AUTH_STABILITY_CHECKPOINT')
+  return proof ? checkpointCoverage(proof) : {}
 }
 
 function checkpointStableForDevice(
