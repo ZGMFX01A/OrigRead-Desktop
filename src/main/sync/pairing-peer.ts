@@ -70,9 +70,10 @@ export class PairingPeer {
     const { endpoint, peer, signal } = destination
     signal.throwIfAborted()
     const baseUrl = formatSyncUrl(endpoint.host, endpoint.port)
-    const client = await SyncLanPeerTlsClient.connect(
-      baseUrl, peer?.remoteStaticPublicKey, peer?.remoteDeviceId, CHALLENGE_MS, endpoint.localBindAddress
-    )
+    const client = await SyncLanPeerTlsClient.connect(baseUrl, {
+      expectedPublicKeySpkiBase64: peer?.remoteStaticPublicKey, expectedDeviceId: peer?.remoteDeviceId,
+      timeoutMs: CHALLENGE_MS, localAddress: endpoint.localBindAddress, signal
+    })
     try {
       signal.throwIfAborted()
       const response = await client.fetch(`${baseUrl}/v1/pairing/${action}`, {

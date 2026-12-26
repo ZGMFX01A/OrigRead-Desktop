@@ -3281,8 +3281,8 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   // 显式切换、添加、删除及添加失败回切都废弃握手和旧窗口状态。
   const pairing = desktopSyncService.getPairingCoordinator()
   syncAccounts.onCurrentChanged(() => pairing.invalidate())
-  pairing.onSessionsReset(() => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.syncPairingReset)
+  pairing.onSessionsReset(reason => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.syncPairingReset, reason)
   })
   desktopSyncService.getPairingCoordinator().onSessionUpdated((session) => {
     if (mainWindow && !mainWindow.isDestroyed()) {

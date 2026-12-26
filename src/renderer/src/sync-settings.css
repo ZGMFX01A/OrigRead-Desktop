@@ -1,11 +1,49 @@
 /* 与设置页共用主题色，避免系统原生输入框和按钮在深色模式下反白。 */
 .sync-settings-pane {
-  --color-text-secondary: var(--muted);
-  --color-surface: var(--surface, var(--background));
-  --color-border: var(--border);
-  --color-primary: var(--accent);
+  --sync-danger: #b3261e;
   color: var(--text);
+  font-size: calc(13px * var(--ui-font-scale, 1));
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  padding: 0 8px 32px;
 }
+[data-theme='dark'] .sync-settings-pane { --sync-danger: #ffaba6; }
+.sync-settings-pane .settings-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.sync-settings-pane .settings-section:first-of-type { margin-top: 0; }
+.sync-notices:not(:empty) + .settings-section:first-of-type { margin-top: 16px; }
+.sync-settings-pane h3 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 1.15em; font-weight: 600; }
+.sync-settings-pane p { margin: 0; }
+.sync-settings-pane dl { display: grid; grid-template-columns: min(32%, 134px) minmax(0, 1fr); gap: 8px; margin: 0; }
+.sync-settings-pane dd { margin: 0; }
+.sync-settings-pane dt, .sync-meta { color: var(--muted); }
+.sync-settings-pane ul { margin: 12px 0 0; padding-left: 20px; }
+.sync-card { background: var(--surface); border-radius: 10px; padding: 14px 16px; border: 1px solid var(--border); }
+.sync-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sync-grow { flex: 1; min-width: 0; }
+.sync-actions { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.sync-empty { text-align: center; padding: 20px; color: var(--muted); background: var(--surface-muted); border-radius: 8px; }
+.sync-notices { position: sticky; top: 0; z-index: 1; max-height: 36vh; overflow: auto; }
+.sync-notices:empty { display: none; }
+.sync-notice { display: flex; gap: 8px; align-items: center; padding: 10px 16px; border-radius: 8px; background: var(--accent-soft); }
+.sync-notice span { flex: 1; }
+.sync-notice button { cursor: pointer; background: none; border: none; color: inherit; padding: 4px; }
+.sync-notice-error { background: color-mix(in srgb, var(--sync-danger) 10%, var(--surface)); }
+.sync-pairing-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 50%); display: grid; place-items: center; z-index: 10001; }
+.sync-pairing-dialog {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  width: min(420px, 90vw);
+  max-height: 90vh;
+  overflow: auto;
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 24px;
+  box-shadow: 0 8px 32px rgb(0 0 0 / 20%);
+}
+.sync-pairing-dialog > svg, .sync-pairing-dialog h3 { justify-self: center; }
+.sync-sas { text-align: center; padding: 12px; font-size: 2em; letter-spacing: 4px; border-radius: 10px; background: var(--accent-soft); }
 .sync-settings-pane .input,
 .sync-settings-pane .button {
   box-sizing: border-box;
@@ -33,4 +71,4 @@
 .sync-settings-pane .button-primary { color: white; border-color: var(--accent); background: var(--accent); }
 .sync-settings-pane .button-primary:hover { background: var(--accent-strong); color: white; }
 .sync-settings-pane .button:disabled { cursor: default; opacity: .6; }
-.sync-settings-pane [role=alert] { overflow-wrap: anywhere; }
+.sync-settings-pane [role=alert], .sync-settings-pane .button-danger, .sync-error { color: var(--sync-danger); }

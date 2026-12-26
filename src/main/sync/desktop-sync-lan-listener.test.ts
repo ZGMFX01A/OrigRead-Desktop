@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { createPublicKey, randomUUID, verify as cryptoVerify, X509Certificate } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { syncRequestHeaders } from './sync-http-request'
+import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
+import { DesktopSyncBlobStateService } from './sync-blob-state'
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AccountRepository } from '../accounts/account-repository'
@@ -77,13 +80,28 @@ const createOwner = (deviceId: string, spaceId: string, databasePath: string) =>
     runtime, state, keys, authLedger, signer, accountId: () => accounts.currentId(), listenerPort: () => listener.tlsPort
   })
   const apply = new SyncApplyCoordinator(runtime, state)
-  const listener = new DesktopSyncLanListener(runtime, state, keys, { ledger: authLedger, signer }, apply, pairing, undefined, { port: 0, host: '127.0.0.1' })
+  const localBlobStore = databasePath === ':memory:' ? undefined : new DesktopSyncLocalBlobStore(databasePath + '.blobs')
+  const listener = new DesktopSyncLanListener({
+    runtime, state, keys, ledger: authLedger, signer, apply, pairing, localBlobStore, localAccountId: () => accounts.currentId()
+  }, { port: 0, host: '127.0.0.1' })
   accounts.onCurrentChanged(() => pairing.invalidate())
-  return { accounts, runtimeCoordinator, database, runtime, state, keys, pairing, listener, signer, authLedger, witness }
+  return { accounts, runtimeCoordinator, database, runtime, state, keys, pairing, listener, signer, authLedger, witness, localBlobStore }
 }
 
 type PairingDevice = ReturnType<typeof createOwner>
 type Pair = { initiator: PairingDevice; owner: PairingDevice }
+
+/** 同一份真实字节分别用于本机正式清单、另一空间的网络预约和分块上传。 */
+function articleUpload(text: string) {
+  const bytes = Buffer.from(text)
+  const hash = sha256Hex(text)
+  const manifest = { hash, totalBytes: bytes.length, mediaType: 'text/plain', durability: 'SYNC_DURABLE' as const, referenceCount: 0 }
+  const references = [{
+    hash, replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: 'article-a',
+    ownerEntityGeneration: 0, referenceKind: 'full_content'
+  }]
+  return { bytes, hash, manifest, reservation: { manifest, references } }
+}
 
 /** 监听、后台轮询和数据库资源按归属释放；重开检查在原数据库关闭后执行。 */
 async function withDevices(action: (pair: Pair) => Promise<void>, afterClose?: (path: string) => void): Promise<void> {
@@ -527,8 +545,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     })
     const tlsClient = await SyncLanPeerTlsClient.connect(
       `https://127.0.0.1:${owner.listener.tlsPort}`,
-      owner.keys.publicKeySpkiBase64('desktop-owner'),
-      'desktop-owner'
+      { expectedPublicKeySpkiBase64: owner.keys.publicKeySpkiBase64('desktop-owner'), expectedDeviceId: 'desktop-owner' }
     )
     try {
       const duplicateCancel = await tlsClient.fetch(`https://127.0.0.1:${owner.listener.tlsPort}/v1/pairing/cancel`, {
@@ -659,200 +676,38 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
     expect(state.listTrustedDevices('space-1')).toHaveLength(0)
   })
 
-  it('DesktopSyncLanListener serves business routes over pinned TLS and rejects cleartext', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const secretStore = new MemorySecretStore()
-    const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing: DesktopPairingCoordinator = createDesktopPairing({
-      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
-      accountId: () => 1, listenerPort: () => listener.tlsPort
-    })
-    runtime.replaceDeviceIdentity({
-      deviceId: 'desk-listener-test',
-      witnessId: 'witness-listener-test',
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    })
-
-    const listener = new DesktopSyncLanListener(
-      runtime,
-      state,
-      keys,
-      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
-      {} as any,
-      pairing,
-      undefined,
-      { port: 0, host: '127.0.0.1' }
-    )
-
-    const { port } = await listener.listen()
-    expect(port).toBeGreaterThan(0)
-
-    try {
+  it('DesktopSyncLanListener serves business routes over pinned TLS and rejects cleartext', () =>
+    withDevices(async ({ owner }) => {
+      const { listener, keys } = owner
+      expect(listener.bootstrapPort).toBeGreaterThan(0)
       const secureBase = `https://127.0.0.1:${listener.tlsPort}`
-      const tlsPeer = await SyncLanPeerTlsClient.connect(
-        secureBase,
-        keys.publicKeySpkiBase64('desk-listener-test'),
-        'desk-listener-test'
-      )
+      const tlsPeer = await SyncLanPeerTlsClient.connect(secureBase, {
+        expectedPublicKeySpkiBase64: keys.publicKeySpkiBase64('desktop-owner'), expectedDeviceId: 'desktop-owner'
+      })
       try {
-        const res = await tlsPeer.fetch(`${secureBase}/healthz`)
+        const res = await tlsPeer.fetch('/healthz')
         expect(res.status).toBe(200)
-        const data = await res.json()
-        expect(data).toMatchObject({ ok: true, protocol: 'origread-sync-v1' })
-
-        const pairStatusRes = await tlsPeer.fetch(`${secureBase}/v1/pairing/status?sessionId=non-existent`)
-        expect(pairStatusRes.status).toBe(404)
-        const pairData = await pairStatusRes.json()
-        expect(pairData).toMatchObject({ error: 'NOT_FOUND' })
+        expect(await res.json()).toEqual({ ok: true, protocol: 'origread-sync-v1' })
+        const status = await tlsPeer.fetch('/v1/pairing/status?sessionId=non-existent')
+        expect(status.status).toBe(404)
+        expect(await status.json()).toMatchObject({ error: 'NOT_FOUND' })
       } finally {
         tlsPeer.close()
       }
+      const cleartext = await fetch(`http://127.0.0.1:${listener.bootstrapPort}/healthz`)
+      expect(cleartext.status).toBe(426)
+    }))
 
-      const cleartextRes = await fetch(`http://127.0.0.1:${port}/healthz`)
-      expect(cleartextRes.status).toBe(426)
-    } finally {
-      await listener.close()
-    }
-  })
+  it('DesktopSyncLanListener capabilities declares CORE_META, AUTH, LIBRARY (B14)', () =>
+    withDevices(async ({ owner }) => {
+      expect(owner.listener.capabilities.supportedReplicationLanes).toEqual([
+        'CORE_META', 'AUTH', 'LIBRARY', 'ARTICLE_STATE', 'CONFIG', 'AI_HISTORY'
+      ])
+    }))
 
-  it('DesktopSyncLanListener formats null response body as "null" to prevent EOFException (B20)', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const secretStore = new MemorySecretStore()
-    const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing: DesktopPairingCoordinator = createDesktopPairing({
-      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
-      accountId: () => 1, listenerPort: () => listener.tlsPort
-    })
-    runtime.replaceDeviceIdentity({
-      deviceId: 'desk-null-test',
-      witnessId: 'witness-null-test',
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    })
-
-    const listener = new DesktopSyncLanListener(
-      runtime,
-      state,
-      keys,
-      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
-      {} as any,
-      pairing,
-      undefined,
-      { port: 0, host: '127.0.0.1' }
-    )
-
-    const { port } = await listener.listen()
-    try {
-      // 访问不存在的 blob status 时，listener 返回 200 且 body 为 null，应输出 "null" 字符串
-      // 为通过鉴权拦截，直接测试内部 sendJson 行为或已暴露的公开 endpoint
-      const secureBase = `https://127.0.0.1:${listener.tlsPort}`
-      const tlsPeer = await SyncLanPeerTlsClient.connect(
-        secureBase,
-        keys.publicKeySpkiBase64('desk-null-test'),
-        'desk-null-test'
-      )
-      try {
-        const res = await tlsPeer.fetch(`${secureBase}/v1/pairing/status?sessionId=missing`)
-        expect(res.status).toBe(404)
-      } finally {
-        tlsPeer.close()
-      }
-    } finally {
-      await listener.close()
-    }
-  })
-
-  it('DesktopSyncLanListener capabilities declares CORE_META, AUTH, LIBRARY (B14)', () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const secretStore = new MemorySecretStore()
-    const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing: DesktopPairingCoordinator = createDesktopPairing({
-      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
-      accountId: () => 1, listenerPort: () => listener.tlsPort
-    })
-
-    const listener = new DesktopSyncLanListener(
-      runtime,
-      state,
-      keys,
-      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
-      {} as any,
-      pairing,
-      undefined,
-      { port: 0, host: '127.0.0.1' }
-    )
-
-    const caps = (listener as any).capabilities
-    expect(caps.supportedReplicationLanes).toContain('CORE_META')
-    expect(caps.supportedReplicationLanes).toContain('AUTH')
-    expect(caps.supportedReplicationLanes).toContain('LIBRARY')
-    expect(caps.supportedReplicationLanes).toContain('ARTICLE_STATE')
-    expect(caps.supportedReplicationLanes).toContain('CONFIG')
-    expect(caps.supportedReplicationLanes).toContain('AI_HISTORY')
-  })
-
-  it('healthz exposes liveness only and identity is returned only by a signed POST challenge', async () => {
-    const database = new DesktopDatabase(':memory:')
-    const runtime = new SyncRuntimeRepository(database.connection)
-    const state = new SyncStateRepository(database.connection)
-    const secretStore = new MemorySecretStore()
-    const keys = new DesktopSyncDeviceSigningKeyStore(secretStore)
-    const authLedger = new DesktopAuthLedgerService(runtime, state)
-    const pairing: DesktopPairingCoordinator = createDesktopPairing({
-      runtime, state, keys, authLedger, signer: new DesktopSyncOperationSigner(runtime, keys),
-      accountId: () => 1, listenerPort: () => listener.tlsPort
-    })
-
-    // 初始化设备身份
-    runtime.replaceDeviceIdentity({
-      deviceId: 'desk-test-dev-1',
-      witnessId: 'witness-1',
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    })
-
-    const listener = new DesktopSyncLanListener(
-      runtime,
-      state,
-      keys,
-      { ledger: authLedger, signer: new DesktopSyncOperationSigner(runtime, keys) },
-      {} as any,
-      pairing,
-      undefined,
-      { port: 0, host: '127.0.0.1' }
-    )
-
-    const { port } = await listener.listen()
-    try {
-      const secureBase = `https://127.0.0.1:${listener.tlsPort}`
-      const tlsPeer = await SyncLanPeerTlsClient.connect(
-        secureBase,
-        keys.publicKeySpkiBase64('desk-test-dev-1'),
-        'desk-test-dev-1'
-      )
-      try {
-        const res = await tlsPeer.fetch(`${secureBase}/healthz`)
-        expect(res.status).toBe(200)
-        const data = (await res.json()) as { deviceId?: string; ok?: boolean }
-        expect(data.deviceId).toBeUndefined()
-        expect(data.ok).toBe(true)
-      } finally {
-        tlsPeer.close()
-      }
-
-      const cleartextHealth = await fetch(`http://127.0.0.1:${port}/healthz`)
-      expect(cleartextHealth.status).toBe(426)
-
+  it('healthz exposes liveness only and identity is returned only by a signed POST challenge', () =>
+    withDevices(async ({ owner: { listener, keys } }) => {
+      const port = listener.bootstrapPort
       const nonce = randomUUID()
       const getChallenge = await fetch(`http://127.0.0.1:${port}/v1/auth/challenge?nonce=${nonce}`)
       expect(getChallenge.status).toBe(426)
@@ -871,10 +726,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
         publicKeySpkiBase64: string
         tlsCertificateDerBase64: string
       }
-      expect(challenge.deviceId).toBe('desk-test-dev-1')
+      expect(challenge.deviceId).toBe('desktop-owner')
       expect(challenge.nonce).toBe(nonce)
       expect(Math.abs(Date.now() - challenge.timestamp)).toBeLessThanOrEqual(120_000)
-      expect(challenge.publicKeySpkiBase64).toBe(keys.publicKeySpkiBase64('desk-test-dev-1'))
+      expect(challenge.publicKeySpkiBase64).toBe(keys.publicKeySpkiBase64('desktop-owner'))
       const certificate = new X509Certificate(Buffer.from(challenge.tlsCertificateDerBase64, 'base64'))
       expect(certificate.verify(certificate.publicKey)).toBe(true)
       expect(certificate.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')).toBe(challenge.publicKeySpkiBase64)
@@ -885,8 +740,142 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       })
       const material = `CHALLENGE_RESPONSE:${challenge.deviceId}:${challenge.nonce}:${challenge.timestamp}`
       expect(cryptoVerify('sha256', Buffer.from(material, 'utf8'), publicKey, Buffer.from(challenge.signature, 'base64'))).toBe(true)
-    } finally {
-      await listener.close()
-    }
-  })
+    }))
+
+  it('签名绑定原始查询次序，错误签名不占用 nonce，重放与非分页快照均被拒绝', () =>
+    withDevices(async pair => {
+      await pairTwoDevices(pair)
+      const { initiator, owner } = pair
+      const baseUrl = `https://127.0.0.1:${initiator.listener.tlsPort}`
+      const tls = await SyncLanPeerTlsClient.connect(baseUrl, {
+        expectedPublicKeySpkiBase64: initiator.keys.publicKeySpkiBase64('desktop-joining')
+      })
+      const deviceId = 'desktop-owner'
+      const options = { baseUrl, deviceId, syncSpaceId: 'space-target', signer: (s: string) => owner.keys.signBase64(deviceId, s) }
+      try {
+        const path = '/v1/spaces/space-target/state?x=a%3Ab&y=2'
+        const headers = syncRequestHeaders(options, { path, init: {} })
+        const invalid = await tls.fetch('/v1/spaces/space-target/state?y=2&x=a%3Ab', { headers })
+        expect(await invalid.text()).toContain('INVALID_SIGNATURE')
+        const valid = await tls.fetch(path, { headers })
+        expect(valid.status).toBe(200)
+        expect(valid.headers.get('x-sync-signature')).toBeTruthy()
+        await valid.text()
+        expect(await (await tls.fetch(path, { headers })).text()).toContain('REPLAY_DETECTED')
+        const legacy = '/v1/spaces/space-target/snapshots/latest/stream'
+        const rejected = await tls.fetch(legacy, { headers: syncRequestHeaders(options, { path: legacy, init: {} }) })
+        expect(rejected.status).toBe(409)
+        expect(await rejected.json()).toMatchObject({ error: 'SNAPSHOT_INCOMPATIBLE' })
+      } finally {
+        tls.close()
+      }
+    }))
+
+  it('同一空间的设备各自上报单调前缀，未应用的接收进度不会进入 applied', () =>
+    withDevices(pair => withRelay(pair, async ({ sender, reader }) => {
+      await sender.acknowledgeReceived({ LIBRARY: { author: 8 } })
+      await sender.acknowledgeReceived({ LIBRARY: { author: 5 } })
+      await sender.reportAppliedCoverage({ LIBRARY: { author: 3 } })
+      await reader.reportRetainedCoverage({ LIBRARY: { author: 2 } })
+      await expect(sender.acknowledgeReceived({ LIBRARY: { author: -1 } })).rejects.toThrow('INVALID_COVERAGE')
+      const reports = pair.initiator.database.connection.prepare(`SELECT peer_device_id, received_json, applied_json, retained_json
+        FROM sync_peer_coverage_report WHERE sync_space_id=? ORDER BY peer_device_id`).all('space-target')
+      expect(reports).toEqual([
+        { peer_device_id: 'desktop-owner', received_json: '{"LIBRARY":{"author":8}}',
+          applied_json: '{"LIBRARY":{"author":3}}', retained_json: '{}' },
+        { peer_device_id: 'desktop-reader', received_json: '{}',
+          applied_json: '{}', retained_json: '{"LIBRARY":{"author":2}}' }
+      ])
+    })))
+
+  it('另一空间的预约过期不删除正式引用、持久保管的附件或其他有效预约', () =>
+    withDevices(pair => withRelay(pair, async ({ sender }) => {
+      const store = pair.initiator.localBlobStore!
+      const state = new DesktopSyncBlobStateService(pair.initiator.database.connection)
+      const referenced = articleUpload('空间 A 的正式附件')
+      const held = articleUpload('最后一份持久副本')
+      const staged = articleUpload('仅暂存，尚未进入业务')
+      const active = articleUpload('仍在上传')
+      state.registerManifest({ ...referenced.manifest, durability: 'CACHE' })
+      state.addReference('space-local', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', referenced.hash)
+      state.registerManifest(held.manifest)
+      state.registerManifest(active.manifest)
+      state.addReference('space-local', 'ARTICLE_STATE', 'article', 'article-b', 0, 'full_content', active.hash)
+      const expired = [referenced, held, staged]
+      for (const value of expired) {
+        store.putVerified(value.hash, value.bytes)
+        await sender.reserveBlobUpload(value.reservation)
+      }
+      await sender.reserveBlobUpload(active.reservation)
+      for (const value of expired) {
+        const path = join(store.getRoot(), value.hash + '.stage')
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), createdAt: 1 }))
+      }
+      // 下一次预约执行真实的全目录配额扫描。
+      await sender.reserveBlobUpload(articleUpload('触发清理').reservation)
+      expect(store.readVerified(referenced.hash)).toEqual(new Uint8Array(referenced.bytes))
+      expect(store.readVerified(held.hash)).toEqual(new Uint8Array(held.bytes))
+      expect(store.readVerified(staged.hash)).toBeNull()
+      expect(await sender.getBlobStatus(active.hash)).toBeNull()
+      for (const value of expired) {
+        expect(existsSync(join(store.getRoot(), value.hash + '.stage'))).toBe(false)
+        expect(existsSync(join(store.getRoot(), value.hash + '.reservation'))).toBe(false)
+      }
+    })))
+
+  it('正式引用丢失旧分块元数据时按授权清单报告 4/10，拒绝更改总长后仍可继续写入', () =>
+    withDevices(pair => withRelay(pair, async ({ sender }) => {
+      const { hash, manifest, bytes } = articleUpload('0123456789')
+      const state = new DesktopSyncBlobStateService(pair.initiator.database.connection)
+      state.registerManifest(manifest)
+      state.addReference('space-target', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', hash)
+      const offset = 4
+      const chunk = { hash, totalBytes: bytes.length, offset: 0, bytes: bytes.subarray(0, offset), isFinal: false }
+      await sender.pushBlob(chunk)
+      const root = pair.initiator.localBlobStore!.getRoot()
+      const meta = join(root, hash + '.meta')
+      rmSync(meta)
+      expect(await sender.getBlobStatus(hash)).toMatchObject({ totalBytes: bytes.length, receivedBytes: offset, complete: false })
+      const last = { ...chunk, offset, bytes: bytes.subarray(offset), isFinal: true }
+      await expect(sender.pushBlob({ ...last, totalBytes: bytes.length + 1 })).rejects.toThrow('BLOB_STAGE_CONFLICT')
+      expect(readFileSync(join(root, hash + '.part'))).toEqual(chunk.bytes)
+      writeFileSync(meta, JSON.stringify({ hash, totalBytes: offset }))
+      await expect(sender.getBlobStatus(hash)).rejects.toThrow('BLOB_STAGE_CORRUPTED')
+      rmSync(meta)
+      expect(await sender.pushBlob(last)).toMatchObject({ hash, totalBytes: bytes.length, durable: true })
+    })))
+
+  it('无 Blob 时返回 JSON null；已预约分块区分历史缺少元数据与损坏，恢复后校验整件并持久确认', () =>
+    withDevices(pair => withRelay(pair, async ({ sender, reader }) => {
+      const { bytes, hash, manifest, reservation } = articleUpload('LAN 分块恢复')
+      await sender.reserveBlobUpload(reservation)
+      expect(await sender.getBlobStatus(hash)).toBeNull()
+      await expect(reader.getBlobStatus(hash)).rejects.toThrow('AUTH_FORBIDDEN')
+      const offset = 4
+      const chunk = { hash, totalBytes: bytes.length, offset: 0, bytes: bytes.subarray(0, offset), isFinal: false }
+      expect(await sender.pushBlob(chunk)).toBeNull()
+      const root = pair.initiator.localBlobStore!.getRoot()
+      const meta = join(root, hash + '.meta')
+      const prefix = { totalBytes: bytes.length, receivedBytes: offset, complete: false }
+      expect(await sender.getBlobStatus(hash)).toMatchObject(prefix)
+      const last = { ...chunk, offset, bytes: bytes.subarray(offset), isFinal: true }
+      for (const invalid of ['{', '{}', '{"totalBytes":"14"}', '{"totalBytes":2}', '{"totalBytes":12345}']) {
+        writeFileSync(meta, invalid)
+        await expect(sender.getBlobStatus(hash)).rejects.toThrow('409: {"error":"BLOB_STAGE_CORRUPTED"')
+        await expect(sender.pushBlob(last)).rejects.toThrow('BLOB_STAGE_CORRUPTED')
+        expect(readFileSync(join(root, hash + '.part'))).toEqual(chunk.bytes)
+      }
+      rmSync(meta)
+      expect(await sender.getBlobStatus(hash)).toMatchObject(prefix)
+      expect(await sender.pushBlob(last)).toMatchObject({ hash, totalBytes: bytes.length, durable: true })
+      expect(await sender.getBlobStatus(hash)).toMatchObject({ complete: true, receivedPrefixSha256: hash })
+      await expect(reader.fetchBlob(hash)).rejects.toThrow('AUTH_FORBIDDEN')
+      const state = new DesktopSyncBlobStateService(pair.initiator.database.connection)
+      state.registerManifest(manifest)
+      state.addReference('space-target', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', hash)
+      const range = await reader.fetchBlob(hash, { offset })
+      expect(Buffer.from(range.bytes)).toEqual(last.bytes)
+      new SyncLocalLanePolicy(pair.initiator.database.connection).set('space-target', 'ARTICLE_STATE', 'PAUSED')
+      await expect(reader.fetchBlob(hash, { offset })).rejects.toThrow('AUTH_FORBIDDEN')
+    })))
 })

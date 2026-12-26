@@ -7,6 +7,8 @@ import type {
   SyncDesktopRunResult,
   SyncDesktopStatus,
   SyncDiscoverySnapshot,
+  SyncManualResult,
+  SyncPeerCandidate,
   SyncEndpointConfig,
   SyncEndpointInput,
   SyncPeerRegistration,
@@ -357,18 +359,20 @@ export class DesktopSyncService {
     const { signal } = probe
     const discovered = await new DesktopMdnsDiscoveryProvider().discover(timeoutMs)
     signal.throwIfAborted()
-    const peers = discovered.peers.filter(peer => peer.deviceId !== this.activeDiscoveryId)
+    const candidates = discovered.peers.filter(peer => peer.deviceId !== this.activeDiscoveryId)
     const binding = this.runtime.findBinding(this.localAccountId())
-    if (!binding) return { ...discovered, peers }
+    if (!binding) return { ...discovered, peers: candidates }
+    const peers: SyncPeerCandidate[] = []
     let diagnostic = discovered.diagnostic
     // 逐个挑战长期公钥，匿名广播只提供候选地址，不能直接更新已信任设备。
-    for (const peer of peers) {
+    for (const peer of candidates) {
       signal.throwIfAborted()
       try {
-        await this.refreshPeer(peer, binding.syncSpaceId, probe)
+        peers.push(await this.refreshPeer(peer, binding.syncSpaceId, probe))
       } catch (error) {
         // 取消停止整轮；已删除的目标不再参与发现，普通故障保留首条诊断。
         signal.throwIfAborted()
+        peers.push(peer)
         if (error instanceof EndpointProbeRemovedError) continue
         const message = error instanceof Error ? error.message : String(error)
         diagnostic ??= { code: 'TLS_PEER_UNAVAILABLE', message, retryable: true, at: Date.now() }
@@ -378,30 +382,33 @@ export class DesktopSyncService {
   }
 
   /** 握手后用最新信任状态核验身份，避免等待网络期间撤销的设备更新地址。 */
-  private async refreshPeer(peer: SyncDiscoveredPeer, space: string, probe: EndpointProbe): Promise<void> {
+  private async refreshPeer(peer: SyncDiscoveredPeer, space: string, probe: EndpointProbe): Promise<SyncPeerCandidate> {
     if (peer.protocol !== 'https') throw new Error('Discovered peer does not advertise the required TLS transport; update the peer app before pairing')
     if (peer.port < 1 || peer.port > MAX_BOOTSTRAP_PORT) throw new Error('Discovered LAN bootstrap port cannot be paired with a TLS port')
     const url = formatSyncUrl(peer.host, peer.port + 1)
     const matched = await this.probePeer({ url, localBindAddress: peer.localBindAddress, manual: false }, space, probe)
     probe.signal.throwIfAborted()
-    if (!matched) return
-    probe.requireCurrent(lanEndpointId(this.state, space, matched.deviceId))
+    if (!matched) return peer
     // 地址选择与落库同一写事务，不能覆盖并行建立的其他空间端点。
-    this.runtime.writeTransaction(() => this.updatePeerAddress(matched, peer, url))
+    const endpointId = this.runtime.writeTransaction(() => this.updatePeerAddress(matched, peer, { url, probe }))
+    return { ...peer, verified: { deviceId: matched.deviceId, endpointId } }
   }
 
   /** 仅在地址或绑定实际变化时写入，保留用户禁用设置。 */
-  private updatePeerAddress(matched: SyncTrustedDeviceRecord, peer: SyncDiscoveredPeer, url: string): void {
+  private updatePeerAddress(matched: SyncTrustedDeviceRecord, peer: SyncDiscoveredPeer,
+    { url, probe }: { url: string; probe: EndpointProbe }): string {
     const space = matched.syncSpaceId
     const endpointId = lanEndpointId(this.state, space, matched.deviceId)
+    probe.requireCurrent(endpointId)
     const existing = this.state.findEndpoint(endpointId)
     const localBindAddress = peer.localBindAddress ?? null
-    if (existing?.url === url && existing.localBindAddress === localBindAddress && existing.syncSpaceId === space) return
+    if (existing?.url === url && existing.localBindAddress === localBindAddress && existing.syncSpaceId === space) return endpointId
     this.state.upsertEndpoint({
       endpointId, syncSpaceId: space, kind: 'LAN', url, displayName: peer.displayName,
       enabled: existing?.enabled ?? true, localBindAddress, lastError: null,
       createdAt: existing?.createdAt ?? Date.now(), updatedAt: Date.now()
     })
+    return endpointId
   }
 
   /** 手动连接和自动发现都须通过 TLS 挑战与健康探测，未知设备只允许走后续配对。 */
@@ -409,7 +416,9 @@ export class DesktopSyncService {
     probe: EndpointProbe): Promise<SyncTrustedDeviceRecord | null> {
     const { signal } = probe
     const timeout = input.manual ? MANUAL_PROBE_MS : DISCOVERY_MS
-    const tls = await SyncLanPeerTlsClient.connect(input.url, undefined, undefined, timeout, input.localBindAddress)
+    const tls = await SyncLanPeerTlsClient.connect(input.url, {
+      timeoutMs: timeout, localAddress: input.localBindAddress, signal
+    })
     try {
       signal.throwIfAborted()
       // 设备真实身份首次可见，避免删除后再向旧目标发送健康请求。
@@ -493,6 +502,21 @@ export class DesktopSyncService {
     return result
   }
 
+  /** 被动接收和快照提交复用本机服务；事务提交后仅刷新实际发生变更的账户。 */
+  private createLanListener(): DesktopSyncLanListener {
+    return new DesktopSyncLanListener({
+      runtime: this.runtime, state: this.state, keys: this.keys,
+      ledger: this.authLedgerInstance, signer: this.inbound.signer, apply: this.inbound.apply,
+      pairing: this.pairingCoordinatorInstance, localBlobStore: this.localBlobStore,
+      genesis: this.genesis, snapshotInstaller: this.snapshotInstaller, localAccountId: this.localAccountId
+    }, {
+      port: 0, host: '::', onBusinessDataChanged: (space) => {
+        const binding = this.runtime.findBindingBySpace(space)
+        if (binding) this.businessDataChangedListener?.(binding.localAccountId)
+      }
+    })
+  }
+
   private async startLanRuntime(): Promise<{ enabled: boolean; port: number | null }> {
     if (!this.desiredLanEnabled || this.lanListenerInstance) {
       return { enabled: this.activeLanPort !== null, port: this.activeLanPort }
@@ -508,22 +532,7 @@ export class DesktopSyncService {
       return { enabled: false, port: null }
     }
 
-    const listener = new DesktopSyncLanListener(
-      this.runtime,
-      this.state,
-      this.keys,
-      { ledger: this.authLedgerInstance, signer: this.inbound.signer },
-      this.inbound.apply,
-      this.pairingCoordinatorInstance,
-      this.localBlobStore,
-      { port: 0, host: '::', onBusinessDataChanged: (space) => {
-        const binding = this.runtime.findBindingBySpace(space)
-        if (binding) this.businessDataChangedListener?.(binding.localAccountId)
-      } },
-      this.genesis,
-      this.snapshotInstaller,
-      this.localAccountId
-    )
+    const listener = this.createLanListener()
     const { port } = await listener.listen()
     this.lanListenerInstance = listener
     this.activeLanPort = port
@@ -653,6 +662,7 @@ export class DesktopSyncService {
     const devices = this.state.listTrustedDevices(binding.syncSpaceId)
     const history = this.runtime.listAuthObjects(binding.syncSpaceId)
     const ownerId = history.at(-1)?.ownerDeviceId
+    const localOwner = !!ownerId && ownerId === this.runtime.findDeviceIdentity()?.deviceId
 
     return devices.map((dev) => ({
       id: dev.id,
@@ -666,7 +676,8 @@ export class DesktopSyncService {
       pairedAt: dev.pairedAt,
       lastSeenAt: dev.lastSeenAt,
       authEpoch: dev.authEpoch,
-      isOwner: dev.deviceId === ownerId
+      isOwner: dev.deviceId === ownerId,
+      canRevoke: localOwner && dev.deviceId !== ownerId && dev.trustState === 'TRUSTED'
     }))
   }
 
@@ -702,12 +713,12 @@ export class DesktopSyncService {
    * 3. 若为新设备，自动触发配对与 SAS 握手 (B22)
    * 4. 若为已受信任设备，更新 endpoint 并执行增量同步
    */
-  async connectManual(urlOrHost: string): Promise<SyncDesktopRunResult> {
+  async connectManual(urlOrHost: string): Promise<SyncManualResult> {
     return this.lifetime.probe({ lan: true }, probe => this.probeManual(urlOrHost, probe))
   }
 
   /** 手动探测属于当前 LAN 代次，停用期间不能再发起配对或启动同步。 */
-  private async probeManual(urlOrHost: string, probe: EndpointProbe): Promise<SyncDesktopRunResult> {
+  private async probeManual(urlOrHost: string, probe: EndpointProbe): Promise<SyncManualResult> {
     const { signal } = probe
     this.requirePhaseAAccount()
     const { parsed, targetPort } = parseManualHost(urlOrHost)
@@ -734,7 +745,8 @@ export class DesktopSyncService {
         targetPort,
         { localBindAddress, origin }
       )
-      throw new Error(`PAIRING_REQUIRED: 目标设备 (${parsed.host}) 尚未配对。已自动向目标发起配对握手（会话ID: ${session.sessionId}，SAS验证码: ${session.sasCode}）。请在两端设备核对并确认 SAS 码后即可建立双向信任并同步。`)
+      // 主进程已发布配对状态，连接回执不重复发送或记录 SAS。
+      return { pairingSessionId: session.sessionId }
     }
 
     const endpointId = lanEndpointId(this.state, binding.syncSpaceId, peer.deviceId)

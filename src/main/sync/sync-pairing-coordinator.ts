@@ -1,4 +1,5 @@
 import type { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
+import type { SyncPairingReset } from '../../shared/sync-control'
 import type { PairingCancelRequest, PairingConfirmRequest, PairingConfirmResponse,
   PairingStartRequest, PairingStartResponse, PublicPairingStatusDto } from './sync-pairing'
 import { PairingHandshake } from './pairing-handshake'
@@ -44,7 +45,7 @@ interface PairingPorts {
 
 /** 负责串联握手、用户确认和授权提交。网络期间允许接收回调与取消，返回后重读当前快照。 */
 export class DesktopPairingCoordinator {
-  private onReset?: () => void
+  private onReset?: (reason: SyncPairingReset) => void
   private readonly outgoing = new Map<PairingOrigin, Promise<ActivePairingSession>>()
   private readonly commits = new Map<PairingOrigin, Promise<ActivePairingSession>>()
 
@@ -77,19 +78,24 @@ export class DesktopPairingCoordinator {
   }
 
   /** 主进程接收全量失效通知，旧账户会话不逐条广播给新页面。 */
-  onSessionsReset(listener: () => void): void {
+  onSessionsReset(listener: (reason: SyncPairingReset) => void): void {
     this.onReset = listener
   }
 
   /** 同步撤销旧代次，禁止迟到的网络响应触及新账户。 */
   invalidate(): void {
+    this.reset('ACCOUNT')
+  }
+
+  /** 两种失效都要中止旧握手，LAN 停止不应销毁本账户的云同步和开关结果。 */
+  private reset(reason: SyncPairingReset): void {
     this.ports.sessions.invalidate()
-    this.onReset?.()
+    this.onReset?.(reason)
   }
 
   /** 关闭服务时连同用户操作之外的轮询、入站授权拉取一起排空。 */
   async stop(): Promise<void> {
-    this.invalidate()
+    this.reset('LAN')
     await Promise.allSettled([...this.outgoing.values(), ...this.commits.values()])
   }
 

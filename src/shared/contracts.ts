@@ -9,7 +9,7 @@ import type { SourceDiscoveryProgress, SourceDiscoveryResult, SourceSubscription
 import type { SourceSyncBatchResult, SourceSyncItemResult } from './source-sync'
 import type { FullContentFetchResult, ReaderArticleContent } from './reader'
 import type { SyncRuntimeState } from './sync-runtime'
-import type { SyncDesktopRunResult, SyncDesktopStatus, SyncDiscoverySnapshot, SyncEndpointConfig, SyncEndpointInput, SyncNetworkDiagnostics, SyncPeerRegistration, SyncRunHistorySummary, SyncTrustedDeviceSummary } from './sync-control'
+import type { SyncDesktopRunResult, SyncDesktopStatus, SyncDiscoverySnapshot, SyncEndpointConfig, SyncEndpointInput, SyncManualResult, SyncNetworkDiagnostics, SyncPairingReset, SyncPeerRegistration, SyncRunHistorySummary, SyncTrustedDeviceSummary } from './sync-control'
 import type {
   OriginalArticleViewState,
   OriginalNavigationAction,
@@ -182,9 +182,9 @@ export interface OrigReadDesktopApi extends LlmChatDataApi {
   cancelSyncPairing(sessionId: string): Promise<void>
   listSyncTrustedDevices(): Promise<SyncTrustedDeviceSummary[]>
   revokeSyncTrustedDevice(deviceId: string): Promise<void>
-  connectManualSyncPeer(urlOrHost: string): Promise<SyncDesktopRunResult>
+  connectManualSyncPeer(urlOrHost: string): Promise<SyncManualResult>
   getSyncDiagnostics(): Promise<SyncNetworkDiagnostics>
-  onSyncPairingReset(listener: () => void): () => void
+  onSyncPairingReset(listener: (reason: SyncPairingReset) => void): () => void
   onSyncPairingUpdated(listener: (session: PublicPairingStatusDto) => void): () => void
   getReaderContent(articleId: string, preferFull?: boolean): Promise<ReaderArticleContent>
   fetchFullContent(articleId: string, requestId?: string): Promise<FullContentFetchResult>

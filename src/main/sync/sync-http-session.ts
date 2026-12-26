@@ -385,13 +385,11 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   private async getLanTlsPeer(): Promise<SyncLanPeerTlsClient> {
     if (this.lanTlsPeer) return this.lanTlsPeer
     if (!this.lanTlsPeerPromise) {
-      this.lanTlsPeerPromise = SyncLanPeerTlsClient.connect(
-        this.baseUrl,
-        this.options.peerPublicKeySpkiBase64,
-        undefined,
-        this.timeoutMs,
-        this.options.localBindAddress
-      )
+      // 同一会话共享身份挑战，上层取消信号也作用于尚未收到响应头的引导请求。
+      this.lanTlsPeerPromise = SyncLanPeerTlsClient.connect(this.baseUrl, {
+        expectedPublicKeySpkiBase64: this.options.peerPublicKeySpkiBase64,
+        timeoutMs: this.timeoutMs, localAddress: this.options.localBindAddress, signal: this.options.signal
+      })
     }
     try {
       this.lanTlsPeer = await this.lanTlsPeerPromise

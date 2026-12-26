@@ -230,7 +230,9 @@ it('撤销不借用非目标的已有证明，也不把只有签名没有收件�
     owner.runtime.insertOperationIgnore(tail)
     expect(owner.state.findInbox(tail.operationId)).toBeNull()
     const before = owner.runtime.listAuthObjects('space')
+    expect(owner.service.listTrustedDevices()).toContainEqual(expect.objectContaining({ deviceId: targetDeviceId, canRevoke: true }))
     await owner.service.revokeTrustedDevice(targetDeviceId)
+    expect(owner.service.listTrustedDevices()).toContainEqual(expect.objectContaining({ deviceId: targetDeviceId, canRevoke: false }))
     const after = owner.runtime.listAuthObjects('space')
     expect(after).toHaveLength(before.length + 1)
     expect(after.at(-1)?.revokeCutoffByActorLane).toEqual(stable)
@@ -510,6 +512,23 @@ it.each(['switch-back', 'pause', 'rebind'])('does not re-enable a trusted endpoi
   }
 })
 
+it('手动探测未配对地址后只交接会话 ID，不把验证码作为传输异常返回', async () => {
+  const { service, database, state, pending, run } = lanFixture()
+  const pairing = service.getPairingCoordinator()
+  const initiate = vi.spyOn(pairing, 'initiatePairing')
+  vi.mocked(pairing.initiatePairing, { partial: true }).mockResolvedValue({ sessionId: 'new-pair', sasCode: '654321' })
+  try {
+    state.updateTrustedDeviceState('space', 'device', 'REVOKED', 2, Date.now())
+    pending.release()
+    expect(await service.connectManual('other-host.local')).toEqual({ pairingSessionId: 'new-pair' })
+    expect(initiate).toHaveBeenCalledOnce()
+    expect(run).not.toHaveBeenCalled()
+  } finally {
+    await service.close()
+    database.close()
+  }
+})
+
 it('uses system routing when a new manual hostname probe has no bound interface', async () => {
   const { service, database, state, endpoint, pending } = lanFixture()
   service.configureEndpoint({ ...endpoint, localBindAddress: '192.168.10.21' })
@@ -535,6 +554,26 @@ it('discards a late manual TLS result but permits a fresh connection after delet
   database.close()
 })
 
+it('只把通过 TLS 核验的身份和实际保存的端点关联到匿名发现结果', async () => {
+  const { service, database, state, pending, endpoint } = lanFixture()
+  const peer = { endpointId: 'mdns:alias', deviceId: 'alias', displayName: 'phone', host: 'localhost', port: 8787,
+    protocol: 'https' as const, syncSpaceIds: [], fingerprint: null, capabilities: null }
+  vi.spyOn(DesktopMdnsDiscoveryProvider.prototype, 'discover').mockResolvedValue({ diagnostic: null, peers: [peer] })
+  try {
+    pending.release()
+    expect((await service.discoverLan()).peers).toEqual([{ ...peer,
+      verified: { deviceId: 'device', endpointId: endpoint.endpointId } }])
+    expect(service.listTrustedDevices()[0]?.canRevoke).toBe(false)
+    state.updateTrustedDeviceState('space', 'device', 'REVOKED', 2, Date.now())
+    const revoked = await service.discoverLan()
+    expect(revoked.peers[0]?.verified).toBeUndefined()
+    expect(revoked.diagnostic?.message).toContain('revoked')
+  } finally {
+    await service.close()
+    database.close()
+  }
+})
+
 it('does not restore a removed endpoint from an earlier discovery scan', async () => {
   const { service, database, state, pending, entered, endpoint } = lanFixture()
   vi.spyOn(DesktopMdnsDiscoveryProvider.prototype, 'discover').mockResolvedValue({ diagnostic: null, peers: [{
@@ -545,7 +584,7 @@ it('does not restore a removed endpoint from an earlier discovery scan', async (
   await entered.waiting
   await service.removeEndpoint(endpoint.endpointId)
   pending.release()
-  await scan
+  expect((await scan).peers[0]?.verified).toBeUndefined()
   expect(state.findEndpoint(endpoint.endpointId)).toBeNull()
   await service.close()
   database.close()
