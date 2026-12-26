@@ -25,7 +25,7 @@ export function prepareGenesis(source: GenesisLifecycle, input: GenesisInput, pa
   const { syncSpaceId } = source.coordinator.prepareSpace(localAccountId, input.syncSpaceId, now)
   const binding = source.runtime.findBinding(localAccountId)!
   const genesisSessionId = input.genesisSessionId ?? binding.genesisSessionId ?? paused ?? randomUUID()
-  const session = source.runtime.findGenesisSession(genesisSessionId)
+  const session = source.runtime.snapshots.findGenesisSession(genesisSessionId)
   if ((session && session.syncSpaceId !== syncSpaceId) || (binding.genesisSessionId && binding.genesisSessionId !== genesisSessionId)) {
     throw new Error('SNAPSHOT_JOB_CONFLICT: resume original Genesis session')
   }
@@ -39,10 +39,10 @@ export function beginGenesis(source: GenesisLifecycle, run: GenesisRun): SyncGen
   const { localAccountId, syncSpaceId, genesisSessionId, now } = run
   ensureGenesisRoot(source, syncSpaceId, now)
   genesisAuthor(source, syncSpaceId)
-  const prior = runtime.findGenesisSession(genesisSessionId)
+  const prior = runtime.snapshots.findGenesisSession(genesisSessionId)
   if (prior?.stage === 'ACTIVE') return prior
   coordinator.beginGenesisCapture(localAccountId, genesisSessionId, now)
-  return runtime.findGenesisSession(genesisSessionId)!
+  return runtime.snapshots.findGenesisSession(genesisSessionId)!
 }
 
 /** Outbox 与私钥都由主进程持有。尾批为空仍需签完上次构建后中断的原始日志。 */
@@ -66,7 +66,7 @@ export function captureGenesis(source: GenesisLifecycle, run: GenesisRun, sessio
     throw new Error('SNAPSHOT_JOB_CONFLICT: Genesis binding changed during preparation')
   }
   if (session.laneFrontiersJson !== '{}') {
-    source.runtime.upsertGenesisSession({ ...session, stage: 'CAPTURING', crossDbCutId: randomUUID(),
+    source.runtime.snapshots.upsertGenesisSession({ ...session, stage: 'CAPTURING', crossDbCutId: randomUUID(),
       capturedAt: null, laneFrontiersJson: '{}', updatedAt: now })
   }
   // 准备 Blob 时会让出事件循环；此处取得写锁后必须构建并签完其间新分配的 Dot。
@@ -88,7 +88,7 @@ export function restoreGenesis(run: GenesisRun, session: SyncGenesisSessionRecor
 function currentSession(source: GenesisLifecycle, fixed: FixedGenesis) {
   const { cut, account } = fixed
   const binding = source.runtime.findBinding(account)
-  const session = source.runtime.findGenesisSession(cut.genesisSessionId)
+  const session = source.runtime.snapshots.findGenesisSession(cut.genesisSessionId)
   if (binding?.lifecycleState !== 'GENESIS_CAPTURING' || binding.genesisSessionId !== cut.genesisSessionId ||
     binding.syncSpaceId !== cut.syncSpaceId || session?.crossDbCutId !== cut.crossDbCutId ||
     session.genesisBaselineId !== cut.genesisBaselineId || session.syncSpaceId !== cut.syncSpaceId) {
@@ -103,9 +103,9 @@ export function publishGenesis(source: GenesisLifecycle, fixed: FixedGenesis, bu
   const { cut, now } = fixed
   const session = currentSession(source, fixed)
   genesisAuthor(source, cut.syncSpaceId)
-  runtime.upsertSnapshotBundle(bundle)
-  runtime.includeGenesisCut(cut, now)
-  runtime.upsertGenesisSession({ ...session, stage: 'SNAPSHOT_BUILT', capturedAt: cut.capturedAt, updatedAt: now })
+  runtime.snapshots.upsertSnapshotBundle(bundle)
+  runtime.outbox.includeGenesisCut(cut, now)
+  runtime.snapshots.upsertGenesisSession({ ...session, stage: 'SNAPSHOT_BUILT', capturedAt: cut.capturedAt, updatedAt: now })
 }
 
 /** 只重放实际切点之后的普通日志，激活和尾部检查处于同一写视图。 */
@@ -115,13 +115,13 @@ export function finishGenesis(source: GenesisLifecycle, fixed: FixedGenesis, act
   let tailOperationsBuilt = 0
   if (!active) {
     runtime.writeTransaction(() => {
-      runtime.upsertGenesisSession({ ...currentSession(source, fixed), stage: 'TAIL_REPLAY', updatedAt: now })
+      runtime.snapshots.upsertGenesisSession({ ...currentSession(source, fixed), stage: 'TAIL_REPLAY', updatedAt: now })
     })
     tailOperationsBuilt = signGenesisOperations(source, cut.syncSpaceId, now)
     runtime.writeTransaction(() => {
       currentSession(source, fixed)
       genesisAuthor(source, cut.syncSpaceId)
-      if (runtime.hasPendingOutbox(cut.syncSpaceId)) throw new Error('Genesis tail replay left pending outbox rows')
+      if (runtime.outbox.hasPendingOutbox(cut.syncSpaceId)) throw new Error('Genesis tail replay left pending outbox rows')
       coordinator.completeGenesisActivation(account, cut.genesisSessionId, now)
     })
   }
@@ -134,9 +134,9 @@ export function recordGenesisFailure(source: GenesisLifecycle, run: GenesisRun, 
   source.runtime.writeTransaction(() => {
     const binding = source.runtime.findBinding(run.localAccountId)
     if (binding?.genesisSessionId !== run.genesisSessionId) return
-    const session = source.runtime.findGenesisSession(run.genesisSessionId)
+    const session = source.runtime.snapshots.findGenesisSession(run.genesisSessionId)
     if (!session || session.stage === 'ACTIVE') return
     const message = error instanceof Error ? error.message : String(error)
-    source.runtime.upsertGenesisSession({ ...session, stage: 'FAILED', errorMessage: message.slice(0, ERROR_LIMIT), updatedAt: run.now })
+    source.runtime.snapshots.upsertGenesisSession({ ...session, stage: 'FAILED', errorMessage: message.slice(0, ERROR_LIMIT), updatedAt: run.now })
   })
 }

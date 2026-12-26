@@ -76,12 +76,12 @@ describe('DesktopGenesisSnapshotService', () => {
       expect(result.syncSpaceId).toBe('space-genesis')
       expect(result.genesisSessionId).toBe('genesis-session-1')
       expect(runtime.findBinding(1)).toMatchObject({ lifecycleState: 'ACTIVE', genesisSessionId: null })
-      expect(runtime.findGenesisSession('genesis-session-1')).toMatchObject({ stage: 'ACTIVE' })
+      expect(runtime.snapshots.findGenesisSession('genesis-session-1')).toMatchObject({ stage: 'ACTIVE' })
       expect(database.connection.prepare('SELECT COUNT(*) AS count FROM sync_snapshot_shard WHERE snapshot_bundle_id=?')
         .get(result.snapshotBundleId)).toEqual({ count: 6 })
       expect(database.connection.prepare('SELECT status,genesis_included_at FROM sync_outbox WHERE outbox_id=?')
         .get(`${context.actorIncarnationId}:ARTICLE_STATE:1`)).toMatchObject({ status: 'BUILT', genesis_included_at: 200 })
-      expect(runtime.listPendingOutbox('space-genesis')).toEqual([])
+      expect(runtime.outbox.listPendingOutbox('space-genesis')).toEqual([])
       expect(database.connection.prepare('SELECT COUNT(*) AS count FROM sync_operation_log').get()).toEqual({ count: 1 })
       expect(database.connection.prepare('SELECT COUNT(*) AS count FROM sync_genesis_operation_coverage').get()).toEqual({ count: 1 })
       expect(database.connection.prepare('SELECT COUNT(*) AS count FROM sync_identity_mapping WHERE sync_space_id=?')
@@ -98,7 +98,7 @@ describe('DesktopGenesisSnapshotService', () => {
       expect(observed).toHaveLength(1)
       expect(observed[0]).toBe(result.genesisBaselineId)
       expect(new DesktopOperationBuilder(runtime, { strictAuth: false }).buildPending('space-genesis', 100, 202)).toBe(1)
-      expect(runtime.listPendingOutbox('space-genesis')).toEqual([])
+      expect(runtime.outbox.listPendingOutbox('space-genesis')).toEqual([])
     } finally {
       database.close()
     }
@@ -170,8 +170,8 @@ it('旧版只完成 raw 的断点从冻结会话恢复 AUTH 基线，不采信�
     p.coordinator.beginGenesisCapture(1, 'old-raw', 100)
     const second = p.coordinator.captureGenesisCut(1, 101)
     new SyncRawSnapshotFreeze(p.database).capture(second.crossDbCutId)
-    const current = p.runtime.findGenesisSession(first.genesisSessionId)!
-    p.runtime.upsertGenesisSession({ ...current, genesisSessionId: 'late', genesisBaselineId: 'late', updatedAt: 102 })
+    const current = p.runtime.snapshots.findGenesisSession(first.genesisSessionId)!
+    p.runtime.snapshots.upsertGenesisSession({ ...current, genesisSessionId: 'late', genesisBaselineId: 'late', updatedAt: 102 })
     await expect(p.service.runPagedAsync({ ...input, genesisSessionId: 'old-raw' })).rejects.toMatchObject({ name: 'AbortError' })
     const snapshotBundleId = 'snapshot:' + second.genesisBaselineId
     const records = p.store.records({ snapshotBundleId, kind: 'GENESIS', lane: 'AUTH' })
@@ -188,7 +188,7 @@ it('准备期间的写入先进入签名日志；暂停后重领保留原切点�
     const pending = p.service.runPagedAsync(input)
     const before = duringPreparation(p)
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
-    const session = p.runtime.findGenesisSession('pause')!
+    const session = p.runtime.snapshots.findGenesisSession('pause')!
     const snapshotBundleId = 'snapshot:' + session.genesisBaselineId
     expect(p.snapshotOwners.pending('space')?.state).toBe('PAUSED')
     const operation = p.runtime.findOperationByDot(before.actorIncarnationId, before.replicationLaneId, before.sequence)!
@@ -196,13 +196,13 @@ it('准备期间的写入先进入签名日志；暂停后重领保留原切点�
     expect(p.database.prepare('SELECT status,genesis_included_at FROM sync_outbox').get()).toMatchObject({
       status: 'BUILT', genesis_included_at: null
     })
-    expect(p.runtime.findSnapshotBundle(snapshotBundleId)).toBeNull()
+    expect(p.runtime.snapshots.findSnapshotBundle(snapshotBundleId)).toBeNull()
     const history = [...p.store.records({ snapshotBundleId, kind: 'GENESIS', lane: 'AUTH' })]
     expect(history.map(row => row.value.genesisBaselineId)).toEqual(expect.arrayContaining([first.genesisBaselineId, second.genesisBaselineId]))
     const tail = duringPreparation(p)
     await expect(p.service.runPagedAsync(input)).rejects.toMatchObject({ name: 'AbortError' })
-    expect(p.runtime.findGenesisSession('pause')?.laneFrontiersJson).toBe(session.laneFrontiersJson)
-    expect(p.runtime.listPendingOutbox('space').map(row => row.outboxId)).toEqual([tail.outboxId])
+    expect(p.runtime.snapshots.findGenesisSession('pause')?.laneFrontiersJson).toBe(session.laneFrontiersJson)
+    expect(p.runtime.outbox.listPendingOutbox('space').map(row => row.outboxId)).toEqual([tail.outboxId])
     expect(p.database.prepare('SELECT COUNT(*) AS n FROM sync_snapshot_raw_cut').get()?.n).toBe(1)
   } finally { p.db.close(); p.control.close() }
 })
@@ -236,10 +236,10 @@ it('缺失签名日志不能将已构建 Outbox 伪装成已被快照收录', ()
     const input = { localAccountId: 1, syncSpaceId: 'space' }
     p.service.run(input)
     const box = duringPreparation(p)
-    p.runtime.markOutboxBuilt(box.outboxId, 1)
+    p.runtime.outbox.markOutboxBuilt(box.outboxId, 1)
     expect(() => p.service.run({ ...input, genesisSessionId: 'missing' })).toThrow('no signed operation')
     expect(p.database.prepare('SELECT genesis_included_at FROM sync_outbox').get()?.genesis_included_at).toBeNull()
-    expect(p.runtime.findGenesisSession('missing')?.stage).toBe('FAILED')
+    expect(p.runtime.snapshots.findGenesisSession('missing')?.stage).toBe('FAILED')
   } finally { p.db.close(); p.control.close() }
 })
 
@@ -255,7 +255,7 @@ it.each(['legacy', 'paged'])('旧 URL 败者携带本机凭据时禁止发布：
       entityGeneration: feed.generation, fieldId: 'url', valueJson: JSON.stringify('https://example.com/?token=blocked'),
       versionToken: SyncVersionToken.genesis(first.genesisBaselineId, 'LIBRARY', feed.syncId, 'url'), sourceOperationId: null, updatedAt: 1 })
     expect(() => mode === 'legacy' ? p.service.run(input) : p.service.runPaged(input)).toThrow('CREDENTIAL_REQUIRED')
-    expect(p.runtime.findLatestExportableSnapshotBundle('space')?.snapshotBundleId).toBe(first.snapshotBundleId)
+    expect(p.runtime.snapshots.findLatestExportableSnapshotBundle('space')?.snapshotBundleId).toBe(first.snapshotBundleId)
   } finally { p.db.close(); p.control.close() }
 })
 

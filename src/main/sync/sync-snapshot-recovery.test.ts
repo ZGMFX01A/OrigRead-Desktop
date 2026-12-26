@@ -129,8 +129,8 @@ async function interruptOldFrozen(f: Fixture) {
 it('旧版 FROZEN 在签名前退出，重开库只从同一 raw 补齐历史，按修复后的索引签名发页', async () => {
   const f = fixture()
   const cut = await interruptOldFrozen(f).then(result => {
-    const first = f.runtime.findGenesisSession(f.cut.genesisSessionId)!
-    f.runtime.upsertGenesisSession({ ...first, genesisSessionId: 'late', genesisBaselineId: 'late' })
+    const first = f.runtime.snapshots.findGenesisSession(f.cut.genesisSessionId)!
+    f.runtime.snapshots.upsertGenesisSession({ ...first, genesisSessionId: 'late', genesisBaselineId: 'late' })
     return result
   }).finally(() => f.db.close())
   const reopened = new DesktopDatabase(f.path)
@@ -172,12 +172,12 @@ it('转换拒绝含凭据的订阅后丢弃私有来源，修正后用新 cut �
       VALUES('blocked',1,'1$origread_app_default_group','Feed','https://example.org/?token=blocked','rss',1,1)`)
     const input = { localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'credentials' }
     await expect(source.runPagedAsync(input)).rejects.toThrow('CREDENTIAL_REQUIRED')
-    const refused = runtime.findGenesisSession(input.genesisSessionId)!
+    const refused = runtime.snapshots.findGenesisSession(input.genesisSessionId)!
     expect(store.find('snapshot:' + refused.genesisBaselineId)).toBeNull()
     expect(database.prepare('SELECT count(*) AS n FROM sync_snapshot_raw_cut').get()?.n).toBe(0)
     database.prepare('UPDATE feeds SET url=? WHERE id=?').run('https://example.org/feed', 'blocked')
     await expect(source.runPagedAsync(input)).rejects.toMatchObject({ name: 'AbortError' })
-    const fresh = runtime.findGenesisSession(input.genesisSessionId)!
+    const fresh = runtime.snapshots.findGenesisSession(input.genesisSessionId)!
     expect(fresh.crossDbCutId).not.toBe(refused.crossDbCutId)
     const snapshotBundleId = 'snapshot:' + fresh.genesisBaselineId
     expect(store.find(snapshotBundleId)?.state).toBe('FROZEN')
@@ -203,8 +203,8 @@ it('LAN 选择同刻覆盖请求范围的 VERIFIED 头，不被后来的云端�
     const latest = (kind: string) => receive(f, 'latest', { method: 'GET', route: [], query: query + '&class=' + kind })
     expect(await latest('WORKING')).toMatchObject({ snapshotBundleId })
     expect(await latest('GC_BASELINE')).toMatchObject({ snapshotBundleId: full })
-    const catalog = f.runtime.findSnapshotBundle(full)!
-    f.runtime.upsertSnapshotBundle({ ...catalog, rootHash: 'another-root' })
+    const catalog = f.runtime.snapshots.findSnapshotBundle(full)!
+    f.runtime.snapshots.upsertSnapshotBundle({ ...catalog, rootHash: 'another-root' })
     expect(await latest('GC_BASELINE')).toBeNull()
   } finally { f.db.close() }
 })
@@ -272,7 +272,7 @@ describe('持久安装恢复', () => {
       const stage = { syncSpaceId: input.space, snapshotBundleId: manifest.snapshotBundleId, transportPeerDeviceId: peer,
         sourceSnapshotBundleId: manifest.sourceSnapshotBundleId, state: 'COMMITTING', manifestJson: JSON.stringify(manifest),
         createdAt: input.now, updatedAt: input.now }
-      f.runtime.upsertSnapshotStreamStage(stage)
+      f.runtime.snapshots.upsertSnapshotStreamStage(stage)
       interrupt(f, 'STARTED')
       await expect(jobs.install(input)).rejects.toThrow('stop-install')
       f.database.exec('DROP TRIGGER interrupt_install')
@@ -280,9 +280,9 @@ describe('持久安装恢复', () => {
       const sources = { ...f, jobs }
       const round = { space: input.space, now: Date.now() }
       await expect(resumePagedInstall(sources, { ...round, session })).rejects.toThrow('SNAPSHOT_JOB_CONFLICT')
-      f.runtime.upsertSnapshotStreamStage({ ...stage, transportPeerDeviceId: 'other' })
+      f.runtime.snapshots.upsertSnapshotStreamStage({ ...stage, transportPeerDeviceId: 'other' })
       await expect(resumePagedInstall(sources, round)).rejects.toThrow('SNAPSHOT_JOB_CONFLICT')
-      f.runtime.upsertSnapshotStreamStage(stage)
+      f.runtime.snapshots.upsertSnapshotStreamStage(stage)
       f.state.upsertTrustedDevice({ id: 'trusted', syncSpaceId: input.space, deviceId: peer,
         staticPublicKey: f.keys.publicKeySpkiBase64(peer), fingerprint: 'fingerprint', displayName: 'peer',
         platform: 'desktop', trustState: 'REVOKED', pairedAt: input.now, lastSeenAt: input.now, authEpoch: 0 })
@@ -453,7 +453,7 @@ async function previewFor(sender: Fixture, jobs: SyncSnapshotJobs, library = fal
   const session = { space: 'space', account: 1, peer: 'phone', lanes }
   const preview = await sender.genesis.mergePagedRecoveryAsync({ localBundleId: local.snapshotBundleId, target, session, now: Date.now() })
   expect(jobs.spaceOwner.pending('space')).toBeNull()
-  expect(sender.runtime.observedGenesisBaselinesByLane('space').CORE_META).not.toContain('remote-genesis')
+  expect(sender.runtime.snapshots.observedGenesisBaselinesByLane('space').CORE_META).not.toContain('remote-genesis')
   expect(pendingDeliveries(sender, session)).toMatchObject([{ installed: false, published: false }])
   return { preview, target, session }
 }
@@ -490,7 +490,7 @@ describe('合并预览与交付分别恢复', () => {
       expect(original).toMatchObject({ sourceSnapshotBundleId: base.snapshotBundleId })
       await expect(page()).rejects.toThrow('merge has no matching installation receipt')
       await jobs.install({ space: 'space', account: 1, peer: 'local:1', manifest: preview, now })
-      expect(f.runtime.findSnapshotBundle(preview.snapshotBundleId)).toMatchObject({ genesisSessionId: preview.snapshotBundleId })
+      expect(f.runtime.snapshots.findSnapshotBundle(preview.snapshotBundleId)).toMatchObject({ genesisSessionId: preview.snapshotBundleId })
       expect(await latest()).toMatchObject({ snapshotBundleId: preview.snapshotBundleId, rootHash: preview.rootHash })
       const body = await page() as { bytesBase64: string }
       expect(Buffer.from(body.bytesBase64, 'base64').toString('utf8')).toContain('remote-genesis')
@@ -582,7 +582,7 @@ describe('合并预览与交付分别恢复', () => {
         expect(reservations(sender, target.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
         expect(reservations(sender, preview.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
         for (const site of [sender, receiver]) {
-          expect(site.runtime.observedGenesisBaselinesByLane('space').CORE_META)
+          expect(site.runtime.snapshots.observedGenesisBaselinesByLane('space').CORE_META)
             .toEqual(expect.arrayContaining([sender.cut.genesisBaselineId, 'remote-genesis']))
         }
       } finally { next.snapshots.close() }
@@ -696,7 +696,7 @@ it('外来已安装头不能替代本机合并头；同源后继已安装也须�
     const localBundleId = f.genesis.runPaged({ localAccountId: 1, syncSpaceId: 'space', now }).snapshotBundleId
     f.genesis.snapshotOwners = jobs.spaceOwner
     const first = await installedMerge(f, jobs, { localBundleId, now })
-    const ready = () => f.runtime.installedMerge('space', first.snapshotBundleId)
+    const ready = () => f.runtime.snapshots.installedMerge('space', first.snapshotBundleId)
     const other = memberCopy(f, first, { member, now: now + 1 })
     await jobs.install({ space: 'space', account: 1, peer: member, manifest: other, now: now + 1 })
     expect(readSnapshotInstallReady(f.database, 'space')?.rootHash).toBe(other.rootHash)
@@ -713,7 +713,7 @@ it('外来已安装头不能替代本机合并头；同源后继已安装也须�
     expect(f.store.find(first.snapshotBundleId)).toBeNull()
     expect(f.database.prepare('SELECT 1 FROM sync_recovery_capsule WHERE capsule_id=?')
       .get('paged-install:space:' + first.snapshotBundleId)).toBeUndefined()
-    expect(f.runtime.installedMerge('space', next.snapshotBundleId)).toBe(true)
+    expect(f.runtime.snapshots.installedMerge('space', next.snapshotBundleId)).toBe(true)
   } finally { await jobs.close(); f.db.close() }
 })
 
@@ -764,10 +764,10 @@ describe('分页工作集与安装证据退役', () => {
       const previous = signedView(origin, 'fixed', { observation: 'observed', now })
       const next = signedView(origin, 'successor', { observation: 'observed', now: now + 1 })
       const other = signedView(changed, 'fixed', { observation: 'not-observed', now })
-      const cut = receiver.runtime.findSnapshotBundle(receiver.cut.snapshotBundleId)!
+      const cut = receiver.runtime.snapshots.findSnapshotBundle(receiver.cut.snapshotBundleId)!
       for (const view of [previous, next]) {
         await download(origin, receiver, view)
-        receiver.runtime.upsertSnapshotBundle({ ...cut, snapshotBundleId: view.snapshotBundleId, policyHash: view.policyHash,
+        receiver.runtime.snapshots.upsertSnapshotBundle({ ...cut, snapshotBundleId: view.snapshotBundleId, policyHash: view.policyHash,
           rootHash: view.rootHash, capturedAt: view.capturedAt, createdAt: view.capturedAt })
       }
       expect(receiver.store.lifecycle.collect({ space: 'space', now: now + TWO_DAYS, protected: new Set() })).toBe(1)
@@ -777,7 +777,7 @@ describe('分页工作集与安装证据退役', () => {
       expect(reservations(receiver, 'fixed')).toEqual({ staged: 0, working: 0 })
       await download(origin, receiver, previous)
       expect(receiver.store.reusable(previous)).toBe(true)
-      expect(receiver.runtime.observedGenesisBaselinesByLane('space').CORE_META).not.toContain('not-observed')
+      expect(receiver.runtime.snapshots.observedGenesisBaselinesByLane('space').CORE_META).not.toContain('not-observed')
     } finally { receiver.db.close(); changed.db.close(); origin.db.close() }
   })
 
@@ -1043,7 +1043,7 @@ describe('分页工作集与安装证据退役', () => {
       expect(collect()).toBe(1)
       expect(f.store.find('previous')).toBeNull()
       expect(f.store.find('different')?.state).toBe('VERIFIED')
-      expect(f.runtime.observedGenesisBaselinesByLane('space').CORE_META).toContain('zero')
+      expect(f.runtime.snapshots.observedGenesisBaselinesByLane('space').CORE_META).toContain('zero')
       expect(f.database.prepare('SELECT 1 FROM sync_recovery_capsule WHERE target_snapshot_bundle_id=?').get('previous')).toBeUndefined()
     } finally { await jobs.close(); f.db.close() }
   })

@@ -59,25 +59,25 @@ export class LegacySessionSnapshots {
     const stream = new StreamStage(this.deps, target)
     const load = saved ? stream.loader() : await stream.prepare(new Set(lanes), 'signature')
     installer.confirmLegacyAuthor({ manifest: target, load })
-    runtime.deleteSnapshotStreamStage(syncSpaceId, snapshotBundleId)
+    runtime.snapshots.deleteSnapshotStreamStage(syncSpaceId, snapshotBundleId)
   }
 
   /** 旧目录保存所有分片，签名包含未投影的分片，单靠已安装域无法复原签名材料。 */
   private authorScope(ready: SnapshotInstallReady) {
     const { runtime } = this.deps
     const { syncSpaceId, snapshotBundleId, rootHash } = ready
-    const catalog = runtime.findSnapshotBundle(snapshotBundleId)
+    const catalog = runtime.snapshots.findSnapshotBundle(snapshotBundleId)
     if (!catalog || catalog.syncSpaceId !== syncSpaceId || catalog.rootHash !== rootHash || syncSpaceId !== this.round.space) {
       throw new Error('REBASE_UNSAFE: installed Snapshot catalog changed before signature recovery')
     }
-    const lanes = runtime.listSnapshotShardDescriptors(snapshotBundleId).map(row => row.replicationLaneId)
+    const lanes = runtime.snapshots.listSnapshotShardDescriptors(snapshotBundleId).map(row => row.replicationLaneId)
     if (!lanes.length) throw new Error('REBASE_UNSAFE: original signed Snapshot required for activation')
     return { catalog, lanes }
   }
 
   /** 断线前若保留了完整流式清单，则直接重验其签名，不从另一传输连接重取分片。 */
   private async originalTarget(catalog: SyncSnapshotBundleRecord, lanes: string[]) {
-    const stage = this.deps.runtime.findSnapshotStreamStage(catalog.syncSpaceId, catalog.snapshotBundleId)
+    const stage = this.deps.runtime.snapshots.findSnapshotStreamStage(catalog.syncSpaceId, catalog.snapshotBundleId)
     if (stage?.state === 'READY') {
       return { target: JSON.parse(stage.manifestJson) as SyncSnapshotStreamManifestWire, saved: true }
     }
@@ -116,7 +116,7 @@ export class LegacySessionSnapshots {
         throw new Error('REBASE_UNSAFE: baseline Snapshot installation failed: ' + cause, { cause })
       }
       await this.recover({ ...input, target: { ...this.exactTarget(target), verified: cause.verified } })
-      if ('shardDescriptors' in target) this.deps.runtime.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
+      if ('shardDescriptors' in target) this.deps.runtime.snapshots.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
       return
     }
     await this.deps.report()
@@ -138,7 +138,7 @@ export class LegacySessionSnapshots {
     if ('shardDescriptors' in target) {
       const load = await new StreamStage(this.deps, target).prepare(lanes)
       const result = installer.installStream(account, target, { load, now: this.round.now, selectedLanes: lanes })
-      runtime.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
+      runtime.snapshots.deleteSnapshotStreamStage(this.round.space, target.snapshotBundleId)
       return result.snapshotBundleId
     }
     for (const shard of target.shards) {

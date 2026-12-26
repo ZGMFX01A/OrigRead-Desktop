@@ -22,7 +22,7 @@ import { DesktopSyncOperationSigner } from './sync-operation-signer'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopSyncRuntimeCoordinator } from './sync-runtime-coordinator'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
-import { computeActiveGrant } from './sync-runtime-repository'
+import { computeActiveGrant } from './sync-active-grant'
 import { pairingCancelPayload, pairingConfirmPayload, pairingConfirmResponsePayload, verifyWithSpkiKey } from './sync-pairing'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
 import { SyncHttpEndpointSession } from './sync-http-session'
@@ -335,7 +335,7 @@ it('构建 FIELD_SET 时保留普通 URL 查询，凭据仍留在本机待办，
     expect(runtime.listSignedOperations(context.syncSpaceId)[0]?.payloadJson).toBe(safe.payloadJson)
     const blocked = enqueue(JSON.stringify({ field: 'url', value: `https://example.org/feed?access_token=${randomUUID()}` }))
     expect(() => builder.buildPending(context.syncSpaceId)).toThrow(/CREDENTIAL_REQUIRED: url/)
-    expect(runtime.listPendingOutbox(context.syncSpaceId)).toEqual([blocked])
+    expect(runtime.outbox.listPendingOutbox(context.syncSpaceId)).toEqual([blocked])
     expect(runtime.listOperationsByStatus(context.syncSpaceId, 'AWAITING_SIGNATURE')).toEqual([])
   } finally {
     await peer.pairing.stop()
@@ -416,7 +416,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       expect(isolated.coverage.received).toEqual(ack.coverage.received)
       expect(runtime.getSignedCoverage(syncSpaceId, ack.coverage.retained)).toEqual(ack.coverage.retained)
       expect(runtime.getSignedCoverage(syncSpaceId).ARTICLE_STATE?.[actorIncarnationId]).toBe(LAN_BATCH_SIZE)
-      const next = pair.owner.runtime.listPushableOperations(syncSpaceId, isolated.coverage.received, 1)
+      const next = pair.owner.runtime.listPushableOperations(syncSpaceId, isolated.coverage.received, { limit: 1 })
       expect(next[0]?.sequence).toBe(2)
     })))
 

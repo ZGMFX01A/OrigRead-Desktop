@@ -419,7 +419,7 @@ export class DesktopAiHistoryApplier {
   /** 远端操作只读取已应用历史；尚未纳入 Genesis 的本地修改按冻结的因果上下文参与合并。 */
   private mergeInputsForEntity(operation: SyncOperationRecord): SyncOperationRecord[] {
     const retained = this.runtime.listVisibleEntityOperations(operation)
-    const local = this.runtime.listGenesisCandidatesForEntity(operation).map((row) => ({
+    const local = this.runtime.outbox.listGenesisCandidatesForEntity(operation).map((row) => ({
       ...operation,
       operationId: operationId(operation.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence),
       actorIncarnationId: row.actorIncarnationId,

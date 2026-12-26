@@ -19,7 +19,7 @@ export class PagedGenesisExport {
   latest(input: { space: string; snapshotClass: string | null; requested?: string[]; enabled: string[] }) {
     const enabled = input.requested ?? input.enabled
     const required = input.requested ?? ['AUTH', 'CORE_META']
-    const raw = this.source.runtime.latestPagedExport({ ...input, required, enabled })
+    const raw = this.source.runtime.snapshots.latestPagedExport({ ...input, required, enabled })
     if (raw == null) return null
     const original = JSON.parse(raw) as SyncPagedSnapshotManifest
     this.verifyAuthor(original)

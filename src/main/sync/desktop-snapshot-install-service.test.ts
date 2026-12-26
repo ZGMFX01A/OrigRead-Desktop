@@ -135,7 +135,7 @@ describe('DesktopSnapshotInstallService', () => {
         return
       }
       installer.install(1, signed, { now: 100, selectedLanes: lanes })
-      expect(runtime.observedGenesisBaselinesByLane('alias-parent')).toEqual({
+      expect(runtime.snapshots.observedGenesisBaselinesByLane('alias-parent')).toEqual({
         CORE_META: ['android-base'], AUTH: ['android-base'], LIBRARY: ['merged-a', 'merged-b']
       })
       expect(db.prepare("SELECT count(*) AS n FROM groups WHERE name='Shared'").get()?.n).toBe(1)
@@ -225,7 +225,7 @@ describe('DesktopSnapshotInstallService', () => {
       targetRssHub.setEnabled(false)
       const partialResult = installService.install(1, bundleWire, { now: 199, selectedLanes: new Set(['CORE_META', 'AUTH', 'LIBRARY']) })
       expect(targetRssHub.current().enabled).toBe(false)
-      const observed = targetRuntime.observedGenesisBaselinesByLane(bundleWire.syncSpaceId)
+      const observed = targetRuntime.snapshots.observedGenesisBaselinesByLane(bundleWire.syncSpaceId)
       expect(observed.LIBRARY).toContain(bundleWire.genesisBaselineId)
       expect(observed.ARTICLE_STATE).toBeUndefined()
       expect(observed.CONFIG).toBeUndefined()
@@ -243,7 +243,7 @@ describe('DesktopSnapshotInstallService', () => {
         lastResolvedInstance: 'https://old.example', lastResolvedUrl: 'https://old.example/old/route'
       })
       const result = installService.install(1, bundleWire, { now: 200 })
-      expect(targetRuntime.observedGenesisBaselinesByLane(bundleWire.syncSpaceId).ARTICLE_STATE).toContain(bundleWire.genesisBaselineId)
+      expect(targetRuntime.snapshots.observedGenesisBaselinesByLane(bundleWire.syncSpaceId).ARTICLE_STATE).toContain(bundleWire.genesisBaselineId)
       expect(targetRssHub.current().enabled).toBe(true)
 
       expect(result.snapshotBundleId).toBe(bundleWire.snapshotBundleId)

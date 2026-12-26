@@ -48,7 +48,7 @@ function ready(runtime: SyncRuntimeRepository, operation: SyncOperationRecord): 
     const lane: Record<string, number> = known[row.replicationLaneId] ??= {}
     lane[row.actorIncarnationId] = row.appliedPrefix
   }
-  for (const row of runtime.listWriterStates(syncSpaceId)) {
+  for (const row of runtime.outbox.listWriterStates(syncSpaceId)) {
     const lane: Record<string, number> = known[row.replicationLaneId] ??= {}
     lane[row.actorIncarnationId] = Math.max(lane[row.actorIncarnationId] ?? 0, row.lastSequence)
   }

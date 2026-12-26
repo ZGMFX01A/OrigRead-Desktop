@@ -43,7 +43,7 @@ export class SessionMaintenance {
     const database = runtime.databaseHandle()
     const key = 'local:' + space
     if (!maintenanceDue(database, key, now)) return
-    const baseline = runtime.findLatestExportableSnapshotBundle(space, 'GC_BASELINE')
+    const baseline = runtime.snapshots.findLatestExportableSnapshotBundle(space, 'GC_BASELINE')
     genesis.pagedSnapshotStore.lifecycle.collect({ space, now, protected: new Set(baseline ? [baseline.snapshotBundleId] : []) })
     if (baseline && baseline.authStabilityCheckpointId === this.checkpoint(space)) {
       this.compactLocal(space, baseline.snapshotBundleId, now)

@@ -43,7 +43,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
       runtime.transaction(() => allocator.allocate(context!, 'ARTICLE_STATE', {
         entityType: 'article', entitySyncId: 'article', mutationType: 'FIELD_SET', payloadJson: '{}'
       }))
-      expect(runtime.listPendingOutbox('staging-space')).toHaveLength(1)
+      expect(runtime.outbox.listPendingOutbox('staging-space')).toHaveLength(1)
     } finally { database.close() }
   })
 
@@ -117,7 +117,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
         throw new Error('simulate business rollback')
       })).toThrow('simulate business rollback')
 
-      expect(runtime.listPendingOutbox('space-runtime').map((row) => row.sequence)).toEqual([1, 2])
+      expect(runtime.outbox.listPendingOutbox('space-runtime').map((row) => row.sequence)).toEqual([1, 2])
       const rotated = coordinator.currentWritableContext(1, 113)
       expect(rotated?.actorIncarnationId).not.toBe(context.actorIncarnationId)
       const afterRotation = runtime.transaction(() => allocator.allocate(rotated!, 'ARTICLE_STATE', { ...draft, now: 114 }))
@@ -139,11 +139,11 @@ describe('R10 SYNC-1 runtime foundation', () => {
       const streaming = repository.appendMessage(conversation.id, {
         id: 'assistant-ai', role: 'ASSISTANT', status: 'STREAMING', content: '', now: 120
       })
-      expect(runtime.listPendingOutbox('space-ai').map((row) => row.entityType)).toEqual(['conversation'])
+      expect(runtime.outbox.listPendingOutbox('space-ai').map((row) => row.entityType)).toEqual(['conversation'])
 
       repository.updateMessage({ ...streaming, status: 'COMPLETE', content: 'done', updatedAt: 130 })
       repository.setMessagesHistoryActive([streaming.id], false, 140)
-      const pending = runtime.listPendingOutbox('space-ai')
+      const pending = runtime.outbox.listPendingOutbox('space-ai')
       expect(pending.map((row) => [row.replicationLaneId, row.entityType, row.mutationType])).toEqual([
         ['AI_HISTORY', 'conversation', 'UPSERT'],
         ['AI_HISTORY', 'message', 'UPSERT'],
@@ -175,7 +175,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
         conversationId: conversation.id, previousAssistantMessageId: original.id, requestTask: 'CHAT', now: 130
       }).assistant
       expect(identity.findByLocalId('space-ai-branches', 'message', completed.id)).toBeNull()
-      expect(runtime.listPendingOutbox('space-ai-branches').at(-1)).toMatchObject({
+      expect(runtime.outbox.listPendingOutbox('space-ai-branches').at(-1)).toMatchObject({
         entityType: 'message', mutationType: 'FIELD_SET', entitySyncId: identity.findByLocalId('space-ai-branches', 'message', original.id)?.syncId
       })
       repository.updateMessage({ ...completed, status: 'COMPLETE', content: 'Completed answer', updatedAt: 140 })
@@ -195,7 +195,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
       expect(restartedRepository.recoverInterruptedState(180).messages).toBe(1)
       expect(restartedRepository.getMessage(interrupted.id)).toMatchObject({ status: 'STOPPED', historyActive: true })
       expect(restartedRepository.getMessages(conversation.id, true).map((message) => message.id)).toEqual([interrupted.id])
-      const messages = runtime.listPendingOutbox('space-ai-branches').filter((row) => row.entityType === 'message')
+      const messages = runtime.outbox.listPendingOutbox('space-ai-branches').filter((row) => row.entityType === 'message')
       expect(messages.map((row) => [row.mutationType, JSON.parse(row.payloadJson).status ?? JSON.parse(row.payloadJson).value]))
         .toEqual([
           ['UPSERT', 'COMPLETE'], ['FIELD_SET', false], ['UPSERT', 'COMPLETE'], ['FIELD_SET', false],
@@ -219,7 +219,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
       const repository = new LlmChatRepository(database.connection, capture)
       const conversation = repository.createConversation({ id: 'branch-rollback', now: 110 })
       const original = repository.appendMessage(conversation.id, { role: 'ASSISTANT', content: 'Original', now: 120 })
-      const pending = runtime.listPendingOutbox(space)
+      const pending = runtime.outbox.listPendingOutbox(space)
       // 在写入新占位及可能的 Outbox 之后触发真实 SQLite 失败，检查整个业务事务回滚。
       database.connection.exec(`CREATE TRIGGER reject_deactivation BEFORE UPDATE OF history_active ON llm_messages
         BEGIN SELECT RAISE(ABORT, 'deactivation failed'); END`)
@@ -228,7 +228,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
       })).toThrow('deactivation failed')
       expect(repository.getMessages(conversation.id)).toEqual([original])
       expect(repository.getConversation(conversation.id)?.updatedAt).toBe(original.updatedAt)
-      expect(runtime.listPendingOutbox(space)).toEqual(pending)
+      expect(runtime.outbox.listPendingOutbox(space)).toEqual(pending)
     } finally {
       database.close()
     }
@@ -270,7 +270,7 @@ describe('R10 SYNC-1 runtime foundation', () => {
       repository.replaceConversationArticles(conversation.id, [relation])
       repository.replaceConversationArticles(conversation.id, [{ ...relation, title: 'Updated title' }])
       expect(identity.findByLocalId('space-ai-relations', 'conversation_article', relationMapping.localId)?.generation).toBe(1)
-      expect(runtime.listPendingOutbox('space-ai-relations').filter((row) => row.entityType === 'conversation_article')
+      expect(runtime.outbox.listPendingOutbox('space-ai-relations').filter((row) => row.entityType === 'conversation_article')
         .map((row) => [row.mutationType, row.entityGeneration])).toEqual([
           ['RELATION_SET', 0], ['GLOBAL_DELETE', 0], ['RELATION_SET', 1], ['RELATION_SET', 1]
         ])

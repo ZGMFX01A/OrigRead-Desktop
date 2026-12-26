@@ -6,8 +6,8 @@ import { snapshotStreamManifestIdentityJson } from './sync-snapshot-wire'
 import type { SessionBlobs } from './sync-session-blobs'
 
 interface StageSources {
-  runtime: Pick<SyncRuntimeRepository, 'findSnapshotStreamStage' | 'upsertSnapshotStreamStage' |
-    'findSnapshotStreamShard' | 'upsertSnapshotStreamShard'>
+  runtime: { snapshots: Pick<SyncRuntimeRepository['snapshots'], 'findSnapshotStreamStage' | 'upsertSnapshotStreamStage' |
+    'findSnapshotStreamShard' | 'upsertSnapshotStreamShard'> }
   session: Pick<SyncEndpointSession, 'fetchSnapshotStreamShard'>
   blobs: Pick<SessionBlobs, 'snapshot'>
   peer: string
@@ -21,7 +21,7 @@ export class StreamStage {
   async prepare(lanes: ReadonlySet<string>, purpose: 'install' | 'signature' = 'install'): Promise<(lane: string) => SyncSnapshotShardWire> {
     const { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId, shardDescriptors } = this.manifest
     const { runtime, blobs, peer } = this.deps
-    const existing = runtime.findSnapshotStreamStage(syncSpaceId, snapshotBundleId)
+    const existing = runtime.snapshots.findSnapshotStreamStage(syncSpaceId, snapshotBundleId)
     if (existing && (existing.transportPeerDeviceId !== peer ||
       snapshotStreamManifestIdentityJson(JSON.parse(existing.manifestJson)) !== snapshotStreamManifestIdentityJson(this.manifest))) {
       throw new Error('REBASE_UNSAFE: local Snapshot stream staging conflicts with a different source')
@@ -29,14 +29,14 @@ export class StreamStage {
     const now = Date.now()
     const stage = { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId, transportPeerDeviceId: peer,
       manifestJson: JSON.stringify(this.manifest), createdAt: existing?.createdAt ?? now }
-    runtime.upsertSnapshotStreamStage({ ...stage, state: 'RECEIVING', updatedAt: now })
+    runtime.snapshots.upsertSnapshotStreamStage({ ...stage, state: 'RECEIVING', updatedAt: now })
     for (const descriptor of shardDescriptors) {
       if (!lanes.has(descriptor.replicationLaneId)) continue
       const shard = this.read(descriptor) ?? await this.fetch(descriptor)
       // 升级前的安装已物化附件，重验签名只需要原分片。
       if (purpose === 'install') await blobs.snapshot('receive', syncSpaceId, shard)
     }
-    runtime.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
+    runtime.snapshots.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
     return this.loader()
   }
 
@@ -55,7 +55,7 @@ export class StreamStage {
   /** 只有真实缺页才重新向远端取数，损坏的持久分片应明确失败。 */
   private read(descriptor: SyncSnapshotShardDescriptorWire): SyncSnapshotShardWire | undefined {
     const { syncSpaceId, snapshotBundleId } = this.manifest
-    const row = this.deps.runtime.findSnapshotStreamShard(syncSpaceId, snapshotBundleId, descriptor.replicationLaneId)
+    const row = this.deps.runtime.snapshots.findSnapshotStreamShard(syncSpaceId, snapshotBundleId, descriptor.replicationLaneId)
     if (!row) return undefined
     if (row.contentHash !== descriptor.contentHash) throw new Error('SNAPSHOT_CORRUPTED: staged shard changed')
     return checkedShard(JSON.parse(row.shardJson), descriptor)
@@ -67,7 +67,7 @@ export class StreamStage {
     const { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId } = this.manifest
     if (!session.fetchSnapshotStreamShard) throw new Error('REBASE_UNSAFE: endpoint cannot provide streamed Snapshot shards')
     const shard = checkedShard(await session.fetchSnapshotStreamShard(sourceSnapshotBundleId, descriptor.replicationLaneId), descriptor)
-    runtime.upsertSnapshotStreamShard({ syncSpaceId, snapshotBundleId, replicationLaneId: descriptor.replicationLaneId,
+    runtime.snapshots.upsertSnapshotStreamShard({ syncSpaceId, snapshotBundleId, replicationLaneId: descriptor.replicationLaneId,
       contentHash: descriptor.contentHash, shardJson: JSON.stringify(shard), updatedAt: Date.now() })
     return shard
   }

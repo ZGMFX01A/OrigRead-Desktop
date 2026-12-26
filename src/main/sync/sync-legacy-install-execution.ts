@@ -37,7 +37,7 @@ export function executeLegacyInstall(deps: InstallDependencies, request: Request
   const input = scopeOf(request)
   const { syncSpaceId, snapshotBundleId, bundle, selected, now } = input
   const binding = legacyBinding(deps, input)
-  const staged = deps.runtime.findSnapshotBundle(snapshotBundleId)?.rootHash === bundle.rootHash
+  const staged = deps.runtime.snapshots.findSnapshotBundle(snapshotBundleId)?.rootHash === bundle.rootHash
   const ready = { snapshotBundleId, syncSpaceId, authorDeviceId: bundle.authorDeviceId, rootHash: bundle.rootHash, installedLanes: [...selected], now }
   const prior = staged && installedSnapshot(deps.database, binding, ready)
   if (prior) {

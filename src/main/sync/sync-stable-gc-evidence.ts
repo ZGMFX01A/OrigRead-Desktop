@@ -5,7 +5,8 @@ import type { SyncSnapshotBundleRecord } from '../../shared/sync-runtime'
 import type { DesktopGenesisSnapshotService } from './genesis-snapshot-service'
 import type { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
-import { computeActiveGrant, type SyncRuntimeRepository } from './sync-runtime-repository'
+import type { SyncRuntimeRepository } from './sync-runtime-repository'
+import { computeActiveGrant } from './sync-active-grant'
 import type { SyncStateRepository } from './sync-state-repository'
 import { verifySyncAuthSignature } from './sync-auth-wire'
 import { verifySnapshotStreamSignature } from './sync-snapshot-wire'
@@ -38,7 +39,7 @@ export function prepareGc(sources: StableSources, bundle: SyncSnapshotBundleReco
   return {
     checkpointId: authority.checkpointId,
     confirm(): SyncCoverage {
-      if (!isDeepStrictEqual(runtime.findSnapshotBundle(bundle.snapshotBundleId), bundle) ||
+      if (!isDeepStrictEqual(runtime.snapshots.findSnapshotBundle(bundle.snapshotBundleId), bundle) ||
           runtime.findDeviceIdentity()?.deviceId !== authority.device ||
           revision(runtime, bundle.syncSpaceId) !== authority.revision) {
         throw new Error('REVALIDATION_REQUIRED: GC authority or published bundle changed')
@@ -60,7 +61,7 @@ function revision(runtime: SyncRuntimeRepository, space: string): number {
 /** 未完成的 Genesis 或来自其他空间的目录条目不能成为本机压缩依据。 */
 function requireBinding(runtime: SyncRuntimeRepository, bundle: SyncSnapshotBundleRecord): void {
   const binding = runtime.findBindingBySpace(bundle.syncSpaceId)
-  const session = runtime.findGenesisSession(bundle.genesisSessionId)
+  const session = runtime.snapshots.findGenesisSession(bundle.genesisSessionId)
   if (binding?.lifecycleState !== 'ACTIVE' || session?.stage !== 'ACTIVE' ||
       session.syncSpaceId !== bundle.syncSpaceId || session.genesisBaselineId !== bundle.genesisBaselineId) {
     throw new Error('REBASE_UNSAFE: GC baseline needs an active local publication')
@@ -108,7 +109,7 @@ function legacyCoverage(sources: StableSources, bundle: SyncSnapshotBundleRecord
   if (!valid) throw new Error('SNAPSHOT_CORRUPTED: legacy GC signing proof or shard is invalid')
   for (const item of required) requireBlob(blobs, item)
   return () => {
-    if (!isDeepStrictEqual(runtime.listSnapshotShardDescriptors(snapshotBundleId), manifest.shardDescriptors)) {
+    if (!isDeepStrictEqual(runtime.snapshots.listSnapshotShardDescriptors(snapshotBundleId), manifest.shardDescriptors)) {
       throw new Error('REVALIDATION_REQUIRED: GC shard descriptors changed')
     }
     return manifest.coverage

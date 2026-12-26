@@ -41,7 +41,7 @@ function acceptRecovery(services: LanSnapshots, request: LanSpaceRequest): LanRe
   const { acceptance } = parseBody<{ acceptance?: SyncAuthProtocolObject }>(body)
   if (!acceptance) throw new LanFailure(400, 'SNAPSHOT_INCOMPATIBLE', 'Recovery acceptance is required')
   const snapshotBundleId = segments[4]!
-  const bundle = services.runtime.findSnapshotBundle(snapshotBundleId)
+  const bundle = services.runtime.snapshots.findSnapshotBundle(snapshotBundleId)
   if (!bundle || bundle.syncSpaceId !== syncSpaceId || bundle.snapshotClass !== 'BOOTSTRAP_RECOVERY') {
     throw new LanFailure(409, 'SNAPSHOT_INCOMPATIBLE', 'BOOTSTRAP_RECOVERY Snapshot candidate was not found in this Sync Space')
   }

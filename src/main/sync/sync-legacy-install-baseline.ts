@@ -36,7 +36,7 @@ export function verifyWorkingSources(deps: InstallDependencies, input: LegacyIns
 /** 保存全部签名分片，包括本次未投影的范围。 */
 function persistShard(deps: InstallDependencies, input: LegacyInstall, shard: SyncSnapshotShardWire): void {
   const { bundle, now } = input
-  deps.runtime.upsertSnapshotShard({
+  deps.runtime.snapshots.upsertSnapshotShard({
     snapshotBundleId: bundle.snapshotBundleId,
     syncSpaceId: bundle.syncSpaceId,
     replicationLaneId: shard.replicationLaneId as SyncReplicationLane,

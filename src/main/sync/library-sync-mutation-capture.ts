@@ -73,7 +73,7 @@ export class DesktopLibrarySyncMutationCapture {
     const { runtime, database } = this.ports
     const marker = database.prepare(`SELECT completed_at FROM sync_space_join_bootstrap
       WHERE sync_space_id=? AND local_account_id=?`).get(space, accountId)
-    if (!marker && runtime.findLatestGenesisSession(space)?.stage !== 'ACTIVE') return true
+    if (!marker && runtime.snapshots.findLatestGenesisSession(space)?.stage !== 'ACTIVE') return true
     const device = runtime.findDeviceIdentity()
     if (!device) throw new Error('Active Sync Space has no device identity')
     return Boolean(database.prepare(`SELECT 1 FROM sync_operation_log

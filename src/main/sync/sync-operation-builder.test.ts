@@ -38,7 +38,7 @@ describe('SYNC-2 operation builder', () => {
         actorIncarnationId: 'actor-1', syncSpaceId: 'space-1', deviceId: 'device-1',
         status: 'ACTIVE', createdAt: 1, retiredAt: null
       })
-      runtime.insertOutbox({
+      runtime.outbox.insertOutbox({
         outboxId: 'actor-1:ARTICLE_STATE:1', syncSpaceId: 'space-1', actorIncarnationId: 'actor-1',
         replicationLaneId: 'ARTICLE_STATE', sequence: 1, entityType: 'article', entitySyncId: 'article-1',
         entityGeneration: 0, mutationType: 'FIELD_SET', payloadSchemaVersion: 1,
@@ -74,7 +74,7 @@ describe('SYNC-2 operation builder', () => {
         actorIncarnationId: 'actor-1', syncSpaceId: 'space-1', deviceId: 'device-1',
         status: 'ACTIVE', createdAt: 1, retiredAt: null
       })
-      runtime.insertOutbox({
+      runtime.outbox.insertOutbox({
         outboxId: 'actor-1:ARTICLE_STATE:1', syncSpaceId: 'space-1', actorIncarnationId: 'actor-1',
         replicationLaneId: 'ARTICLE_STATE', sequence: 1, entityType: 'article', entitySyncId: 'article-1',
         entityGeneration: 0, mutationType: 'FIELD_SET', payloadSchemaVersion: 1,

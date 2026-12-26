@@ -493,7 +493,7 @@ function preferencePair(local: ReturnType<typeof fixture>) {
   apply(operation(1, { targetEntityType: 'feed', leftSyncId: 'remote-feed', rightSyncId: 'alias-feed',
     leftGeneration: GENERATION, rightGeneration: GENERATION }, { entityType: 'alias_edge', replicationLaneId: 'CORE_META' }))
   apply(change('remote-feed', true))
-  const pending = () => runtime.listPendingOutbox('space').filter(row => row.entityType === type)
+  const pending = () => runtime.outbox.listPendingOutbox('space').filter(row => row.entityType === type)
   return { capture, reconciler, type, change, pending }
 }
 

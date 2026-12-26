@@ -63,7 +63,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     const { activate, capture, runtime } = fixture()
     activate()
     expect(capture.library.bootstrapCurrentLibraryState(1)).toBe(true)
-    const rows = runtime.listPendingOutbox(SPACE)
+    const rows = runtime.outbox.listPendingOutbox(SPACE)
     const payload = (type: string) => JSON.parse(rows.find(row => row.entityType === type)!.payloadJson)
     expect(payload('group')).toMatchObject({ fields: { name: 'Default' } })
     expect(payload('feed')).toMatchObject({
@@ -99,7 +99,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     prepare.mockRestore()
     library.upsertArticle({ ...article, title: 'Changed' })
     library.upsertArticle({ ...article, title: 'Only title' })
-    const changes = runtime.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')
+    const changes = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')
     expect(changes).toHaveLength(2)
     expect(JSON.parse(changes[1]!.payloadJson)).toEqual({ fields: { title: 'Only title' } })
     expect(Object.keys(JSON.parse(changes[1]!.observedEntityVersionJson!))).toEqual(['title'])
@@ -115,7 +115,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     library.setArticleStarredBatchForAccount(1, ['a', 'b'], true)
     expect(writes).toHaveBeenCalledTimes(1)
     expect(witness.highWater(actorIncarnationId, 'ARTICLE_STATE')).toBe(2)
-    const rows = runtime.listPendingOutbox(SPACE)
+    const rows = runtime.outbox.listPendingOutbox(SPACE)
     expect(rows.map(row => row.sequence)).toEqual([1, 2])
     expect(JSON.parse(rows[0]!.causalContextJson).lanes).toEqual([])
     expect(JSON.parse(rows[1]!.causalContextJson).lanes).toEqual([
@@ -131,7 +131,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
       WHEN NEW.sequence=2 BEGIN SELECT RAISE(ABORT,'second write failed'); END`)
     expect(() => library.setArticleStarredBatchForAccount(1, ['a', 'article-force'], true)).toThrow('second write failed')
     expect(witness.highWater(actorIncarnationId, 'ARTICLE_STATE')).toBe(2)
-    expect(runtime.listPendingOutbox(SPACE)).toEqual([])
+    expect(runtime.outbox.listPendingOutbox(SPACE)).toEqual([])
     expect(sql.prepare('SELECT 1 FROM sync_field_version').get()).toBeUndefined()
     expect(sql.prepare('SELECT 1 FROM sync_identity_mapping').get()).toBeUndefined()
     expect(sql.prepare('SELECT 1 FROM articles WHERE is_starred=1').get()).toBeUndefined()
@@ -140,7 +140,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     afterEachCleanup.push(() => reopened.close())
     const next = libraryMutationFixture(reopened, root, secrets)
     next.library.setArticleStarred('a', true)
-    const [row] = next.runtime.listPendingOutbox(SPACE)
+    const [row] = next.runtime.outbox.listPendingOutbox(SPACE)
     expect(row!.actorIncarnationId).not.toBe(actorIncarnationId)
     expect(row!.sequence).toBe(1)
   })
@@ -155,7 +155,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     expect(() => capture.library.capture(1, write)).toThrow(SyncActorRollbackDetectedError)
     expect(write).toHaveBeenCalledTimes(1)
     expect(sql.prepare("SELECT 1 FROM groups WHERE name='changed'").get()).toBeUndefined()
-    expect(runtime.listPendingOutbox(SPACE)).toEqual([])
+    expect(runtime.outbox.listPendingOutbox(SPACE)).toEqual([])
   })
 
   it('keeps body references generation-scoped, skips missing rows and rolls back a failed eviction', () => {
@@ -182,7 +182,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
         VALUES('feed-force',1,'1$origread_app_default_group','Again','https://example.com/force','rss',1,1);
       INSERT INTO articles(id,account_id,feed_id,title,created_at,updated_at) VALUES('article-force',1,'feed-force','Again',1,1)`))
     library.setArticleFullContent(id, text)
-    const rows = runtime.listPendingOutbox(SPACE).filter(row => row.mutationType === 'FIELD_SET')
+    const rows = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.mutationType === 'FIELD_SET')
     expect(rows.map(row => row.entityGeneration)).toEqual([0, 1])
     expect(rows[1]!.observedEntityVersionJson).toBe('{}')
     expect(rows[1]!.payloadJson).not.toContain(text)
@@ -198,7 +198,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     expect(library.getRssHubSourceUrl('feed-force')).toBe(source)
     const builder = new DesktopOperationBuilder(runtime, { strictAuth: false })
     expect(() => builder.buildPending(SPACE)).toThrow(/CREDENTIAL_REQUIRED: sourceUrl/)
-    expect(runtime.listPendingOutbox(SPACE).some(row => row.entityType === 'rsshub_subscription_source')).toBe(true)
+    expect(runtime.outbox.listPendingOutbox(SPACE).some(row => row.entityType === 'rsshub_subscription_source')).toBe(true)
   })
 
   it('repairs feed-scoped settings once and preserves unrelated rules', () => {
@@ -222,7 +222,7 @@ describe('DesktopLibrarySyncMutationCapture', () => {
     reconciler.reconcile(SPACE)
     expect(filters.getAll().map(rule => rule.keyword)).toEqual(['global'])
     expect(preferences.get(feedId)).toBeNull()
-    const deleted = runtime.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
+    const deleted = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
     expect(deleted.map(row => row.entityType).sort()).toEqual(['article','feed','filter_rule','website_parse_preference'])
   })
 
@@ -255,7 +255,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     })).toThrow('cancel edit')
     expect(witness.highWater(actorIncarnationId, 'ARTICLE_STATE')).toBe(3)
     library.setArticleStarred('article-force', false)
-    const next = runtime.listPendingOutbox(SPACE).find(row => row.actorIncarnationId !== actorIncarnationId)!
+    const next = runtime.outbox.listPendingOutbox(SPACE).find(row => row.actorIncarnationId !== actorIncarnationId)!
     expect(next.sequence).toBe(1)
     expect(JSON.parse(next.causalContextJson).lanes).toContainEqual({
       replicationLaneId: 'ARTICLE_STATE', actors: [{ actorIncarnationId, prefix: 2 }]
@@ -276,7 +276,7 @@ describe('Local mutation identity and rollback boundaries', () => {
       versionToken: SyncVersionToken.operation(actorIncarnationId, 'LIBRARY', invalid.sequence)
     })
     expect(capture.library.bootstrapCurrentLibraryState(1)).toBe(true)
-    const restored = runtime.listPendingOutbox(SPACE).find(row => row.entityType === 'group' && row.entityGeneration === 1)!
+    const restored = runtime.outbox.listPendingOutbox(SPACE).find(row => row.entityType === 'group' && row.entityGeneration === 1)!
     expect(restored.actorIncarnationId).not.toBe(actorIncarnationId)
     expect(JSON.parse(restored.causalContextJson).lanes).toContainEqual({
       replicationLaneId: 'LIBRARY', actors: [{ actorIncarnationId, prefix: invalid.sequence - 1 }]
@@ -291,7 +291,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     const feed = library.getFeedById('feed-force')!
     library.upsertFeed({ ...feed, id: 'other', url: 'https://example.com/other', groupId: 'target' })
     library.upsertFeed({ ...feed, groupId: 'target' })
-    const rows = runtime.listPendingOutbox(SPACE)
+    const rows = runtime.outbox.listPendingOutbox(SPACE)
     expect(rows.filter(row => row.entityType === 'group')).toHaveLength(2)
     const move = rows.filter(row => row.entityType === 'feed').at(-1)!
     expect(JSON.parse(move.payloadJson)).toEqual({ fields: { groupSyncId: expect.any(String), groupGeneration: 0 } })
@@ -310,7 +310,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     blobs.addReference(SPACE, 'ARTICLE_STATE', 'article', sibling, 0, ref.referenceKind, ref.manifest.hash)
     blobs.addReference(SPACE, 'ARTICLE_STATE', 'article', sibling, 1, ref.referenceKind, ref.manifest.hash)
     library.deleteFeed('feed-force')
-    const deletes = runtime.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
+    const deletes = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
     expect(deletes.filter(row => row.entityType === 'article')).toHaveLength(1)
     const history = sql.prepare("SELECT entity_sync_id,source_operation_id FROM sync_entity_tombstone WHERE entity_type='article'").all()
     expect(history.map(row => row.entity_sync_id).sort()).toEqual([original.syncId, sibling].sort())
@@ -334,9 +334,9 @@ describe('Local mutation identity and rollback boundaries', () => {
     state.fields.upsert({ ...generation, entitySyncId: 'different-parent-generation', valueJson: '1' })
     library.deleteArticlesByFeed('feed-force')
     expect(sql.prepare('SELECT 1 FROM articles').get()).toBeUndefined()
-    expect(runtime.listPendingOutbox(SPACE).some(row => row.mutationType === 'GLOBAL_DELETE')).toBe(false)
+    expect(runtime.outbox.listPendingOutbox(SPACE).some(row => row.mutationType === 'GLOBAL_DELETE')).toBe(false)
     library.deleteFeed('feed-force')
-    const deletes = runtime.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
+    const deletes = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
     const children = deletes.filter(row => row.entityType === 'article')
     expect(children.map(row => row.entitySyncId)).toEqual([article.syncId])
     const feed = deletes.find(row => row.entityType === 'feed')!
@@ -357,7 +357,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     })
     library.setRssHubSourceUrl('feed-force', 'rsshub://new/route')
     expect(identities.findBySyncId(SPACE, type, config)?.generation).toBe(5)
-    expect(runtime.listPendingOutbox(SPACE).find(row => row.entitySyncId === config)?.entityGeneration).toBe(5)
+    expect(runtime.outbox.listPendingOutbox(SPACE).find(row => row.entitySyncId === config)?.entityGeneration).toBe(5)
   })
 
   it('does not echo a sparse alias preference or its explicit absent successor', () => {
@@ -388,7 +388,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     version(sibling, 3, { __syncAbsent: true })
     store.delete(feed.localId)
     expect(capture.config.reconcile(1, source)).toBe(0)
-    expect(runtime.listPendingOutbox(SPACE).filter(row => row.entityType === type)).toEqual([])
+    expect(runtime.outbox.listPendingOutbox(SPACE).filter(row => row.entityType === type)).toEqual([])
   })
 
   it('restores both file documents when the second sidecar fails and removes legacy feed keys on success', () => {
@@ -399,7 +399,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     const filters = new ArticleFilterRepository(join(root, 'filters.json'))
     const preferences = new WebsiteParsePreferenceRepository(join(root, 'pref.json'))
     capture.config.capture(1, { type: 'filter_rule', store: filters }, () => filters.add('legacy', 'KEYWORD', feed.syncId))
-    const rule = runtime.listPendingOutbox(SPACE).find(row => row.entityType === 'filter_rule')!
+    const rule = runtime.outbox.listPendingOutbox(SPACE).find(row => row.entityType === 'filter_rule')!
     expect(JSON.parse(rule.payloadJson).fields.feedSyncId).toBe(feed.syncId)
     preferences.setDynamicRenderingEnabled(feed.localId, true)
     const before = [filters.exportRawState(), preferences.exportRawState()]
@@ -409,7 +409,7 @@ describe('Local mutation identity and rollback boundaries', () => {
     const cleanup = () => reconciler.cleanup(1, new Set([feed.localId]))
     expect(cleanup).toThrow('preference failed')
     expect([filters.exportRawState(), preferences.exportRawState()]).toEqual(before)
-    expect(runtime.listPendingOutbox(SPACE).some(row => row.mutationType === 'GLOBAL_DELETE')).toBe(false)
+    expect(runtime.outbox.listPendingOutbox(SPACE).some(row => row.mutationType === 'GLOBAL_DELETE')).toBe(false)
     sql.exec('DROP TRIGGER fail_preference')
     cleanup()
     expect(filters.getAll()).toEqual([])
@@ -445,10 +445,10 @@ describe('Article relation evidence after local cleanup', () => {
     expect(state.fields.find({ syncSpaceId: SPACE, entityType: 'article', entitySyncId: id, fieldId: 'feedSyncId' })).toBeNull()
     // 复现旧版已经清空缓存、无私有见证的存量库。
     sql.prepare('DELETE FROM articles WHERE feed_id=? AND account_id=1').run('feed-force')
-    expect(runtime.listPendingOutbox(SPACE)).toEqual([])
+    expect(runtime.outbox.listPendingOutbox(SPACE)).toEqual([])
     const componentLookup = vi.spyOn(aliases, 'componentMembers')
     library.deleteFeed('feed-force')
-    const rows = runtime.listPendingOutbox(SPACE)
+    const rows = runtime.outbox.listPendingOutbox(SPACE)
     expect(rows.filter(row => row.entityType === 'article')).toMatchObject([
       { entitySyncId: id, mutationType: 'GLOBAL_DELETE' }
     ])
@@ -472,17 +472,17 @@ describe('Article relation evidence after local cleanup', () => {
       expect(notify).not.toHaveBeenCalled()
     } finally { changes.stop() }
     expect(keys()).toHaveLength(1)
-    expect(runtime.listPendingOutbox(SPACE)).toEqual([])
+    expect(runtime.outbox.listPendingOutbox(SPACE)).toEqual([])
     const next = service.runPaged({ ...input, now: input.now + 1 })
     expect(store.lifecycle.collect({ space: SPACE, now: input.now + AFTER_RETENTION_MS, protected: new Set() })).toBe(1)
     expect(store.find(first.snapshotBundleId)).toBeNull()
     expect(store.find(next.snapshotBundleId)?.state).toBe('VERIFIED')
     expect(sql.prepare('SELECT 1 FROM sync_paged_snapshot_record WHERE record_json LIKE ?')
       .get('%' + EVICTED_PARENT_PREFIX + '%')).toBeUndefined()
-    const fallback = vi.spyOn(runtime, 'observedArticleBundles')
+    const fallback = vi.spyOn(runtime.snapshots, 'observedArticleBundles')
     library.deleteFeed('feed-force')
     expect(fallback).not.toHaveBeenCalled()
-    expect(runtime.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')).toMatchObject([
+    expect(runtime.outbox.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')).toMatchObject([
       { entitySyncId: id, mutationType: 'GLOBAL_DELETE' }
     ])
     expect(keys()).toHaveLength(0)
@@ -503,10 +503,10 @@ describe('Article relation evidence after local cleanup', () => {
     expect(library.getArticleById('article-force')).not.toBeNull()
     sql.exec('DROP TRIGGER fail_witness')
     library.deleteNonStarredArticlesForAccount(1)
-    expect(runtime.listPendingOutbox(SPACE)).toEqual([])
-    expect(runtime.observedArticleBundles(SPACE)).toEqual({ paged: [], legacy: [] })
+    expect(runtime.outbox.listPendingOutbox(SPACE)).toEqual([])
+    expect(runtime.snapshots.observedArticleBundles(SPACE)).toEqual({ paged: [], legacy: [] })
     library.deleteFeed('feed-force')
-    expect(runtime.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')).toMatchObject([
+    expect(runtime.outbox.listPendingOutbox(SPACE).filter(row => row.entityType === 'article')).toMatchObject([
       { mutationType: 'GLOBAL_DELETE' }
     ])
   })
@@ -535,7 +535,7 @@ describe('Article relation evidence after local cleanup', () => {
     sql.exec("UPDATE articles SET feed_id='target' WHERE id='article-force'")
     library.deleteArticlesByFeed('target')
     library.deleteFeed('feed-force')
-    const childDeletes = () => runtime.listPendingOutbox(SPACE).filter(row =>
+    const childDeletes = () => runtime.outbox.listPendingOutbox(SPACE).filter(row =>
       row.entityType === 'article' && row.mutationType === 'GLOBAL_DELETE')
     expect(childDeletes()).toHaveLength(0)
     library.deleteFeed('target')
@@ -562,6 +562,6 @@ describe('Article relation evidence after local cleanup', () => {
       leftGeneration: 0, rightGeneration: 0 })
     expect(capture.config.reconcile(1, source)).toBe(0)
     expect(store.getUserSyncState(first.localId)?.preferredRuleId).toBe('original')
-    expect(runtime.listPendingOutbox(SPACE).filter(row => row.entityType === source.type)).toHaveLength(2)
+    expect(runtime.outbox.listPendingOutbox(SPACE).filter(row => row.entityType === source.type)).toHaveLength(2)
   })
 })

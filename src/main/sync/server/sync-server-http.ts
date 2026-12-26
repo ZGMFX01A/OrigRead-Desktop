@@ -6,7 +6,7 @@ import type { SyncBlobChunk, SyncAuthProtocolObject } from '../../../shared/sync
 import { SyncServerError, SyncServerStore, SYNC_SERVER_CAPABILITIES, type SyncServerStoreOptions } from './sync-server-store'
 import { parseJson, ServerJsonRoutes } from './server-json-routes'
 import { isStorageFailure } from './server-error'
-import { computeActiveGrant } from '../sync-runtime-repository'
+import { computeActiveGrant } from '../sync-active-grant'
 import {
   HEADER_DEVICE_ID,
   HEADER_NONCE,

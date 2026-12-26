@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it, onTestFinished } from 'vitest'
-import { toSyncOperationEnvelope } from '../../shared/sync-protocol'
+import { toSyncOperationEnvelope, type SyncAuthProtocolObject } from '../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { DesktopDatabase } from '../database/database'
 import { MemorySecretStore } from '../security/secret-store'
+import { computeActiveGrant } from './sync-active-grant'
+import { operationRecordFromWire } from './sync-operation-wire'
 import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
@@ -131,7 +133,7 @@ it('已读 Outbox 在读取授权前占用写槽，日志与 BUILT 状态一起�
   const syncSpaceId = root.syncSpaceId
   setup.insertActor({ actorIncarnationId: 'actor', syncSpaceId, deviceId: root.ownerDeviceId,
     status: 'ACTIVE', createdAt: 1, retiredAt: null })
-  setup.insertOutbox({
+  setup.outbox.insertOutbox({
     outboxId: 'actor:ARTICLE_STATE:1', syncSpaceId, actorIncarnationId: 'actor', replicationLaneId: 'ARTICLE_STATE',
     sequence: 1, entityType: 'article', entitySyncId: 'article', entityGeneration: 0, mutationType: 'FIELD_SET',
     payloadSchemaVersion: 1, payloadJson: '{"field":"isUnread","value":false}', observedEntityVersionJson: null,
@@ -253,4 +255,44 @@ it('嵌套写入触发 SQLite 整体自动回滚时，保留原始主键冲突',
   expect(database.isTransaction).toBe(false)
   expect(database.prepare('SELECT id FROM worker_progress').all()).toHaveLength(0)
   advance()
+})
+
+it('乱序重建授权：移交后原所有者仍是成员，撤销、重授与恢复以最新任期为准', () => {
+  const { database } = openWal()
+  const runtime = new SyncRuntimeRepository(database)
+  const { root } = seedOwner(runtime, new SyncStateRepository(database))
+  // 仅验证已验签对象的折叠，不将合成的顺序样本写入账本。
+  const transfer: SyncAuthProtocolObject = { ...root, objectType: 'OWNER_TRANSFER', authObjectId: 't',
+    authSequence: 0, authEpoch: 1, targetDeviceId: 'next', ownerDeviceId: 'next' }
+  const revoke: SyncAuthProtocolObject = { ...transfer, objectType: 'MEMBER_REVOKE', authObjectId: 'r',
+    authSequence: 1, authorDeviceId: 'next', targetDeviceId: 'owner' }
+  const grant: SyncAuthProtocolObject = { ...revoke, objectType: 'MEMBER_GRANT', authObjectId: 'g', authSequence: 2 }
+  const recovery: SyncAuthProtocolObject = { ...grant, objectType: 'OWNER_RECOVERY', authObjectId: 'restore',
+    ownerDeviceId: 'owner', authEpoch: 2, authSequence: 0 }
+  expect(computeActiveGrant([transfer, root], 'owner')).toEqual({
+    authGrantId: root.authObjectId, authEpoch: 1, isOwner: false
+  })
+  expect(computeActiveGrant([revoke, root, transfer], 'owner')).toBeNull()
+  const history = [grant, revoke, transfer, root]
+  expect(computeActiveGrant(history, 'owner')).toEqual({ authGrantId: 'g', authEpoch: 1, isOwner: false })
+  expect(computeActiveGrant([recovery, ...history], 'owner')).toEqual({
+    authGrantId: 'restore', authEpoch: 2, isOwner: true
+  })
+  expect(computeActiveGrant([recovery, ...history], 'next')).toEqual({ authGrantId: 't', authEpoch: 2, isOwner: false })
+  expect(history.map(entry => entry.authSequence)).toEqual([2, 1, 0, 0])
+})
+
+it('大量历史写者的远端前缀不耗尽 SQL 变量，按已确认序号过滤且提前收页后能继续写入', () => {
+  const { database } = openWal()
+  const runtime = new SyncRuntimeRepository(database)
+  const signed = signedOperation(seedOwner(runtime, new SyncStateRepository(database)))
+  const record = operationRecordFromWire(signed, 1)
+  runtime.insertOperationIgnore(record)
+  // 旧查询每位写者占三处绑定，超过桌面 SQLite 的 32766 个变量上限。
+  const previous = Object.fromEntries(Array.from({ length: 11000 }, (_, i) => ['retired-' + i, 1]))
+  const received = { ARTICLE_STATE: { ...previous, actor: 0 } }
+  expect(runtime.listPushableOperations('space', received, { limit: 1 })).toEqual([record])
+  expect(runtime.listPushableOperations('space', { ARTICLE_STATE: { actor: 1 } })).toEqual([])
+  expect(runtime.listPushableOperations('space', {}, { include: () => false })).toEqual([])
+  runtime.writeTransaction(() => database.exec('INSERT INTO worker_progress DEFAULT VALUES'))
 })

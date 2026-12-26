@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncWritableActorContext } from '../../shared/sync-runtime'
-import type { SyncLaneWriterStateRecord } from './sync-runtime-repository'
+import type { SyncLaneWriterStateRecord } from './sync-writer-journal'
 import { parseOperationVersionToken } from './sync-version-token'
 
 /** 默认分组不能被本地删除；存活的默认行与同代 tombstone 并存说明旧捕获曾误删它。 */

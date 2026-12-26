@@ -2,7 +2,8 @@ import type { SyncAuthProtocolObject, SyncCoverage, SyncEndpointSession } from '
 import type { DesktopAuthLedgerService } from './sync-auth-ledger'
 import { canonicalAuthObjectContent } from './sync-auth-wire'
 import type { DesktopSyncOperationSigner } from './sync-operation-signer'
-import { computeActiveGrant, type SyncRuntimeRepository } from './sync-runtime-repository'
+import type { SyncRuntimeRepository } from './sync-runtime-repository'
+import { computeActiveGrant } from './sync-active-grant'
 import type { SyncStateRepository } from './sync-state-repository'
 
 interface AuthSources {

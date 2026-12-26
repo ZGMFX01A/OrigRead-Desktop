@@ -66,7 +66,7 @@ export function isolateInterruptedInstalls(runtime: SyncRuntimeRepository, jobs:
 
 /** 缺少传输 stage 不代表来自本机。旧版仅允许本机签名且确有原始 Genesis 切点的视图。 */
 function requireLocalOrigin(runtime: SyncRuntimeRepository, manifest: SyncPagedSnapshotManifest): void {
-  const source = runtime.findSnapshotBundle(manifest.sourceSnapshotBundleId)
+  const source = runtime.snapshots.findSnapshotBundle(manifest.sourceSnapshotBundleId)
   const cut = runtime.databaseHandle().prepare(`SELECT 1 FROM sync_genesis_session
     WHERE sync_space_id=? AND genesis_baseline_id=? AND cross_db_cut_id=?`)
     .get(manifest.syncSpaceId, manifest.genesisBaselineId, manifest.crossDbCutId)
@@ -82,7 +82,7 @@ function originalPeer(sources: Sources, round: Round, input: {
 }): string {
   const { runtime, state } = sources
   const { manifest, account } = input
-  const stage = runtime.findSnapshotStreamStage(round.space, manifest.snapshotBundleId)
+  const stage = runtime.snapshots.findSnapshotStreamStage(round.space, manifest.snapshotBundleId)
   const local = 'local:' + account
   if (input.peer === local) return local
   const peer = input.peer ?? stage?.transportPeerDeviceId

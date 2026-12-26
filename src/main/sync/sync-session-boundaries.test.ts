@@ -113,7 +113,7 @@ describe('会话回执与待处理依赖', () => {
       insert.run('second', 2, JSON.stringify({ causalContextJson: JSON.stringify({
         observedGenesisBaselinesByLane: { AI_HISTORY: ['unseen'] }
       }) }))
-      const inbox = new SessionInbox({ runtime, state, apply: { applyPending: vi.fn() }, progress: { applied: vi.fn() } },
+      const inbox = new SessionInbox({ snapshots: runtime.snapshots, state, apply: { applyPending: vi.fn() }, progress: { applied: vi.fn() } },
         { space: 'space', now: 1, limits: { maxOperations: 1, maxBatches: 1, maxBlobChunkBytes: 1 } })
       expect(inbox.hasMissingGenesis({ AI_HISTORY: 'PAUSED' })).toBe(false)
       expect(inbox.hasMissingGenesis({})).toBe(true)

@@ -28,8 +28,9 @@ export function prepareLegacyTail(deps: InstallRepositories, input: LegacyInstal
     persistRecoveryCapsule(deps, input, { previous, reason: 'LOCAL_RECOVERY_SNAPSHOT_REQUIRED' })
     throw new SyncLocalRecoverySnapshotRequiredError('LOCAL_RECOVERY_REQUIRED: target Snapshot is behind locally compacted stable history')
   }
-  const retained = runtime.listPushableOperations(syncSpaceId, bundle.coverage, Number.MAX_SAFE_INTEGER,
-    operation => selected.has(operation.replicationLaneId))
+  const retained = runtime.listPushableOperations(syncSpaceId, bundle.coverage, {
+    limit: Number.MAX_SAFE_INTEGER, include: operation => selected.has(operation.replicationLaneId)
+  })
   // 重取当前有效日志以包含崩溃后新增的操作，同时不得丢失旧胶囊仍要求重放的签名历史。
   if (interrupted) requireOriginalTail(interrupted.operations, retained)
   requireContinuousTail(input, previous.retained, retained)

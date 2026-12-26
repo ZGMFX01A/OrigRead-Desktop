@@ -3074,9 +3074,9 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   const jobs = new SyncSnapshotJobs({ path: snapshotDatabasePath, userData: userDataPath,
     workerUrl: new URL('./sync-snapshot-install-worker.js', import.meta.url),
     blobRoot: syncLocalBlobStore.getRoot(), completed: input => {
-      const stage = syncRuntimeRepository.findSnapshotStreamStage(input.space, input.manifest.snapshotBundleId)
+      const stage = syncRuntimeRepository.snapshots.findSnapshotStreamStage(input.space, input.manifest.snapshotBundleId)
       if (stage && stage.transportPeerDeviceId === input.peer) {
-        syncRuntimeRepository.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
+        syncRuntimeRepository.snapshots.upsertSnapshotStreamStage({ ...stage, state: 'READY', updatedAt: Date.now() })
       }
     }, published: input => {
       recoverInterruptedChats()

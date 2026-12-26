@@ -87,7 +87,7 @@ export class SessionPush {
   private prepare(): void {
     const { runtime, builder, signer, progress } = this.deps
     const { space, now, limits } = this.round
-    for (let batch = 0; runtime.listPendingOutbox(space, 1).length ||
+    for (let batch = 0; runtime.outbox.listPendingOutbox(space, 1).length ||
       runtime.listOperationsByStatus(space, 'AWAITING_SIGNATURE', 1).length; batch++) {
       if (batch >= limits.maxBatches) {
         progress.continueLater()
@@ -115,10 +115,12 @@ export class SessionPush {
   /** 在已签名上界内查缺口；同轮稀疏回执只排除确切 ID。 */
   private batch(target: SyncCoverage): SyncOperationEnvelope[] {
     const { runtime, scope } = this.deps
-    return runtime.listPushableOperations(this.round.space, this.received, this.round.limits.maxOperations, operation =>
-      laneIsEnabled(scope.policy, operation.replicationLaneId) && !this.acknowledged.has(operation.operationId) &&
-      operation.sequence <= (target[operation.replicationLaneId]?.[operation.actorIncarnationId] ?? 0)
-    ).map(record => toSyncOperationEnvelope(record))
+    return runtime.listPushableOperations(this.round.space, this.received, {
+      limit: this.round.limits.maxOperations,
+      include: operation => laneIsEnabled(scope.policy, operation.replicationLaneId) &&
+        !this.acknowledged.has(operation.operationId) &&
+        operation.sequence <= (target[operation.replicationLaneId]?.[operation.actorIncarnationId] ?? 0)
+    }).map(record => toSyncOperationEnvelope(record))
   }
 
   /** 配置出口验证和必需附件上传均须先于远端日志提交。 */

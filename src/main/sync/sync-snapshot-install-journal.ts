@@ -73,10 +73,10 @@ export function rememberLegacyAuthor(database: DatabaseSync, verified: SyncSnaps
 
 /** 本机自装不能覆盖捕获会话；只有原空间、原根、原基线及同一 cut 能继续用原会话导出。 */
 function originalSession(runtime: SyncRuntimeRepository, bundle: SyncSnapshotBundleWire | SyncPagedSnapshotManifest): string {
-  const existing = runtime.findSnapshotBundle(bundle.snapshotBundleId)
+  const existing = runtime.snapshots.findSnapshotBundle(bundle.snapshotBundleId)
   if (!existing || existing.rootHash !== bundle.rootHash || existing.syncSpaceId !== bundle.syncSpaceId ||
     existing.genesisBaselineId !== bundle.genesisBaselineId) return bundle.snapshotBundleId
-  const session = runtime.findGenesisSession(existing.genesisSessionId)
+  const session = runtime.snapshots.findGenesisSession(existing.genesisSessionId)
   if (session?.syncSpaceId === bundle.syncSpaceId && session.genesisBaselineId === bundle.genesisBaselineId &&
     session.crossDbCutId === bundle.crossDbCutId) return session.genesisSessionId
   return bundle.snapshotBundleId
@@ -85,7 +85,7 @@ function originalSession(runtime: SyncRuntimeRepository, bundle: SyncSnapshotBun
 /** 分页和旧包都保留完整签名目录；只有旧包在缺失创世引用时沿用包 ID。 */
 export function persistSnapshotCatalog(runtime: SyncRuntimeRepository, bundle: SyncSnapshotBundleWire | SyncPagedSnapshotManifest,
   now: number): void {
-  runtime.upsertSnapshotBundle({
+  runtime.snapshots.upsertSnapshotBundle({
     snapshotBundleId: bundle.snapshotBundleId,
     syncSpaceId: bundle.syncSpaceId,
     genesisSessionId: originalSession(runtime, bundle),

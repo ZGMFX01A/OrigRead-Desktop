@@ -696,7 +696,7 @@ it.each(['bundle', 'stream'])('Android 旧列表按原身份重建订阅、文�
   expect(target.sql.prepare('SELECT id,feed_id,full_content_html FROM articles').all()).toEqual([
     { id: localArticle.localId, feed_id: localFeed.localId, full_content_html: body }
   ])
-  expect(target.runtime.observedGenesisBaselinesByLane('space').ARTICLE_STATE)
+  expect(target.runtime.snapshots.observedGenesisBaselinesByLane('space').ARTICLE_STATE)
     .toEqual(expect.arrayContaining([initial.genesisBaselineId, original.genesisBaselineId]))
   expect(() => target.installer.activateAfterTail(1, before)).toThrow('installed root')
   expect(target.runtime.findBinding(1)?.lifecycleState).toBe('STAGING')

@@ -75,7 +75,7 @@ function stageManifest(dependencies: Dependencies, request: RouteRequest): Route
   requireIdentity(manifest, request)
   requireAuthor(dependencies, manifest)
   requirePolicy(dependencies, manifest)
-  const existing = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)
+  const existing = dependencies.runtime.snapshots.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)
   const encoded = canonicalJson(JSON.stringify(manifest))
   if (existing && (existing.transportPeerDeviceId !== request.remoteDeviceId || canonicalJson(existing.manifestJson) !== encoded)) {
     throw new Error('SNAPSHOT_CONFLICT: Snapshot manifest has another transport source')
@@ -91,7 +91,7 @@ function stageManifest(dependencies: Dependencies, request: RouteRequest): Route
     const store = dependencies.genesis.pagedSnapshotStore
     store.stageTransfer(manifest, request.remoteDeviceId, now)
     store.lifecycle.pin(manifest.snapshotBundleId, request.remoteDeviceId, now)
-    dependencies.runtime.upsertSnapshotStreamStage({ syncSpaceId: request.syncSpaceId, snapshotBundleId: manifest.snapshotBundleId,
+    dependencies.runtime.snapshots.upsertSnapshotStreamStage({ syncSpaceId: request.syncSpaceId, snapshotBundleId: manifest.snapshotBundleId,
       sourceSnapshotBundleId: manifest.sourceSnapshotBundleId, transportPeerDeviceId: request.remoteDeviceId, manifestJson: encoded,
       state: existing?.state ?? 'RECEIVING', createdAt: existing?.createdAt ?? now, updatedAt: now })
   })
@@ -126,15 +126,15 @@ function page(dependencies: Dependencies, request: RouteRequest): RouteResponse 
 /** 收窄不会改变原始切点；仅持有清单 ID 不能让未安装的本机合并预览变成对外快照。 */
 function requirePageOrigin(runtime: SyncRuntimeRepository, manifest: SyncPagedSnapshotManifest): void {
   const { syncSpaceId, snapshotBundleId, sourceSnapshotBundleId } = manifest
-  const origin = runtime.findSnapshotBundle(sourceSnapshotBundleId)
-  const session = origin && runtime.findGenesisSession(origin.genesisSessionId)
+  const origin = runtime.snapshots.findSnapshotBundle(sourceSnapshotBundleId)
+  const session = origin && runtime.snapshots.findGenesisSession(origin.genesisSessionId)
   if (session?.stage !== 'ACTIVE' || session.syncSpaceId !== syncSpaceId || origin?.syncSpaceId !== syncSpaceId ||
       origin.genesisBaselineId !== manifest.genesisBaselineId || session.genesisBaselineId !== manifest.genesisBaselineId ||
       session.crossDbCutId !== manifest.crossDbCutId) {
     throw new Error('SNAPSHOT_INCOMPATIBLE: Snapshot source is not exportable')
   }
   const merge = pagedMergeRoot(snapshotBundleId)
-  if (merge && !runtime.installedMerge(syncSpaceId, merge)) {
+  if (merge && !runtime.snapshots.installedMerge(syncSpaceId, merge)) {
     throw new Error('SNAPSHOT_INCOMPATIBLE: merge has no matching installation receipt')
   }
 }
@@ -146,14 +146,14 @@ async function commit(dependencies: Dependencies, request: RouteRequest): Promis
   requirePolicy(dependencies, manifest)
   const jobs = dependencies.installer.snapshotJobs
   if (!jobs) throw new Error('SNAPSHOT_WORKER_REQUIRED')
-  const stage = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)!
+  const stage = dependencies.runtime.snapshots.findSnapshotStreamStage(request.syncSpaceId, manifest.snapshotBundleId)!
   if (!['RECEIVING','COMMITTING','READY'].includes(stage.state)) throw new Error('SNAPSHOT_CONFLICT: invalid Snapshot commit state')
   const account = dependencies.localAccountId()
   if (dependencies.runtime.findBinding(account)?.syncSpaceId !== request.syncSpaceId) throw new Error('SPACE_MISMATCH: Snapshot account changed')
   dependencies.genesis.prepareInstallTail(request.syncSpaceId)
   const input = { space: request.syncSpaceId, peer: request.remoteDeviceId, account, manifest, now: Date.now() }
   const status = jobs.submit(input)
-  if (status.state !== 'COMPLETED') dependencies.runtime.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: input.now })
+  if (status.state !== 'COMPLETED') dependencies.runtime.snapshots.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: input.now })
   if (request.url.searchParams.get('jobs') === 'v1') return { status: status.state === 'COMPLETED' ? 200 : 202, body: status }
   // 旧请求只改变等待和响应形状，不能绕过正式执行者、持久围栏或原始 peer。
   const result = await jobs.install(input)
@@ -173,7 +173,7 @@ function control(dependencies: Dependencies, request: RouteRequest): RouteRespon
 
 /** 每个页/commit 都必须持有同一已认证来源的清单，不能只靠 bundle ID 访问别人的 stage。 */
 function staged(dependencies: Dependencies, request: RouteRequest): SyncPagedSnapshotManifest {
-  const stage = dependencies.runtime.findSnapshotStreamStage(request.syncSpaceId, request.segments[4]!)
+  const stage = dependencies.runtime.snapshots.findSnapshotStreamStage(request.syncSpaceId, request.segments[4]!)
   if (!stage || stage.transportPeerDeviceId !== request.remoteDeviceId) throw new Error('SNAPSHOT_CONFLICT: Snapshot stage has no matching transport source')
   const manifest = JSON.parse(stage.manifestJson) as SyncPagedSnapshotManifest
   requireIdentity(manifest, request)

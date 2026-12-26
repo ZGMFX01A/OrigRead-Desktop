@@ -37,15 +37,15 @@ export function promotePagedSnapshot(deps: Dependencies, input: Promotion): Sync
   const rooted = { ...unsigned, rootHash: pagedSnapshotRoot(unsigned) }
   const existing = deps.store.find(bundleId)
   const signed = reuseSignedScope({ rooted, existing, publicKey: deps.publicKey })
-  if (signed && existing?.state === 'VERIFIED' && deps.runtime.findSnapshotBundle(bundleId)) return signed
+  if (signed && existing?.state === 'VERIFIED' && deps.runtime.snapshots.findSnapshotBundle(bundleId)) return signed
   const manifest = signed ?? { ...rooted, authorSignature: deps.sign(rooted.authorDeviceId, pagedSnapshotSigningMaterial(rooted)) }
-  const origin = deps.runtime.findSnapshotBundle(input.source.sourceSnapshotBundleId)
+  const origin = deps.runtime.snapshots.findSnapshotBundle(input.source.sourceSnapshotBundleId)
   if (!origin) throw new Error('SNAPSHOT_INCOMPATIBLE: promotion source has no published bundle')
   // 私有复制先按批完成；即使在登记前中断，也能从已验证的不可变页恢复。
   deps.store.copyScope({ sourceBundleId: input.source.snapshotBundleId, manifest, now: input.now })
   deps.runtime.transaction(() => {
     requirePromotionProof(deps.runtime, { ...input, bundleId })
-    deps.runtime.upsertSnapshotBundle({ ...origin, snapshotBundleId: bundleId, snapshotClass: input.snapshotClass,
+    deps.runtime.snapshots.upsertSnapshotBundle({ ...origin, snapshotBundleId: bundleId, snapshotClass: input.snapshotClass,
       authStabilityCheckpointId: input.checkpointId, rootHash: manifest.rootHash, policyHash: manifest.policyHash, createdAt: input.now })
   })
   return manifest

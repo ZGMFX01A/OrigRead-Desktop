@@ -44,7 +44,7 @@ export function mergeLegacy(source: GenesisAuthor, input: LegacyMerge): string {
   const lanes = [...selectedLanes].sort()
   const stamp = sha256Hex(stableJson({ localRootHash: local.rootHash, targetRootHash: remote.rootHash, lanes })).slice(0, MERGE_SUFFIX)
   const bundleId = id + ':merge:' + stamp
-  const prior = source.runtime.findSnapshotBundle(bundleId)
+  const prior = source.runtime.snapshots.findSnapshotBundle(bundleId)
   if (prior) return describeLegacy(source.runtime, { snapshotBundleId: bundleId, selectedLanes }).manifest.snapshotBundleId
   // 标识使用原字典序，实际裁决按父域优先顺序，避免先序列化已失去订阅的文章。
   const graph = new LegacyRecoveryGraph(selectedLanes)
@@ -67,8 +67,8 @@ export function mergeLegacy(source: GenesisAuthor, input: LegacyMerge): string {
     throw new Error('REBASE_UNSAFE: merged recovery Snapshot does not dominate both inputs')
   }
   source.runtime.writeTransaction(() => {
-    source.runtime.upsertSnapshotBundle({ ...merged, rootHash: header.rootHash })
-    for (const shard of shards) source.runtime.upsertSnapshotShard(persistedShard({ bundleId, space: bundle.syncSpaceId, now }, shard))
+    source.runtime.snapshots.upsertSnapshotBundle({ ...merged, rootHash: header.rootHash })
+    for (const shard of shards) source.runtime.snapshots.upsertSnapshotShard(persistedShard({ bundleId, space: bundle.syncSpaceId, now }, shard))
   })
   return bundleId
 }

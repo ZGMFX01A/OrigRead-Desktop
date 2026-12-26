@@ -18,7 +18,7 @@ export interface ActivationOptions {
 function requireReady(deps: InstallDependencies, target: SnapshotInstallReady): SnapshotInstallReady {
   const { syncSpaceId, snapshotBundleId, rootHash, installedLanes } = target
   const ready = readSnapshotInstallReady(deps.database, syncSpaceId)
-  const catalog = deps.runtime.findSnapshotBundle(snapshotBundleId)
+  const catalog = deps.runtime.snapshots.findSnapshotBundle(snapshotBundleId)
   if (!ready || ready.snapshotBundleId !== snapshotBundleId || ready.rootHash !== rootHash ||
     catalog?.syncSpaceId !== syncSpaceId || catalog.rootHash !== rootHash) {
     throw new SyncRebaseUnsafeError('REBASE_UNSAFE: Snapshot activation no longer matches the installed root')

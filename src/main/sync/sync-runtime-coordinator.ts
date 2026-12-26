@@ -60,9 +60,9 @@ export class DesktopSyncRuntimeCoordinator {
     this.runtime.transaction(() => {
       const binding = this.runtime.findBinding(localAccountId)
       if (!binding?.genesisSessionId) throw new Error(`No Genesis session for account ${localAccountId}`)
-      const existing = this.runtime.findGenesisSession(binding.genesisSessionId)
+      const existing = this.runtime.snapshots.findGenesisSession(binding.genesisSessionId)
       if (existing) {
-        this.runtime.upsertGenesisSession({
+        this.runtime.snapshots.upsertGenesisSession({
           ...existing,
           stage: existing.stage === 'FAILED' ? 'CAPTURING' : existing.stage,
           errorMessage: null,
@@ -82,7 +82,7 @@ export class DesktopSyncRuntimeCoordinator {
         createdAt: now,
         updatedAt: now
       }
-      this.runtime.upsertGenesisSession(session)
+      this.runtime.snapshots.upsertGenesisSession(session)
     })
     return context
   }
@@ -95,14 +95,14 @@ export class DesktopSyncRuntimeCoordinator {
       }
       const sessionId = binding.genesisSessionId
       if (!sessionId) throw new Error(`Genesis session is missing for account ${localAccountId}`)
-      const existing = this.runtime.findGenesisSession(sessionId)
+      const existing = this.runtime.snapshots.findGenesisSession(sessionId)
       if (!existing) throw new Error(`Genesis session ${sessionId} is not persisted`)
       if (existing.stage !== 'CAPTURING' && existing.stage !== 'FAILED') {
         return toGenesisCut(existing)
       }
       if (existing.crossDbCutId && existing.laneFrontiersJson !== '{}') {
         const resumed = { ...existing, stage: 'CUT_CAPTURED' as const, errorMessage: null, updatedAt: now }
-        this.runtime.upsertGenesisSession(resumed)
+        this.runtime.snapshots.upsertGenesisSession(resumed)
         return toGenesisCut(resumed)
       }
 
@@ -113,7 +113,7 @@ export class DesktopSyncRuntimeCoordinator {
         const frontier: Record<string, number> = { ...(appliedCoverage[lane] ?? {}) }
         for (const actor of actors) {
           const writerSequence =
-            this.runtime.findWriterState(binding.syncSpaceId, actor.actorIncarnationId, lane)?.lastSequence ?? 0
+            this.runtime.outbox.findWriterState(binding.syncSpaceId, actor.actorIncarnationId, lane)?.lastSequence ?? 0
           frontier[actor.actorIncarnationId] = Math.max(frontier[actor.actorIncarnationId] ?? 0, writerSequence)
         }
         return [lane, Object.fromEntries(Object.entries(frontier).filter(([, prefix]) => prefix > 0))]
@@ -126,7 +126,7 @@ export class DesktopSyncRuntimeCoordinator {
         errorMessage: null,
         updatedAt: now
       }
-      this.runtime.upsertGenesisSession(captured)
+      this.runtime.snapshots.upsertGenesisSession(captured)
       return toGenesisCut(captured)
     })
   }
@@ -137,7 +137,7 @@ export class DesktopSyncRuntimeCoordinator {
       throw new Error(`Genesis barrier requires GENESIS_CAPTURING for account ${localAccountId}`)
     }
     if (!binding.genesisSessionId) throw new Error(`Genesis session is missing for account ${localAccountId}`)
-    const session = this.runtime.findGenesisSession(binding.genesisSessionId)
+    const session = this.runtime.snapshots.findGenesisSession(binding.genesisSessionId)
     if (!session || !['CUT_CAPTURED', 'SNAPSHOT_BUILT', 'TAIL_REPLAY', 'ACTIVE'].includes(session.stage)) {
       throw new Error(`Genesis session ${binding.genesisSessionId} is not ready for the barrier`)
     }
@@ -161,13 +161,13 @@ export class DesktopSyncRuntimeCoordinator {
     return this.runtime.transaction(() => {
       const binding = this.runtime.findBinding(localAccountId)
       if (!binding) throw new Error(`No Sync Space binding for account ${localAccountId}`)
-      const session = this.runtime.findGenesisSession(genesisSessionId)
+      const session = this.runtime.snapshots.findGenesisSession(genesisSessionId)
       if (!session || session.syncSpaceId !== binding.syncSpaceId) {
         throw new Error(`Genesis session ${genesisSessionId} is missing or belongs to another Sync Space`)
       }
       const context = this.ensureWritableActor(localAccountId, binding.syncSpaceId, 'ACTIVE', now)
       this.runtime.upsertBinding({ ...binding, lifecycleState: 'ACTIVE', genesisSessionId: null, updatedAt: now })
-      this.runtime.upsertGenesisSession({ ...session, stage: 'ACTIVE', updatedAt: now })
+      this.runtime.snapshots.upsertGenesisSession({ ...session, stage: 'ACTIVE', updatedAt: now })
       return context
     })
   }
@@ -288,7 +288,7 @@ export class DesktopSyncRuntimeCoordinator {
   }
 
   private observedGenesisBaselines(syncSpaceId: string): Record<string, string[]> {
-    return this.runtime.observedGenesisBaselinesByLane(syncSpaceId)
+    return this.runtime.snapshots.observedGenesisBaselinesByLane(syncSpaceId)
   }
 
   private ensureDeviceIdentity(now: number): SyncDeviceIdentityRecord {
@@ -320,7 +320,7 @@ export class DesktopSyncRuntimeCoordinator {
 
   private actorWitnessMismatch(actorIncarnationId: string, syncSpaceId: string): boolean {
     const writerByLane = new Map<string, number>(
-      this.runtime.listWriterStates(syncSpaceId, actorIncarnationId)
+      this.runtime.outbox.listWriterStates(syncSpaceId, actorIncarnationId)
         .map((state) => [state.replicationLaneId, state.lastSequence] as const)
     )
     const witnessByLane = this.witness.laneHighWater(actorIncarnationId)

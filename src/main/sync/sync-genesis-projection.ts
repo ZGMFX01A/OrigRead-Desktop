@@ -35,7 +35,7 @@ export function projectGenesis(source: GenesisSource, fixed: FixedGenesis, captu
   captureConfigurations(input, entity => emit(input, 'CONFIG', entity), capture)
   for (const entity of chatRows(input)) emit(input, 'AI_HISTORY', entity)
   emit(input, 'CORE_META', core(input))
-  const observed: Record<string, string[]> = input.deferred ? {} : source.runtime.observedGenesisBaselinesByLane(fixed.cut.syncSpaceId)
+  const observed: Record<string, string[]> = input.deferred ? {} : source.runtime.snapshots.observedGenesisBaselinesByLane(fixed.cut.syncSpaceId)
   if (capture) {
     capture.appendAuth()
     for (const lane of SYNC_REPLICATION_LANES) {

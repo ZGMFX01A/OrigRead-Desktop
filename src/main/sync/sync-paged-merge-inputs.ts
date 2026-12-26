@@ -45,7 +45,7 @@ function requireScope(manifest: SyncPagedSnapshotManifest, session: MergeSession
 
 /** 本地输入必须来自本机在此账户发布的 WORKING 视图，而不是对端同空间的另一个已验证根。 */
 function requireLocal(runtime: SyncRuntimeRepository, local: SyncPagedSnapshotManifest, session: MergeSession): void {
-  const source = runtime.findSnapshotBundle(local.sourceSnapshotBundleId)
+  const source = runtime.snapshots.findSnapshotBundle(local.sourceSnapshotBundleId)
   if (source?.syncSpaceId !== session.space || runtime.findBinding(session.account)?.syncSpaceId !== session.space ||
       local.authorDeviceId !== runtime.findDeviceIdentity()?.deviceId || local.snapshotClass !== 'WORKING') {
     throw new Error('SNAPSHOT_JOB_CONFLICT: local merge account, origin or author changed')

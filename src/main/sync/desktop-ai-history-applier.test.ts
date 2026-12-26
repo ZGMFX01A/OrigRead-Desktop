@@ -287,12 +287,12 @@ describe('Desktop AI history projection', () => {
     })
     try {
       runtime.insertOperationIgnore(retained)
-      runtime.insertOutbox(genesis)
+      runtime.outbox.insertOutbox(genesis)
       for (let index = 0; index < UNRELATED_RECORD_COUNT; index += 1) {
         runtime.insertOperationIgnore(operation({
           actorIncarnationId: `unrelated-${index}`, entityType: 'message', entitySyncId: `message-${index}`
         }))
-        runtime.insertOutbox(outbox({
+        runtime.outbox.insertOutbox(outbox({
           actorIncarnationId: `unrelated-local-${index}`, entityType: 'message', entitySyncId: `message-${index}`
         }))
         state.fields.retain({
@@ -302,7 +302,7 @@ describe('Desktop AI history projection', () => {
         })
       }
       expect(runtime.listVisibleEntityOperations(scope).map((row) => row.operationId)).toEqual([retained.operationId])
-      expect(runtime.listGenesisCandidatesForEntity(scope).map((row) => row.outboxId)).toEqual([genesis.outboxId])
+      expect(runtime.outbox.listGenesisCandidatesForEntity(scope).map((row) => row.outboxId)).toEqual([genesis.outboxId])
 
       const latest = operation({
         actorIncarnationId: 'peer-history', sequence: 2, entityType: 'conversation', entitySyncId: 'conversation-sync',

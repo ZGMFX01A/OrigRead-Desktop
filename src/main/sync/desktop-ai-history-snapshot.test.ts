@@ -299,10 +299,10 @@ it('本机分页自装保持原始创世 cut 与导出目录，重装仍能定�
   const install = () => local.installer.installPaged({ localAccountId: 1, manifest, store: local.store })
   install()
   expect(install().materializedEntities).toBe(0)
-  const exported = local.runtime.findLatestExportableSnapshotBundle('space', 'WORKING')!
+  const exported = local.runtime.snapshots.findLatestExportableSnapshotBundle('space', 'WORKING')!
   expect(exported).toMatchObject({ snapshotBundleId: cut.snapshotBundleId, genesisSessionId: cut.genesisSessionId,
     genesisBaselineId: cut.genesisBaselineId, rootHash: manifest.rootHash })
-  expect(local.runtime.findGenesisSession(exported.genesisSessionId)?.crossDbCutId).toBe(cut.crossDbCutId)
+  expect(local.runtime.snapshots.findGenesisSession(exported.genesisSessionId)?.crossDbCutId).toBe(cut.crossDbCutId)
   expect(local.genesis.exportPagedManifest({ snapshotBundleId: exported.snapshotBundleId })).toEqual(manifest)
 })
 

@@ -32,7 +32,7 @@ export class DesktopSyncStableGcCoordinator {
   /** 在线和离线都必须持有可实际恢复的本机基线；分页根租约覆盖完整的准备及提交。 */
   compact(snapshotBundleId: string, now = Date.now()): DesktopStableGcResult {
     const { runtime, genesis } = this.sources
-    const bundle = runtime.findSnapshotBundle(snapshotBundleId)
+    const bundle = runtime.snapshots.findSnapshotBundle(snapshotBundleId)
     if (!bundle) throw new Error('GC baseline Snapshot was not found: ' + snapshotBundleId)
     if (bundle.snapshotClass !== 'GC_BASELINE') throw new Error('Stable GC requires a GC_BASELINE Snapshot')
     const paged = runtime.databaseHandle().prepare('SELECT 1 FROM sync_paged_snapshot WHERE snapshot_bundle_id=?').get(snapshotBundleId)

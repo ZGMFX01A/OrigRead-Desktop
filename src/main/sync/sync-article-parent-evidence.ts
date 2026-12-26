@@ -35,7 +35,7 @@ export function articleParent(id: ParentValue, generation?: ParentValue): Articl
 /** 首次开空间只在导出端产生 Genesis 字段；只对缺业务行且无活库父证据的本代身份查原快照。 */
 export function* capturedArticleParents(ports: MutationPorts, space: string, missing: MissingArticle[]) {
   if (!missing.length) return
-  const { paged, legacy } = ports.runtime.observedArticleBundles(space)
+  const { paged, legacy } = ports.runtime.snapshots.observedArticleBundles(space)
   const requested = new Map<string, MissingArticle>()
   const identities: [string, number][] = []
   for (const item of missing) {

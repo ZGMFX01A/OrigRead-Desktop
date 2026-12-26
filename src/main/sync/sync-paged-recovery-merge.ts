@@ -85,7 +85,7 @@ function openRecoveryIndex(deps: Pick<Dependencies, 'runtime' | 'store'>, input:
 /** 签名页发布后在事务外重准备证明，最终事务只比较修订，正式目录留给安装发布。 */
 export function publishPagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store' | 'validate' | 'requirePrepared'>,
   input: Input & { manifest: SyncPagedSnapshotManifest }): SyncPagedSnapshotManifest {
-  const origin = deps.runtime.findSnapshotBundle(input.local.sourceSnapshotBundleId)
+  const origin = deps.runtime.snapshots.findSnapshotBundle(input.local.sourceSnapshotBundleId)
   if (!origin) throw new Error('REBASE_UNSAFE: local recovery source has no published bundle')
   deps.store.publish(input.manifest, input.now)
   for (let attempt = 0; attempt < SNAPSHOT_PUBLICATION_ATTEMPTS; attempt++) {
@@ -95,7 +95,7 @@ export function publishPagedRecovery(deps: Pick<Dependencies, 'runtime' | 'store
       snapshotTracePhase('merge.final-publish', () => deps.runtime.transaction(() => {
         for (const manifest of [input.local, input.target, input.manifest]) deps.requirePrepared?.(manifest)
         // 这里仅完成预览证明；不能借原始 Genesis 会话把未安装的合并结果写成已观察基线。
-        const current = deps.runtime.findSnapshotBundle(input.local.sourceSnapshotBundleId)
+        const current = deps.runtime.snapshots.findSnapshotBundle(input.local.sourceSnapshotBundleId)
         if (current?.rootHash !== origin.rootHash) throw new Error('REBASE_UNSAFE: local recovery source changed')
       }))
       deps.store.discardCapture(input.manifest.snapshotBundleId + ':index')

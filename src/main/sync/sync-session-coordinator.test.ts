@@ -204,7 +204,7 @@ describe('R10/R11/R12 anti-entropy session', () => {
       const result = await coordinator.run('paused-space', hub.session('paused-space', device), { resolvePeerKey: () => null, maxOperations: 1 })
       expect(result.pushedOperationIds).toHaveLength(1)
       expect(runtime.findOperation(result.pushedOperationIds[0]!)?.replicationLaneId).toBe('ARTICLE_STATE')
-      expect(runtime.listPendingOutbox('paused-space')).toHaveLength(0)
+      expect(runtime.outbox.listPendingOutbox('paused-space')).toHaveLength(0)
     } finally { db.close() }
   })
 

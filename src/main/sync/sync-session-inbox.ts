@@ -1,13 +1,13 @@
 import type { SyncBlobUploadReservation, SyncOperationEnvelope, SyncPolicyByLane } from '../../shared/sync-protocol'
 import type { SyncApplyCoordinator } from './sync-apply-coordinator'
-import type { SyncRuntimeRepository } from './sync-runtime-repository'
+import type { SyncSnapshotCatalog } from './sync-snapshot-catalog'
 import type { SyncInboxRecord, SyncStateRepository } from './sync-state-repository'
 import type { RoundProgress } from './sync-session-progress'
 import { laneIsEnabled, type RoundLimits } from './sync-session-scope'
 
 interface InboxSources {
   state: Pick<SyncStateRepository, 'listPendingInbox'>
-  runtime: Pick<SyncRuntimeRepository, 'observedGenesisBaselinesByLane'>
+  snapshots: Pick<SyncSnapshotCatalog, 'observedGenesisBaselinesByLane'>
   apply: Pick<SyncApplyCoordinator, 'applyPending'>
   progress: Pick<RoundProgress, 'applied'>
 }
@@ -55,7 +55,7 @@ export class SessionInbox {
       for (const row of rows) {
         const { observed } = pendingGenesis(row)
         if (!Object.keys(observed).length) continue
-        known ??= this.deps.runtime.observedGenesisBaselinesByLane(space)
+        known ??= this.deps.snapshots.observedGenesisBaselinesByLane(space)
         if (missing(observed, known, policy)) return true
       }
       if (rows.length < limits.maxOperations) return false

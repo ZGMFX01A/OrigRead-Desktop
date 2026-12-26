@@ -56,11 +56,11 @@ function catalog(fixed: FixedGenesis, rootHash: string): SyncSnapshotBundleRecor
 export function captureDirect(source: CaptureSources, input: Capture, paged?: PagedGenesisDependencies): FixedGenesis {
   const { run, session } = input
   const id = 'snapshot:' + session.genesisBaselineId
-  const prior = source.runtime.findSnapshotBundle(id)
+  const prior = source.runtime.snapshots.findSnapshotBundle(id)
   if (prior) {
     const fixed = restoreGenesis(run, session)
     if (paged) verifiedCapture(source, paged.store, fixed)
-    else if (!source.runtime.listSnapshotShardDescriptors(id).length) throw new Error('Genesis session has no legacy Snapshot')
+    else if (!source.runtime.snapshots.listSnapshotShardDescriptors(id).length) throw new Error('Genesis session has no legacy Snapshot')
     return fixed
   }
   if (session.stage === 'ACTIVE') throw new Error('Genesis snapshot is missing for session ' + session.genesisSessionId)
@@ -80,7 +80,7 @@ function publishShards(source: CaptureSources, fixed: FixedGenesis): void {
   const shards = legacyGenesisShards(source, fixed)
   const { rootHash } = legacyHeader(catalog(fixed, ''), fixed.cut.crossDbCutId, shards)
   publishGenesis(source, fixed, catalog(fixed, rootHash))
-  for (const shard of shards) source.runtime.upsertSnapshotShard(persistedShard({
+  for (const shard of shards) source.runtime.snapshots.upsertSnapshotShard(persistedShard({
     bundleId: fixed.bundleId, space: fixed.cut.syncSpaceId, now: fixed.now
   }, shard))
 }
@@ -135,7 +135,7 @@ async function freezeSource(source: CaptureSources, input: Capture, store: SyncP
     source.runtime.writeTransaction(() => freezeObservations(source, store, { ...fixed, previous: freeze }))
     return { fixed, freeze }
   }
-  if (staged || source.runtime.findSnapshotBundle(bundleId) || session.stage === 'ACTIVE') {
+  if (staged || source.runtime.snapshots.findSnapshotBundle(bundleId) || session.stage === 'ACTIVE') {
     throw new Error('SNAPSHOT_JOB_CONFLICT: missing original frozen capture')
   }
   backfill(source, run)
@@ -167,7 +167,7 @@ function rejectConfiguration(source: CaptureSources, store: SyncPagedSnapshotSto
   prepared: { fixed: FixedGenesis; freeze: SyncRawSnapshotFreeze }): void {
   const { fixed, freeze } = prepared
   const staged = store.find(fixed.bundleId)
-  if (staged?.state !== 'CAPTURING' || staged.syncSpaceId !== fixed.cut.syncSpaceId || source.runtime.findSnapshotBundle(fixed.bundleId)) return
+  if (staged?.state !== 'CAPTURING' || staged.syncSpaceId !== fixed.cut.syncSpaceId || source.runtime.snapshots.findSnapshotBundle(fixed.bundleId)) return
   freeze.reject(fixed.cut.crossDbCutId)
   discardRejectedSource(store, freeze, fixed)
 }

@@ -64,7 +64,7 @@ export class SessionFactory {
     const { syncSpaceId: space, remoteDeviceId, paged, limits } = contract
     const progress = new RoundProgress(remoteDeviceId, options.onProgress)
     const auth = new SessionAuth({ runtime, state, signer, ledger: this.ledger }, session, { space, now, remoteDeviceId, paged })
-    const inbox = new SessionInbox({ runtime, state, apply, progress }, { space, now, limits })
+    const inbox = new SessionInbox({ snapshots: runtime.snapshots, state, apply, progress }, { space, now, limits })
     return { progress, auth, inbox }
   }
 

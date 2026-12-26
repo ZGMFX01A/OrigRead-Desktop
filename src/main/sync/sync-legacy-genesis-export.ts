@@ -37,13 +37,13 @@ export function legacyHeader(bundle: SyncSnapshotBundleRecord, crossDbCutId: str
 /** 原根校验先于任何收窄，不能将被替换的描述符作为新视图重签。 */
 export function describeLegacy(runtime: SyncRuntimeRepository, scope: LegacyScope) {
   const { snapshotBundleId, selectedLanes } = scope
-  const bundle = runtime.findSnapshotBundle(snapshotBundleId)
+  const bundle = runtime.snapshots.findSnapshotBundle(snapshotBundleId)
   if (!bundle) throw new Error('Snapshot bundle not found: ' + snapshotBundleId)
-  const session = runtime.findGenesisSession(bundle.genesisSessionId)
+  const session = runtime.snapshots.findGenesisSession(bundle.genesisSessionId)
   if (session?.syncSpaceId !== bundle.syncSpaceId || session.genesisBaselineId !== bundle.genesisBaselineId) {
     throw new Error('Genesis session is missing for Snapshot bundle: ' + snapshotBundleId)
   }
-  const all = runtime.listSnapshotShardDescriptors(snapshotBundleId)
+  const all = runtime.snapshots.listSnapshotShardDescriptors(snapshotBundleId)
   if (!all.length) throw new Error('Snapshot bundle has no shards: ' + snapshotBundleId)
   const full = legacyHeader(bundle, session.crossDbCutId, all)
   if (full.rootHash !== bundle.rootHash) throw new Error('SNAPSHOT_CORRUPTED: persisted Snapshot rootHash does not match streamed manifest')
@@ -57,7 +57,7 @@ export function describeLegacy(runtime: SyncRuntimeRepository, scope: LegacyScop
 
 /** 两个旧入口都校验实际载荷承诺及历史配置，不能把损坏内容改算摘要后签给对端。 */
 export function legacyShard(runtime: SyncRuntimeRepository, id: string, lane: string): SyncSnapshotShardWire {
-  const shard = runtime.findSnapshotShard(id, lane)
+  const shard = runtime.snapshots.findSnapshotShard(id, lane)
   if (!shard) throw new Error(`Snapshot shard not found: ${id}/${lane}`)
   const { snapshotBundleId, syncSpaceId, createdAt, ...columns } = shard
   const summary = JSON.parse(shard.deletionGenerationSummaryJson)
@@ -100,10 +100,10 @@ export function promoteLegacy(source: GenesisAuthor, input: LegacyPromotion): st
     genesisAuthor(source, bundle.syncSpaceId)
     requirePromotionProof(runtime, { ...input, source: manifest, bundleId: manifest.snapshotBundleId })
     const snapshotBundleId = manifest.snapshotBundleId
-    runtime.upsertSnapshotBundle({ ...bundle, snapshotBundleId, snapshotClass: input.snapshotClass, policyHash: manifest.policyHash,
+    runtime.snapshots.upsertSnapshotBundle({ ...bundle, snapshotBundleId, snapshotClass: input.snapshotClass, policyHash: manifest.policyHash,
       rootHash: manifest.rootHash, authStabilityCheckpointId: input.checkpointId, createdAt: input.now })
     if (snapshotBundleId !== bundle.snapshotBundleId) {
-      runtime.copySnapshotShards(bundle.snapshotBundleId, snapshotBundleId, manifest.shardDescriptors.map(row => row.replicationLaneId))
+      runtime.snapshots.copySnapshotShards(bundle.snapshotBundleId, snapshotBundleId, manifest.shardDescriptors.map(row => row.replicationLaneId))
     }
     return snapshotBundleId
   })

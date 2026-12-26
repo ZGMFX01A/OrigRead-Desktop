@@ -18,7 +18,7 @@ export function freezeObservations(source: Pick<GenesisSource, 'runtime'>, store
   if (observationsFixed(database, input)) return
   const observed = input.previous
     ? historicalObservations(database, input, input.previous)
-    : source.runtime.observedGenesisBaselinesByLane(cut.syncSpaceId)
+    : source.runtime.snapshots.observedGenesisBaselinesByLane(cut.syncSpaceId)
   const frozen = input.previous && store.find(snapshotBundleId)?.state === 'FROZEN'
   // 旧的独立记录冻结入口没有 raw 副本，只能消费其已有固定事实。
   if (!observed) {

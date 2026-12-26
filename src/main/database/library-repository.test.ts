@@ -71,7 +71,7 @@ describe('LibraryRepository', () => {
         lastResolvedInstance: 'https://hub.example', lastResolvedUrl: 'https://hub.example/github/issue/example/repo'
       }
       repository.upsertRssHubFeedWithArticles(feed, [], descriptor)
-      const sources = runtime.listPendingOutbox('descriptor').filter(row => row.entityType === 'rsshub_subscription_source')
+      const sources = runtime.outbox.listPendingOutbox('descriptor').filter(row => row.entityType === 'rsshub_subscription_source')
       expect(sources).toHaveLength(1)
       const payload = JSON.parse(sources[0]!.payloadJson)
       expect(payload.fields.source).toEqual({

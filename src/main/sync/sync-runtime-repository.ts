@@ -1,22 +1,23 @@
 import { forgetAccountParents } from './sync-evicted-article-parent'
-import { legacyGenesisObservations } from './sync-legacy-genesis'
-import { EXPORTABLE_PAGED_HEAD, PAGED_HEAD_ORDER, PAGED_HEAD_ORIGIN } from './sync-paged-export-catalog'
+import { compareAuth, computeActiveGrant, type ActiveAuthGrant } from './sync-active-grant'
+import { SyncSnapshotCatalog } from './sync-snapshot-catalog'
+import { SyncWriterJournal } from './sync-writer-journal'
 import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   SyncActorStatus,
-  SyncGenesisSessionRecord,
   SyncOperationRecord,
-  SyncOutboxRecord,
   SyncReplicationLane,
-  SyncSnapshotBundleRecord,
-  SyncSnapshotShardRecord,
   SyncSpaceLifecycleState
 } from '../../shared/sync-runtime'
 import { cloneSyncCoverage, type SyncAuthProtocolObject, type SyncCoverage, type SyncRange } from '../../shared/sync-protocol'
 
-/** 空队列探测和锁内构建使用同一范围，已归入 Genesis 的变更不再单独出站。 */
-const PENDING_OUTBOX = `FROM sync_outbox WHERE sync_space_id=? AND status='PENDING_BUILD' AND genesis_included_at IS NULL`
+/** 构建后按状态读取的本地签名任务批量。 */
+const SIGNING_BATCH = 100
+/** 本地签名历史查询的默认返回上限。 */
+const SIGNED_HISTORY_LIMIT = 10_000
+/** 推送端按合格操作计数的默认页大小。 */
+const PUSH_BATCH = 500
 
 /** 稳定证明、LAN 公告和取页共用日志条件，基线分别由授权账本和传输层提供。 */
 const SIGNED_LOG = `FROM sync_operation_log log
@@ -58,14 +59,6 @@ export interface SyncActorRecord {
   retiredAt: number | null
 }
 
-export interface SyncLaneWriterStateRecord {
-  syncSpaceId: string
-  actorIncarnationId: string
-  replicationLaneId: SyncReplicationLane
-  lastSequence: number
-  updatedAt: number
-}
-
 export interface SyncAppliedFrontierRecord {
   syncSpaceId: string
   replicationLaneId: SyncReplicationLane
@@ -74,16 +67,13 @@ export interface SyncAppliedFrontierRecord {
   updatedAt: number
 }
 
-export interface ActiveAuthGrant {
-  authGrantId: string
-  authEpoch: number
-  isOwner: boolean
-}
-
+/** 负责账号绑定、设备身份、操作日志和同库事务；快照与写者按当前事务视图直接操作各自的数据。 */
 export class SyncRuntimeRepository {
   /** 冻结转换只读取当前 cut 的副本，正常业务使用注入的数据库。 */
   private readonly liveDatabase: DatabaseSync
   private get database(): DatabaseSync { return frozenSnapshotDatabase(this.liveDatabase) }
+
+  /** 验证已登记的 Actor 和作者绑定，不能仅凭设备的当前授权推断。 */
   actorBelongsTo(syncSpaceId: string, actorIncarnationId: string, authorDeviceId: string): boolean {
     return Boolean(this.database.prepare(`SELECT 1 FROM sync_actor_author
       WHERE sync_space_id=? AND actor_incarnation_id=? AND author_device_id=?`)
@@ -91,8 +81,14 @@ export class SyncRuntimeRepository {
   }
   private savepointCounter = 0
 
+  readonly snapshots: SyncSnapshotCatalog
+  readonly outbox: SyncWriterJournal
+
   constructor(database: DatabaseSync) {
     this.liveDatabase = database
+    const connection = () => this.database
+    this.snapshots = new SyncSnapshotCatalog(connection, work => this.transaction(work))
+    this.outbox = new SyncWriterJournal(connection)
   }
 
   /** Internal Sync Core handle; business repositories must not depend on this. */
@@ -134,6 +130,7 @@ export class SyncRuntimeRepository {
     }
   }
 
+  /** 账号切换时只恢复该账号的同步绑定与安装阶段。 */
   findBinding(localAccountId: number): SyncLocalSpaceBindingRecord | null {
     const row = this.database.prepare(`
       SELECT b.* FROM sync_local_space_binding b
@@ -145,6 +142,7 @@ export class SyncRuntimeRepository {
     return row ? toBinding(row) : null
   }
 
+  /** 接收端从空间反查本机绑定，避免跨账号写入。 */
   findBindingBySpace(syncSpaceId: string): SyncLocalSpaceBindingRecord | null {
     const row = this.database.prepare(`
       SELECT b.* FROM sync_local_space_binding b
@@ -156,6 +154,7 @@ export class SyncRuntimeRepository {
     return row ? toBinding(row) : null
   }
 
+  /** 仅查本机已不存在对应账号的绑定，供显式回收。 */
   listOrphanBindings(): SyncLocalSpaceBindingRecord[] {
     const rows = this.database.prepare(`
       SELECT b.* FROM sync_local_space_binding b
@@ -166,6 +165,7 @@ export class SyncRuntimeRepository {
     return rows.map(toBinding)
   }
 
+  /** 按账号更新空间和生成会话，保留原始创建时间。 */
   upsertBinding(value: SyncLocalSpaceBindingRecord): void {
     this.database.prepare(`
       INSERT INTO sync_local_space_binding(
@@ -194,11 +194,13 @@ export class SyncRuntimeRepository {
       .run(localAccountId)
   }
 
+  /** 清除该账号入组时的临时引导状态。 */
   clearSpaceJoinBootstrap(localAccountId: number): void {
     this.database.prepare('DELETE FROM sync_space_join_bootstrap WHERE local_account_id=?')
       .run(localAccountId)
   }
 
+  /** 读取设备和回滚见证的持久身份。 */
   findDeviceIdentity(): SyncDeviceIdentityRecord | null {
     const row = this.database.prepare('SELECT * FROM sync_device_identity WHERE singleton_id=1')
       .get() as Record<string, unknown> | undefined
@@ -210,6 +212,7 @@ export class SyncRuntimeRepository {
     } : null
   }
 
+  /** 将设备与其见证一同切换，避免混用不同世代。 */
   replaceDeviceIdentity(value: SyncDeviceIdentityRecord): void {
     this.database.prepare(`
       INSERT INTO sync_device_identity(singleton_id,device_id,witness_id,created_at,updated_at)
@@ -222,6 +225,7 @@ export class SyncRuntimeRepository {
     `).run(value.deviceId, value.witnessId, value.createdAt, value.updatedAt)
   }
 
+  /** 只选择仍可写入的 Actor，已退休的序列不能重新分配。 */
   findActiveActor(syncSpaceId: string): SyncActorRecord | null {
     const row = this.database.prepare(`
       SELECT * FROM sync_actor_incarnation
@@ -231,6 +235,7 @@ export class SyncRuntimeRepository {
     return row ? toActor(row) : null
   }
 
+  /** 读取空间内全部 Actor，包括历史写者。 */
   listActors(syncSpaceId: string): SyncActorRecord[] {
     const rows = this.database.prepare(`
       SELECT * FROM sync_actor_incarnation
@@ -240,6 +245,7 @@ export class SyncRuntimeRepository {
     return rows.map(toActor)
   }
 
+  /** 按写者身份核对所属设备和状态。 */
   findActor(actorIncarnationId: string): SyncActorRecord | null {
     const row = this.database.prepare(`
       SELECT * FROM sync_actor_incarnation WHERE actor_incarnation_id=? LIMIT 1
@@ -247,6 +253,7 @@ export class SyncRuntimeRepository {
     return row ? toActor(row) : null
   }
 
+  /** 新写者只能插入，不能覆盖旧序列。 */
   insertActor(value: SyncActorRecord): void {
     this.database.prepare(`
       INSERT INTO sync_actor_incarnation(
@@ -262,6 +269,7 @@ export class SyncRuntimeRepository {
     )
   }
 
+  /** 只退休活跃写者，重复调用保留最初退休时间。 */
   retireActor(actorIncarnationId: string, retiredAt: number): void {
     this.database.prepare(`
       UPDATE sync_actor_incarnation SET status='RETIRED',retired_at=?
@@ -269,34 +277,7 @@ export class SyncRuntimeRepository {
     `).run(retiredAt, actorIncarnationId)
   }
 
-  /** 批次冻结需要包含退休 Actor 的已提交序号；见证校验仍只读取指定 Actor。 */
-  listWriterStates(syncSpaceId: string, actorIncarnationId?: string): SyncLaneWriterStateRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_lane_writer_state
-      WHERE sync_space_id=? AND (? IS NULL OR actor_incarnation_id=?)
-      ORDER BY replication_lane_id ASC
-    `).all(syncSpaceId, actorIncarnationId ?? null, actorIncarnationId ?? null) as unknown as Array<Record<string, unknown>>
-    return rows.map(toWriterState)
-  }
-
-  findWriterState(syncSpaceId: string, actorIncarnationId: string, lane: SyncReplicationLane): SyncLaneWriterStateRecord | null {
-    const row = this.database.prepare(`
-      SELECT * FROM sync_lane_writer_state
-      WHERE sync_space_id=? AND actor_incarnation_id=? AND replication_lane_id=?
-    `).get(syncSpaceId, actorIncarnationId, lane) as Record<string, unknown> | undefined
-    return row ? toWriterState(row) : null
-  }
-
-  upsertWriterState(value: SyncLaneWriterStateRecord): void {
-    this.database.prepare(`
-      INSERT INTO sync_lane_writer_state(
-        sync_space_id,actor_incarnation_id,replication_lane_id,last_sequence,updated_at
-      ) VALUES(?,?,?,?,?)
-      ON CONFLICT(sync_space_id,actor_incarnation_id,replication_lane_id) DO UPDATE SET
-        last_sequence=excluded.last_sequence,updated_at=excluded.updated_at
-    `).run(value.syncSpaceId, value.actorIncarnationId, value.replicationLaneId, value.lastSequence, value.updatedAt)
-  }
-
+  /** 返回已应用的连续前缀，不把仅已收到的操作计入因果上下文。 */
   listAppliedFrontiers(syncSpaceId: string): SyncAppliedFrontierRecord[] {
     const rows = this.database.prepare(`
       SELECT sync_space_id,replication_lane_id,actor_incarnation_id,applied_prefix,updated_at
@@ -312,533 +293,7 @@ export class SyncRuntimeRepository {
     }))
   }
 
-  insertOutbox(value: SyncOutboxRecord): void {
-    this.database.prepare(`
-      INSERT INTO sync_outbox(
-        outbox_id,sync_space_id,actor_incarnation_id,replication_lane_id,sequence,
-        entity_type,entity_sync_id,entity_generation,mutation_type,payload_schema_version,
-        payload_json,causal_context_json,observed_entity_version_json,status,created_at,updated_at
-        ,genesis_included_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    `).run(
-      value.outboxId,
-      value.syncSpaceId,
-      value.actorIncarnationId,
-      value.replicationLaneId,
-      value.sequence,
-      value.entityType,
-      value.entitySyncId,
-      value.entityGeneration,
-      value.mutationType,
-      value.payloadSchemaVersion,
-      value.payloadJson,
-      value.causalContextJson,
-      value.observedEntityVersionJson,
-      value.status,
-      value.createdAt,
-      value.updatedAt,
-      value.genesisIncludedAt
-    )
-  }
-
-  /** 抢占写槽前只探测存在性，不排序或读取正文。 */
-  hasPendingOutbox(syncSpaceId: string): boolean {
-    return Boolean(this.database.prepare(`SELECT 1 ${PENDING_OUTBOX} LIMIT 1`).get(syncSpaceId))
-  }
-
-  listPendingOutbox(syncSpaceId: string, limit = 100): SyncOutboxRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * ${PENDING_OUTBOX}
-      ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence LIMIT ?
-    `).all(syncSpaceId, limit) as unknown as Array<Record<string, unknown>>
-    return rows.map(toOutbox)
-  }
-
-  /** 字段合并只需要当前实体代次尚未纳入 Genesis 的本地候选。 */
-  listGenesisCandidatesForEntity(
-    input: Pick<SyncOutboxRecord, 'syncSpaceId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
-  ): SyncOutboxRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_outbox
-      WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=?
-        AND status IN ('PENDING_BUILD','BUILT') AND genesis_included_at IS NULL
-      ORDER BY created_at,actor_incarnation_id,replication_lane_id,sequence
-    `).all(input.syncSpaceId, input.entityType, input.entitySyncId, input.entityGeneration) as unknown as Array<Record<string, unknown>>
-    return rows.map(toOutbox)
-  }
-
-  markOutboxBuilt(outboxId: string, updatedAt: number): boolean {
-    const result = this.database.prepare(`
-      UPDATE sync_outbox SET status='BUILT',updated_at=?
-      WHERE outbox_id=? AND status='PENDING_BUILD'
-    `).run(updatedAt, outboxId)
-    return Number(result.changes) === 1
-  }
-
-  /** 和快照登记共用提交边界。按 Dot 范围批量写入已签日志证据，缺失或未构建时整笔回滚。 */
-  includeGenesisCut(cut: { syncSpaceId: string; genesisSessionId: string; laneFrontiers: SyncCoverage }, now: number): void {
-    const eligible = `sync_space_id=? AND replication_lane_id=? AND actor_incarnation_id=?
-      AND sequence<=? AND genesis_included_at IS NULL`
-    const record = this.database.prepare(`INSERT INTO sync_genesis_operation_coverage(operation_id,genesis_session_id,included_at)
-      SELECT log.operation_id,?,? FROM (SELECT actor_incarnation_id,replication_lane_id,sequence,sync_space_id
-        FROM sync_outbox WHERE ${eligible} AND status='BUILT') box
-      JOIN sync_operation_log log USING(sync_space_id,actor_incarnation_id,replication_lane_id,sequence)
-      WHERE log.build_status='SIGNED' AND log.author_signature IS NOT NULL AND log.author_signature<>''
-      ON CONFLICT(operation_id) DO UPDATE SET genesis_session_id=excluded.genesis_session_id,included_at=excluded.included_at`)
-    const include = this.database.prepare(`UPDATE sync_outbox SET genesis_included_at=?,updated_at=? WHERE ${eligible}`)
-    for (const [lane, actors] of Object.entries(cut.laneFrontiers)) {
-      for (const [actor, prefix] of Object.entries(actors)) {
-        const range = [cut.syncSpaceId, lane, actor, prefix] as const
-        const logged = record.run(cut.genesisSessionId, now, ...range)
-        const included = include.run(now, now, ...range)
-        if (included.changes !== logged.changes) throw new Error(`Genesis cut has no signed operation for ${lane}/${actor}<=${prefix}`)
-      }
-    }
-  }
-
-  upsertGenesisSession(value: SyncGenesisSessionRecord): void {
-    this.database.prepare(`
-      INSERT INTO sync_genesis_session(
-        genesis_session_id,sync_space_id,genesis_baseline_id,cross_db_cut_id,stage,
-        captured_at,lane_frontiers_json,error_message,created_at,updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(genesis_session_id) DO UPDATE SET
-        sync_space_id=excluded.sync_space_id,
-        genesis_baseline_id=excluded.genesis_baseline_id,
-        cross_db_cut_id=excluded.cross_db_cut_id,
-        stage=excluded.stage,
-        captured_at=excluded.captured_at,
-        lane_frontiers_json=excluded.lane_frontiers_json,
-        error_message=excluded.error_message,
-        updated_at=excluded.updated_at
-    `).run(
-      value.genesisSessionId,
-      value.syncSpaceId,
-      value.genesisBaselineId,
-      value.crossDbCutId,
-      value.stage,
-      value.capturedAt,
-      value.laneFrontiersJson,
-      value.errorMessage,
-      value.createdAt,
-      value.updatedAt
-    )
-  }
-
-  findGenesisSession(genesisSessionId: string): SyncGenesisSessionRecord | null {
-    const row = this.database.prepare(
-      'SELECT * FROM sync_genesis_session WHERE genesis_session_id=? LIMIT 1'
-    ).get(genesisSessionId) as Record<string, unknown> | undefined
-    return row ? toGenesisSession(row) : null
-  }
-
-  findLatestGenesisSession(syncSpaceId: string): SyncGenesisSessionRecord | null {
-    const row = this.database.prepare(`
-      SELECT * FROM sync_genesis_session
-      WHERE sync_space_id=?
-      ORDER BY updated_at DESC,genesis_session_id DESC LIMIT 1
-    `).get(syncSpaceId) as Record<string, unknown> | undefined
-    return row ? toGenesisSession(row) : null
-  }
-
-  /** 本地捕获与已安装分页基线都必须进入后续操作的因果上下文。 */
-  observedGenesisBaselinesByLane(syncSpaceId: string): Record<string, string[]> {
-    const observed = new Map<string, Set<string>>()
-    const latest = this.findLatestGenesisSession(syncSpaceId)
-    if (latest && ['SNAPSHOT_BUILT', 'TAIL_REPLAY', 'ACTIVE'].includes(latest.stage)) {
-      for (const lane of ['CORE_META', 'LIBRARY', 'ARTICLE_STATE', 'CONFIG', 'AI_HISTORY', 'AUTH']) {
-        observed.set(lane, new Set([latest.genesisBaselineId]))
-      }
-    }
-    for (const row of this.genesisObservations(syncSpaceId)) {
-      const lane = String(row.replication_lane_id)
-      const values = observed.get(lane) ?? new Set<string>()
-      values.add(String(row.baseline))
-      observed.set(lane, values)
-    }
-    return Object.fromEntries(
-      [...observed.entries()]
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([lane, values]) => [lane, [...values].sort()])
-    )
-  }
-
-  /** 分片和分页共用空间范围；独立的存储证据决定每个域实际观察到的基线。 */
-  private *genesisObservations(space: string) {
-    yield* legacyGenesisObservations(this.database, space)
-    yield* this.pagedGenesisObservations(space)
-  }
-
-  /** 旧库父关系只从本机已观察过的文章域取证，不能读取下载中或其它空间的快照。 */
-  observedArticleBundles(space: string): { paged: string[]; legacy: string[] } {
-    const paged = new Set<string>()
-    const legacy = new Set<string>()
-    for (const row of this.pagedGenesisObservations(space)) {
-      if (row.replication_lane_id === 'ARTICLE_STATE') paged.add(String(row.snapshot_bundle_id))
-    }
-    for (const row of legacyGenesisObservations(this.database, space)) {
-      if (row.replication_lane_id === 'ARTICLE_STATE') legacy.add(String(row.snapshot_bundle_id))
-    }
-    return { paged: [...paged], legacy: [...legacy] }
-  }
-
-  /** 目录可比分页对象活得更久。必须是原空间、原根的已发布页面，且已由本机切点或同根安装回执观察。 */
-  private pagedGenesisObservations(space: string) {
-    return this.database.prepare(`SELECT r.snapshot_bundle_id,r.replication_lane_id,
-      json_extract(r.record_json,'$.value.genesisBaselineId') AS baseline
-      FROM sync_snapshot_bundle b JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=b.snapshot_bundle_id
-        AND p.sync_space_id=b.sync_space_id AND p.state='VERIFIED'
-      JOIN sync_paged_snapshot_record r ON r.snapshot_bundle_id=p.snapshot_bundle_id
-      WHERE b.sync_space_id=? AND r.kind='GENESIS'
-        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
-        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id
-        AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash AND (
-        EXISTS(SELECT 1 FROM sync_genesis_session g WHERE g.genesis_session_id=b.genesis_session_id
-          AND g.sync_space_id=b.sync_space_id AND g.genesis_baseline_id=b.genesis_baseline_id
-          AND b.snapshot_bundle_id NOT LIKE 'snapshot:merge:%')
-        OR EXISTS(SELECT 1 FROM sync_recovery_capsule c WHERE c.sync_space_id=b.sync_space_id
-          AND c.target_snapshot_bundle_id=b.snapshot_bundle_id AND c.reason IN ('SNAPSHOT_BASELINE_READY','SNAPSHOT_INSTALL_READY')
-          AND json_extract(c.recovery_state_json,'$.rootHash')=b.root_hash
-          AND r.replication_lane_id IN (SELECT value FROM json_each(c.recovery_state_json,'$.installedLanes'))))
-      ORDER BY r.replication_lane_id,r.record_key`).iterate(space)
-  }
-
-  upsertSnapshotBundle(value: SyncSnapshotBundleRecord): void {
-    this.database.prepare(`
-      INSERT INTO sync_snapshot_bundle(
-        snapshot_bundle_id,sync_space_id,genesis_session_id,genesis_baseline_id,
-        snapshot_class,auth_stability_checkpoint_id,root_hash,policy_hash,captured_at,created_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(snapshot_bundle_id) DO UPDATE SET
-        sync_space_id=excluded.sync_space_id,
-        genesis_session_id=excluded.genesis_session_id,
-        genesis_baseline_id=excluded.genesis_baseline_id,
-        snapshot_class=excluded.snapshot_class,
-        auth_stability_checkpoint_id=excluded.auth_stability_checkpoint_id,
-        root_hash=excluded.root_hash,
-        policy_hash=excluded.policy_hash,
-        captured_at=excluded.captured_at,
-        created_at=excluded.created_at
-    `).run(
-      value.snapshotBundleId,
-      value.syncSpaceId,
-      value.genesisSessionId,
-      value.genesisBaselineId,
-      value.snapshotClass,
-      value.authStabilityCheckpointId ?? null,
-      value.rootHash,
-      value.policyHash,
-      value.capturedAt,
-      value.createdAt
-    )
-  }
-
-  findSnapshotBundle(snapshotBundleId: string): SyncSnapshotBundleRecord | null {
-    const row = this.database.prepare(
-      'SELECT * FROM sync_snapshot_bundle WHERE snapshot_bundle_id=? LIMIT 1'
-    ).get(snapshotBundleId) as Record<string, unknown> | undefined
-    return row ? toSnapshotBundle(row) : null
-  }
-
-  findLatestSnapshotBundle(
-    syncSpaceId: string,
-    snapshotClass?: SyncSnapshotBundleRecord['snapshotClass']
-  ): SyncSnapshotBundleRecord | null {
-    const row = snapshotClass
-      ? this.database.prepare(
-          'SELECT * FROM sync_snapshot_bundle WHERE sync_space_id=? AND snapshot_class=? ' +
-          'ORDER BY created_at DESC,snapshot_bundle_id DESC LIMIT 1'
-        ).get(syncSpaceId, snapshotClass) as Record<string, unknown> | undefined
-      : this.database.prepare(
-          'SELECT * FROM sync_snapshot_bundle WHERE sync_space_id=? ' +
-          'ORDER BY created_at DESC,snapshot_bundle_id DESC LIMIT 1'
-        ).get(syncSpaceId) as Record<string, unknown> | undefined
-    return row ? toSnapshotBundle(row) : null
-  }
-
-  findLatestExportableSnapshotBundle(
-    syncSpaceId: string,
-    snapshotClass?: SyncSnapshotBundleRecord['snapshotClass']
-  ): SyncSnapshotBundleRecord | null {
-    const classClause = snapshotClass ? 'AND b.snapshot_class=?' : ''
-    const sql =
-      'SELECT b.* FROM sync_snapshot_bundle b ' +
-      'INNER JOIN sync_genesis_session g ON g.genesis_session_id=b.genesis_session_id ' +
-      'WHERE b.sync_space_id=? ' + classClause +
-      ' ORDER BY b.created_at DESC,b.snapshot_bundle_id DESC LIMIT 1'
-    const row = (snapshotClass
-      ? this.database.prepare(sql).get(syncSpaceId, snapshotClass)
-      : this.database.prepare(sql).get(syncSpaceId)) as Record<string, unknown> | undefined
-    return row ? toSnapshotBundle(row) : null
-  }
-
-  /** LAN 只从本机已发布的同根分页目录选头。先匹配协商域再排序，避免旧分片或同刻的核心变体遮挡完整包。 */
-  latestPagedExport(input: { space: string; snapshotClass: string | null; required: readonly string[];
-    enabled: readonly string[] }): string | null {
-    const row = this.database.prepare(`SELECT p.manifest_json FROM sync_snapshot_bundle b
-      JOIN sync_paged_snapshot p ON p.snapshot_bundle_id=b.snapshot_bundle_id AND p.sync_space_id=b.sync_space_id
-        AND p.state='VERIFIED' AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash
-      ${PAGED_HEAD_ORIGIN}
-      WHERE b.sync_space_id=? AND (? IS NULL OR b.snapshot_class=?)
-        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
-        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id
-        AND ${EXPORTABLE_PAGED_HEAD}
-        AND NOT EXISTS(SELECT value FROM json_each(?)
-          EXCEPT SELECT json_extract(value,'$.replicationLaneId') FROM json_each(p.manifest_json,'$.lanes'))
-        AND (b.snapshot_class<>'BOOTSTRAP_RECOVERY' OR NOT EXISTS(
-          SELECT json_extract(value,'$.replicationLaneId') FROM json_each(p.manifest_json,'$.lanes')
-          EXCEPT SELECT value FROM json_each(?)))
-      ORDER BY ${PAGED_HEAD_ORDER},
-        (json_array_length(p.manifest_json,'$.lanes')=?) DESC,
-        json_array_length(p.manifest_json,'$.lanes') DESC,b.rowid DESC LIMIT 1`)
-      .get(input.space, input.snapshotClass, input.snapshotClass, JSON.stringify(input.required), JSON.stringify(input.enabled),
-        input.enabled.length)
-    return row ? String(row.manifest_json) : null
-  }
-
-  /** 按 ID 请求也不得绕过最新头的安装证明；派生范围引用的是收窄前已安装的原始合并根。 */
-  installedMerge(space: string, bundleId: string): boolean {
-    const row = this.database.prepare(`SELECT 1 FROM sync_snapshot_bundle b JOIN sync_paged_snapshot p
-      ON p.snapshot_bundle_id=b.snapshot_bundle_id AND p.sync_space_id=b.sync_space_id AND p.state='VERIFIED'
-        AND json_extract(p.manifest_json,'$.rootHash')=b.root_hash
-      ${PAGED_HEAD_ORIGIN}
-      WHERE b.sync_space_id=? AND b.snapshot_bundle_id=? AND ${EXPORTABLE_PAGED_HEAD}
-        AND json_extract(p.manifest_json,'$.snapshotBundleId')=b.snapshot_bundle_id
-        AND json_extract(p.manifest_json,'$.syncSpaceId')=b.sync_space_id`).get(space, bundleId)
-    return Boolean(row)
-  }
-
-  upsertSnapshotShard(value: SyncSnapshotShardRecord): void {
-    this.database.prepare(`
-      INSERT INTO sync_snapshot_shard(
-        snapshot_bundle_id,sync_space_id,replication_lane_id,frontier_json,entity_state_json,
-        field_version_state_json,causal_metadata_json,genesis_coverage_json,
-        deletion_generation_summary_json,blob_manifest_index_json,blob_reference_index_json,content_hash,created_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(snapshot_bundle_id,replication_lane_id) DO UPDATE SET
-        sync_space_id=excluded.sync_space_id,
-        frontier_json=excluded.frontier_json,
-        entity_state_json=excluded.entity_state_json,
-        field_version_state_json=excluded.field_version_state_json,
-        causal_metadata_json=excluded.causal_metadata_json,
-        genesis_coverage_json=excluded.genesis_coverage_json,
-        deletion_generation_summary_json=excluded.deletion_generation_summary_json,
-        blob_manifest_index_json=excluded.blob_manifest_index_json,
-        blob_reference_index_json=excluded.blob_reference_index_json,
-        content_hash=excluded.content_hash,
-        created_at=excluded.created_at
-    `).run(
-      value.snapshotBundleId,
-      value.syncSpaceId,
-      value.replicationLaneId,
-      value.frontierJson,
-      value.entityStateJson,
-      value.fieldVersionStateJson,
-      value.causalMetadataJson,
-      value.genesisCoverageJson,
-      value.deletionGenerationSummaryJson,
-      value.blobManifestIndexJson,
-      value.blobReferenceIndexJson,
-      value.contentHash,
-      value.createdAt
-    )
-  }
-
-  /** 收窄的旧分片直接在 SQLite 内复制，晋升事务不把文章正文搬回主进程。 */
-  copySnapshotShards(source: string, target: string, lanes: string[]): void {
-    const result = this.database.prepare(`INSERT OR REPLACE INTO sync_snapshot_shard(
-        snapshot_bundle_id,sync_space_id,replication_lane_id,frontier_json,entity_state_json,
-        field_version_state_json,causal_metadata_json,genesis_coverage_json,deletion_generation_summary_json,
-        blob_manifest_index_json,blob_reference_index_json,content_hash,created_at)
-      SELECT ?,sync_space_id,replication_lane_id,frontier_json,entity_state_json,
-        field_version_state_json,causal_metadata_json,genesis_coverage_json,deletion_generation_summary_json,
-        blob_manifest_index_json,blob_reference_index_json,content_hash,created_at
-      FROM sync_snapshot_shard WHERE snapshot_bundle_id=? AND replication_lane_id IN (SELECT value FROM json_each(?))`)
-      .run(target, source, JSON.stringify(lanes))
-    if (Number(result.changes) !== lanes.length) throw new Error('SNAPSHOT_CORRUPTED: promotion source shard disappeared')
-  }
-
-  listSnapshotShards(snapshotBundleId: string): SyncSnapshotShardRecord[] {
-    const rows = this.database.prepare(`
-      SELECT * FROM sync_snapshot_shard
-      WHERE snapshot_bundle_id=?
-      ORDER BY replication_lane_id ASC
-    `).all(snapshotBundleId) as unknown as Array<Record<string, unknown>>
-    return rows.map(toSnapshotShard)
-  }
-
-  listSnapshotShardDescriptors(snapshotBundleId: string): Array<{
-    replicationLaneId: SyncReplicationLane
-    frontierJson: string
-    contentHash: string
-  }> {
-    const rows = this.database.prepare(`
-      SELECT replication_lane_id,frontier_json,content_hash
-      FROM sync_snapshot_shard
-      WHERE snapshot_bundle_id=?
-      ORDER BY replication_lane_id ASC
-    `).all(snapshotBundleId) as unknown as Array<Record<string, unknown>>
-    return rows.map((row) => ({
-      replicationLaneId: String(row.replication_lane_id) as SyncReplicationLane,
-      frontierJson: String(row.frontier_json),
-      contentHash: String(row.content_hash)
-    }))
-  }
-
-  findSnapshotShard(snapshotBundleId: string, lane: SyncReplicationLane | string): SyncSnapshotShardRecord | null {
-    const row = this.database.prepare(`
-      SELECT * FROM sync_snapshot_shard
-      WHERE snapshot_bundle_id=? AND replication_lane_id=?
-      LIMIT 1
-    `).get(snapshotBundleId, lane) as Record<string, unknown> | undefined
-    return row ? toSnapshotShard(row) : null
-  }
-
-  upsertSnapshotStreamStage(value: {
-    syncSpaceId: string
-    snapshotBundleId: string
-    sourceSnapshotBundleId: string
-    transportPeerDeviceId: string
-    manifestJson: string
-    state: string
-    createdAt: number
-    updatedAt: number
-  }): void {
-    this.database.prepare(`
-      INSERT INTO sync_snapshot_stream_stage(
-        sync_space_id,snapshot_bundle_id,source_snapshot_bundle_id,transport_peer_device_id,
-        manifest_json,state,created_at,updated_at
-      ) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(sync_space_id,snapshot_bundle_id) DO UPDATE SET
-        source_snapshot_bundle_id=excluded.source_snapshot_bundle_id,
-        transport_peer_device_id=excluded.transport_peer_device_id,
-        manifest_json=excluded.manifest_json,
-        state=excluded.state,
-        updated_at=excluded.updated_at
-    `).run(
-      value.syncSpaceId,
-      value.snapshotBundleId,
-      value.sourceSnapshotBundleId,
-      value.transportPeerDeviceId,
-      value.manifestJson,
-      value.state,
-      value.createdAt,
-      value.updatedAt
-    )
-  }
-
-  findSnapshotStreamStage(syncSpaceId: string, snapshotBundleId: string): {
-    syncSpaceId: string
-    snapshotBundleId: string
-    sourceSnapshotBundleId: string
-    transportPeerDeviceId: string
-    manifestJson: string
-    state: string
-    createdAt: number
-    updatedAt: number
-  } | null {
-    const row = this.database.prepare(`
-      SELECT * FROM sync_snapshot_stream_stage
-      WHERE sync_space_id=? AND snapshot_bundle_id=?
-      LIMIT 1
-    `).get(syncSpaceId, snapshotBundleId) as Record<string, unknown> | undefined
-    if (!row) return null
-    return {
-      syncSpaceId: String(row.sync_space_id),
-      snapshotBundleId: String(row.snapshot_bundle_id),
-      sourceSnapshotBundleId: String(row.source_snapshot_bundle_id),
-      transportPeerDeviceId: String(row.transport_peer_device_id),
-      manifestJson: String(row.manifest_json),
-      state: String(row.state),
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at)
-    }
-  }
-
-  upsertSnapshotStreamShard(value: {
-    syncSpaceId: string
-    snapshotBundleId: string
-    replicationLaneId: string
-    contentHash: string
-    shardJson: string
-    updatedAt: number
-  }): void {
-    this.database.prepare(`
-      INSERT INTO sync_snapshot_stream_shard(
-        sync_space_id,snapshot_bundle_id,replication_lane_id,content_hash,shard_json,updated_at
-      ) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(sync_space_id,snapshot_bundle_id,replication_lane_id) DO UPDATE SET
-        content_hash=excluded.content_hash,
-        shard_json=excluded.shard_json,
-        updated_at=excluded.updated_at
-    `).run(
-      value.syncSpaceId,
-      value.snapshotBundleId,
-      value.replicationLaneId,
-      value.contentHash,
-      value.shardJson,
-      value.updatedAt
-    )
-  }
-
-  findSnapshotStreamShard(syncSpaceId: string, snapshotBundleId: string, lane: string): {
-    contentHash: string
-    shardJson: string
-    updatedAt: number
-  } | null {
-    const row = this.database.prepare(`
-      SELECT content_hash,shard_json,updated_at
-      FROM sync_snapshot_stream_shard
-      WHERE sync_space_id=? AND snapshot_bundle_id=? AND replication_lane_id=?
-      LIMIT 1
-    `).get(syncSpaceId, snapshotBundleId, lane) as Record<string, unknown> | undefined
-    return row
-      ? {
-          contentHash: String(row.content_hash),
-          shardJson: String(row.shard_json),
-          updatedAt: Number(row.updated_at)
-        }
-      : null
-  }
-
-  countSnapshotStreamShards(syncSpaceId: string, snapshotBundleId: string): number {
-    const row = this.database.prepare(`
-      SELECT COUNT(*) AS count
-      FROM sync_snapshot_stream_shard
-      WHERE sync_space_id=? AND snapshot_bundle_id=?
-    `).get(syncSpaceId, snapshotBundleId) as { count: number | bigint }
-    return Number(row.count)
-  }
-
-  deleteSnapshotStreamStage(syncSpaceId: string, snapshotBundleId: string): void {
-    this.database.prepare(
-      'DELETE FROM sync_snapshot_stream_shard WHERE sync_space_id=? AND snapshot_bundle_id=?'
-    ).run(syncSpaceId, snapshotBundleId)
-    this.database.prepare(
-      'DELETE FROM sync_snapshot_stream_stage WHERE sync_space_id=? AND snapshot_bundle_id=?'
-    ).run(syncSpaceId, snapshotBundleId)
-  }
-
-  deleteExpiredSnapshotStreamStages(cutoff: number): number {
-    // 分页清单的续传 journal 随安装/恢复生命周期保留，不沿用旧整 shard 传输的 TTL。
-    return this.transaction(() => {
-      this.database.prepare(`
-        DELETE FROM sync_snapshot_stream_shard
-        WHERE EXISTS (
-          SELECT 1 FROM sync_snapshot_stream_stage s
-          WHERE s.sync_space_id = sync_snapshot_stream_shard.sync_space_id
-            AND s.snapshot_bundle_id = sync_snapshot_stream_shard.snapshot_bundle_id
-            AND s.updated_at < ?
-            AND json_extract(s.manifest_json, '$.formatVersion') IS NOT 3
-        )
-      `).run(cutoff)
-      const result = this.database.prepare(
-        "DELETE FROM sync_snapshot_stream_stage WHERE updated_at < ? AND json_extract(manifest_json, '$.formatVersion') IS NOT 3"
-      ).run(cutoff)
-      return Number(result.changes)
-    })
-  }
-
+  /** 由上层在同一事务内区分幂等重放与真实 Dot 冲突。 */
   insertOperationIgnore(value: SyncOperationRecord): boolean {
     const result = this.database.prepare(`
       INSERT OR IGNORE INTO sync_operation_log(
@@ -858,12 +313,14 @@ export class SyncRuntimeRepository {
     return Number(result.changes) === 1
   }
 
+  /** 按操作 ID 读取完整签名原件。 */
   findOperation(operationId: string): SyncOperationRecord | null {
     const row = this.database.prepare('SELECT * FROM sync_operation_log WHERE operation_id=? LIMIT 1')
       .get(operationId) as Record<string, unknown> | undefined
     return row ? toOperation(row) : null
   }
 
+  /** 按 Dot 核对已持久化的原件，防止同一序号被替换。 */
   findOperationByDot(
     actorIncarnationId: string,
     replicationLaneId: SyncReplicationLane,
@@ -877,10 +334,11 @@ export class SyncRuntimeRepository {
     return row ? toOperation(row) : null
   }
 
+  /** 按写者顺序取签名任务；已纳入 Genesis 切点的不再单独处理。 */
   listOperationsByStatus(
     syncSpaceId: string,
     buildStatus: SyncOperationRecord['buildStatus'],
-    limit = 100
+    limit = SIGNING_BATCH
   ): SyncOperationRecord[] {
     const rows = this.database.prepare(`
       SELECT * FROM sync_operation_log
@@ -895,7 +353,8 @@ export class SyncRuntimeRepository {
     return rows.map(toOperation)
   }
 
-  listSignedOperations(syncSpaceId: string, limit = 10_000): SyncOperationRecord[] {
+  /** 按域及写者顺序读取签名日志，用于本地历史核对。 */
+  listSignedOperations(syncSpaceId: string, limit = SIGNED_HISTORY_LIMIT): SyncOperationRecord[] {
     const rows = this.database.prepare(`
       SELECT * FROM sync_operation_log
       WHERE sync_space_id=? AND build_status='SIGNED'
@@ -1000,38 +459,34 @@ export class SyncRuntimeRepository {
     return result
   }
 
-  /**
-   * 按照远端已确认的覆盖度，查询本地尚未推送的已签名操作（支持大日志分批推进读取）。
-   */
-  listPushableOperations(syncSpaceId: string, remoteReceived: SyncCoverage, limit = 500, include: (operation: SyncOperationRecord) => boolean = () => true): SyncOperationRecord[] {
-    const frontiers = Object.entries(remoteReceived).flatMap(([lane, actors]) => Object.entries(actors).map(([actor, prefix]) => [lane, actor, prefix]))
-    const values = frontiers.length ? frontiers.map(() => '(?,?,?)').join(',') : "(NULL,NULL,0)"
-    const result: SyncOperationRecord[] = []
-    let cursor: [string, string, number] = ['', '', 0]
-    while (result.length < limit) {
-      const rows = this.database.prepare(`WITH remote(lane,actor,prefix) AS (VALUES ${values})
+  /** 远端前缀表只绑定一次，按域、写者、序号流式读到足量合格操作。恢复旧包时也不再一次载入全部原始行。 */
+  listPushableOperations(syncSpaceId: string, remoteReceived: SyncCoverage,
+    options: { limit?: number; include?: (operation: SyncOperationRecord) => boolean } = {}): SyncOperationRecord[] {
+    const { limit = PUSH_BATCH, include } = options
+    if (limit <= 0) return []
+    const rows = this.database.prepare(`WITH remote(lane,actor,prefix) AS MATERIALIZED (
+        SELECT lanes.key, actors.key, actors.value FROM json_each(?) lanes, json_each(lanes.value) actors
+      )
         SELECT log.* FROM sync_operation_log log LEFT JOIN remote
           ON remote.lane=log.replication_lane_id AND remote.actor=log.actor_incarnation_id
         WHERE log.sync_space_id=? AND log.build_status='SIGNED' AND log.sequence>COALESCE(remote.prefix,0)
-          AND (log.replication_lane_id,log.actor_incarnation_id,log.sequence)>(?,?,?)
           AND NOT EXISTS(SELECT 1 FROM sync_inbox_operation i WHERE i.operation_id=log.operation_id AND i.state='REJECTED')
           AND NOT EXISTS(SELECT 1 FROM sync_actor_isolation q WHERE q.sync_space_id=log.sync_space_id AND q.actor_incarnation_id=log.actor_incarnation_id)
-        ORDER BY log.replication_lane_id,log.actor_incarnation_id,log.sequence LIMIT ?`)
-        .all(...frontiers.flat(), syncSpaceId, ...cursor, limit) as unknown as Array<Record<string, unknown>>
-      if (!rows.length) break
-      for (const row of rows) {
-        const operation = toOperation(row)
-        cursor = [operation.replicationLaneId, operation.actorIncarnationId, operation.sequence]
-        if (include(operation)) result.push(operation)
-        if (result.length === limit) return result
-      }
+        ORDER BY log.replication_lane_id,log.actor_incarnation_id,log.sequence`)
+      .iterate(JSON.stringify(remoteReceived), syncSpaceId)
+    const result: SyncOperationRecord[] = []
+    for (const row of rows) {
+      const operation = toOperation(row)
+      if (include && !include(operation)) continue
+      result.push(operation)
+      if (result.length === limit) break
     }
     return result
   }
 
+  /** 只允许同一摘要的待签记录转为已签，防止覆盖并发签名。 */
   markOperationSigned(
-    operationId: string,
-    expectedSigningDigest: string,
+    target: Pick<SyncOperationRecord, 'operationId' | 'signingDigest'>,
     authorSignature: string,
     updatedAt: number
   ): boolean {
@@ -1042,7 +497,7 @@ export class SyncRuntimeRepository {
         AND signing_digest=?
         AND build_status='AWAITING_SIGNATURE'
         AND author_signature IS NULL
-    `).run(authorSignature, updatedAt, operationId, expectedSigningDigest)
+    `).run(authorSignature, updatedAt, target.operationId, target.signingDigest)
     return Number(result.changes) === 1
   }
 
@@ -1061,7 +516,7 @@ export class SyncRuntimeRepository {
   }
 
   /**
-   * 读取指定 Sync Space 下所有已持久化的 AUTH 协议对象，严格按 epoch 和 objectId 升序排列。
+   * 读取指定 Sync Space 下所有已持久化的 AUTH 协议对象，按任期、授权序号排列，同序时保留对象 ID 顺序。
    */
   listAuthObjects(syncSpaceId: string): SyncAuthProtocolObject[] {
     const rows = this.database.prepare(`
@@ -1070,7 +525,7 @@ export class SyncRuntimeRepository {
       ORDER BY auth_epoch ASC, auth_object_id ASC
     `).all(syncSpaceId) as unknown as Array<{ auth_object_json: string }>
     return rows.map((r) => JSON.parse(r.auth_object_json) as SyncAuthProtocolObject)
-      .sort((a, b) => a.authEpoch - b.authEpoch || (a.authSequence ?? 0) - (b.authSequence ?? 0))
+      .sort(compareAuth)
   }
 
   /**
@@ -1086,6 +541,7 @@ export class SyncRuntimeRepository {
   }
 }
 
+/** 恢复账号绑定及可空的生成会话。 */
 function toBinding(row: Record<string, unknown>): SyncLocalSpaceBindingRecord {
   return {
     localAccountId: Number(row.local_account_id),
@@ -1097,6 +553,7 @@ function toBinding(row: Record<string, unknown>): SyncLocalSpaceBindingRecord {
   }
 }
 
+/** 保留退休时间为空的活跃写者。 */
 function toActor(row: Record<string, unknown>): SyncActorRecord {
   return {
     actorIncarnationId: String(row.actor_incarnation_id),
@@ -1108,86 +565,7 @@ function toActor(row: Record<string, unknown>): SyncActorRecord {
   }
 }
 
-function toWriterState(row: Record<string, unknown>): SyncLaneWriterStateRecord {
-  return {
-    syncSpaceId: String(row.sync_space_id),
-    actorIncarnationId: String(row.actor_incarnation_id),
-    replicationLaneId: String(row.replication_lane_id) as SyncReplicationLane,
-    lastSequence: Number(row.last_sequence),
-    updatedAt: Number(row.updated_at)
-  }
-}
-
-function toOutbox(row: Record<string, unknown>): SyncOutboxRecord {
-  return {
-    outboxId: String(row.outbox_id),
-    syncSpaceId: String(row.sync_space_id),
-    actorIncarnationId: String(row.actor_incarnation_id),
-    replicationLaneId: String(row.replication_lane_id) as SyncReplicationLane,
-    sequence: Number(row.sequence),
-    entityType: String(row.entity_type),
-    entitySyncId: String(row.entity_sync_id),
-    entityGeneration: Number(row.entity_generation),
-    mutationType: String(row.mutation_type) as SyncOutboxRecord['mutationType'],
-    payloadSchemaVersion: Number(row.payload_schema_version),
-    payloadJson: String(row.payload_json),
-    causalContextJson: String(row.causal_context_json),
-    observedEntityVersionJson: row.observed_entity_version_json == null ? null : String(row.observed_entity_version_json),
-    status: String(row.status) as SyncOutboxRecord['status'],
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-    genesisIncludedAt: row.genesis_included_at == null ? null : Number(row.genesis_included_at)
-  }
-}
-
-function toGenesisSession(row: Record<string, unknown>): SyncGenesisSessionRecord {
-  return {
-    genesisSessionId: String(row.genesis_session_id),
-    syncSpaceId: String(row.sync_space_id),
-    genesisBaselineId: String(row.genesis_baseline_id),
-    crossDbCutId: String(row.cross_db_cut_id),
-    stage: String(row.stage) as SyncGenesisSessionRecord['stage'],
-    capturedAt: row.captured_at == null ? null : Number(row.captured_at),
-    laneFrontiersJson: String(row.lane_frontiers_json),
-    errorMessage: row.error_message == null ? null : String(row.error_message),
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at)
-  }
-}
-
-function toSnapshotBundle(row: Record<string, unknown>): SyncSnapshotBundleRecord {
-  return {
-    snapshotBundleId: String(row.snapshot_bundle_id),
-    syncSpaceId: String(row.sync_space_id),
-    genesisSessionId: String(row.genesis_session_id),
-    genesisBaselineId: String(row.genesis_baseline_id),
-    snapshotClass: String(row.snapshot_class) as SyncSnapshotBundleRecord['snapshotClass'],
-    authStabilityCheckpointId: row.auth_stability_checkpoint_id == null ? null : String(row.auth_stability_checkpoint_id),
-    rootHash: String(row.root_hash),
-    policyHash: String(row.policy_hash),
-    capturedAt: Number(row.captured_at),
-    createdAt: Number(row.created_at)
-  }
-}
-
-function toSnapshotShard(row: Record<string, unknown>): SyncSnapshotShardRecord {
-  return {
-    snapshotBundleId: String(row.snapshot_bundle_id),
-    syncSpaceId: String(row.sync_space_id),
-    replicationLaneId: String(row.replication_lane_id) as SyncReplicationLane,
-    frontierJson: String(row.frontier_json),
-    entityStateJson: String(row.entity_state_json),
-    fieldVersionStateJson: String(row.field_version_state_json),
-    causalMetadataJson: String(row.causal_metadata_json),
-    genesisCoverageJson: String(row.genesis_coverage_json),
-    deletionGenerationSummaryJson: String(row.deletion_generation_summary_json),
-    blobManifestIndexJson: String(row.blob_manifest_index_json ?? '[]'),
-    blobReferenceIndexJson: String(row.blob_reference_index_json ?? '[]'),
-    contentHash: String(row.content_hash),
-    createdAt: Number(row.created_at)
-  }
-}
-
+/** 保留日志原始载荷与签名，未签与已签记录共用映射。 */
 function toOperation(row: Record<string, unknown>): SyncOperationRecord {
   return {
     operationId: String(row.operation_id),
@@ -1216,85 +594,4 @@ function toOperation(row: Record<string, unknown>): SyncOperationRecord {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at)
   }
-}
-
-/**
- * 依据 R10-R13 AUTH 规范，从全量有序的 AUTH 协议对象历史中推导指定设备的生效 Grant。
- *
- * 核心规则：
- * 1. SPACE_ROOT: 设定初始 Owner 及其 Grant；
- * 2. MEMBER_GRANT: 授权新 Member 及其 Grant；
- * 3. OWNER_TRANSFER / OWNER_RECOVERY: 变更 Owner 及其生效 Grant；
- * 4. MEMBER_REVOKE: 撤销指定 Member 授权；
- * 5. 若目标设备当前被撤销或未被授权，返回 null。
- */
-export function computeActiveGrant(objects: SyncAuthProtocolObject[], deviceId: string): ActiveAuthGrant | null {
-  if (objects.length === 0) return null
-
-  const sorted = [...objects].sort((a, b) => a.authEpoch - b.authEpoch || (a.authSequence ?? 0) - (b.authSequence ?? 0))
-
-  let currentOwner = ''
-  let currentOwnerGrantId = ''
-  let currentEpoch = 0
-  const activeGrants = new Map<string, { authGrantId: string; authEpoch: number }>()
-  const revoked = new Set<string>()
-
-  for (const obj of sorted) {
-    currentEpoch = Math.max(currentEpoch, obj.authEpoch)
-
-    switch (obj.objectType) {
-      case 'SPACE_ROOT':
-        currentOwner = obj.ownerDeviceId
-        currentOwnerGrantId = obj.authObjectId
-        activeGrants.set(obj.ownerDeviceId, { authGrantId: obj.authObjectId, authEpoch: obj.authEpoch })
-        revoked.delete(obj.ownerDeviceId)
-        break
-      case 'OWNER_TRANSFER':
-      case 'OWNER_RECOVERY':
-        if (obj.targetDeviceId) {
-          currentOwner = obj.targetDeviceId
-          currentOwnerGrantId = obj.authObjectId
-          activeGrants.set(obj.targetDeviceId, { authGrantId: obj.authObjectId, authEpoch: obj.authEpoch })
-          revoked.delete(obj.targetDeviceId)
-        }
-        break
-      case 'MEMBER_GRANT':
-        if (obj.targetDeviceId) {
-          activeGrants.set(obj.targetDeviceId, { authGrantId: obj.authObjectId, authEpoch: obj.authEpoch })
-          revoked.delete(obj.targetDeviceId)
-        }
-        break
-      case 'MEMBER_REVOKE':
-        if (obj.targetDeviceId) {
-          revoked.add(obj.targetDeviceId)
-          activeGrants.delete(obj.targetDeviceId)
-        }
-        break
-      case 'AUTH_STABILITY_CHECKPOINT':
-        break
-    }
-  }
-
-  if (revoked.has(deviceId)) {
-    return null
-  }
-
-  if (deviceId === currentOwner && currentOwnerGrantId) {
-    return {
-      authGrantId: currentOwnerGrantId,
-      authEpoch: currentEpoch,
-      isOwner: true
-    }
-  }
-
-  const memberGrant = activeGrants.get(deviceId)
-  if (memberGrant) {
-    return {
-      authGrantId: memberGrant.authGrantId,
-      authEpoch: currentEpoch,
-      isOwner: false
-    }
-  }
-
-  return null
 }

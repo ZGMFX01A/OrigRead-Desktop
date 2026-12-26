@@ -70,7 +70,7 @@ export class SessionRecovery {
     const resumed = await channel.snapshots.resumeMerge({ localAccountId, syncSpaceId: space, lanes: scope.lanes })
     if (resumed.staged) this.staged = resumed.staged
     const target = await channel.snapshots.latest(scope.lanes)
-    if (target && channel.snapshots.hasUnobservedGenesis(target, runtime.observedGenesisBaselinesByLane(space))) {
+    if (target && channel.snapshots.hasUnobservedGenesis(target, runtime.snapshots.observedGenesisBaselinesByLane(space))) {
       await this.merge(channel.snapshots, target, localAccountId)
     } else if (!resumed.pushed) return
     await scope.refresh()

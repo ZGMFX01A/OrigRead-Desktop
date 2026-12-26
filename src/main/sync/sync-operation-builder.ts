@@ -32,9 +32,9 @@ export class DesktopOperationBuilder {
 
   /** 空批次只读；实际批次先取得写锁再读取待办和授权，避免后台提交使 WAL 视图失效。 */
   buildPending(syncSpaceId: string, limit = DEFAULT_BUILD_BATCH, now = Date.now()): number {
-    if (!this.runtime.hasPendingOutbox(syncSpaceId)) return 0
+    if (!this.runtime.outbox.hasPendingOutbox(syncSpaceId)) return 0
     return this.runtime.writeTransaction(() => {
-      const pending = this.runtime.listPendingOutbox(syncSpaceId, limit)
+      const pending = this.runtime.outbox.listPendingOutbox(syncSpaceId, limit)
       for (const outbox of pending) {
         const actor = this.runtime.findActor(outbox.actorIncarnationId)
         if (!actor) throw new Error(`Missing actor ${outbox.actorIncarnationId} for outbox ${outbox.outboxId}`)
@@ -52,7 +52,7 @@ export class DesktopOperationBuilder {
             now
           )
         }
-        this.runtime.markOutboxBuilt(outbox.outboxId, now)
+        this.runtime.outbox.markOutboxBuilt(outbox.outboxId, now)
       }
       return pending.length
     })

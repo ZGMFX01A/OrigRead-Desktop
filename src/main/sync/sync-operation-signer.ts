@@ -32,12 +32,7 @@ export class DesktopSyncOperationSigner {
       if (!this.keys.verifyBase64(publicKey, material, signature)) {
         throw new SyncOperationIntegrityError('Generated Sync operation signature failed local verification')
       }
-      const changed = this.runtime.markOperationSigned(
-        operation.operationId,
-        operation.signingDigest,
-        signature,
-        now
-      )
+      const changed = this.runtime.markOperationSigned(operation, signature, now)
       if (!changed) {
         throw new SyncOperationIntegrityError(
           `Sync operation ${operation.operationId} changed while it was being signed`

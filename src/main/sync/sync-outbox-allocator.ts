@@ -6,7 +6,8 @@ import type {
 } from '../../shared/sync-runtime'
 import { recoverableWriterPrefixes } from './sync-default-group-recovery'
 import { SyncActorRollbackDetectedError } from './sync-runtime-coordinator'
-import { SyncRuntimeRepository, type SyncAppliedFrontierRecord } from './sync-runtime-repository'
+import type { SyncLaneWriterStateRecord } from './sync-writer-journal'
+import type { SyncRuntimeRepository, SyncAppliedFrontierRecord } from './sync-runtime-repository'
 import { DesktopSyncRollbackWitnessStore } from './sync-rollback-witness'
 
 
@@ -49,7 +50,7 @@ export class DesktopSyncOutboxAllocator {
     const { syncSpaceId, actorIncarnationId } = context
     // 旧 Actor 尚未签出的本地操作也已被这次写入观察；外部见证的未提交预留绝不能当成已提交前缀。
     const writers = recoverableWriterPrefixes(this.runtime.databaseHandle(),
-      this.runtime.listWriterStates(syncSpaceId), context)
+      this.runtime.outbox.listWriterStates(syncSpaceId), context)
     const ownLane = (row: typeof writers[number]) =>
       row.actorIncarnationId === actorIncarnationId && row.replicationLaneId === lane
     const previous = writers.find(ownLane)?.lastSequence ?? 0
@@ -67,17 +68,17 @@ export class DesktopSyncOutboxAllocator {
       writer.updatedAt = batch.now ?? Date.now()
       writer.lastSequence++
       outbox = outboxRecord(writer, batch.draft(entry), causalContextJson)
-      this.runtime.insertOutbox(outbox)
+      this.runtime.outbox.insertOutbox(outbox)
       batch.record?.(entry, outbox)
     }
-    this.runtime.upsertWriterState(writer)
+    this.runtime.outbox.upsertWriterState(writer)
     return outbox
   }
 }
 
 /** Dot 标识、逻辑时钟和落库时间均来自当前写入，新增的分配选项不进入协议。 */
 function outboxRecord(
-  writer: ReturnType<SyncRuntimeRepository['listWriterStates']>[number],
+  writer: SyncLaneWriterStateRecord,
   draft: SyncOutboxDraft,
   causalContextJson: string
 ): SyncOutboxRecord {
@@ -96,7 +97,7 @@ function outboxRecord(
 
 /** 同名作者和通道合并取最大前缀，按协议稳定排序。 */
 function freezeCausalContext(
-  writerStates: ReturnType<SyncRuntimeRepository['listWriterStates']>,
+  writerStates: SyncLaneWriterStateRecord[],
   applied: SyncAppliedFrontierRecord[],
   observedGenesisBaselinesByLane: Record<string, string[]>
 ): string {
