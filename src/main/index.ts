@@ -3144,16 +3144,15 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
   new DesktopSyncRunHistory(syncRuntimeRepository.databaseHandle()).recoverInterrupted()
   // 同步入口始终使用同一账户仓库，不能在账户不可用时退回默认账号。
   const syncAccounts = accountRepository
-  desktopSyncService = new DesktopSyncService(
-    syncRuntimeRepository,
-    syncStateRepository,
-    syncIdentityRepository,
-    syncSessionCoordinator,
-    syncSigningKeys,
-    secretStore,
-    () => syncAccounts.currentId(),
-    syncGenesisService,
-    (syncSpaceId) => {
+  desktopSyncService = new DesktopSyncService({
+    runtime: syncRuntimeRepository,
+    state: syncStateRepository,
+    sessions: syncSessionCoordinator,
+    keys: syncSigningKeys,
+    secrets: secretStore,
+    localAccountId: () => syncAccounts.currentId(),
+    genesis: syncGenesisService,
+    beforeRun: (syncSpaceId) => {
       if (!librarySyncMutations || !feedScopedConfig) {
         throw new Error('Feed sidecar reconciliation is not ready')
       }
@@ -3171,11 +3170,12 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
       librarySyncMutations.library.bootstrapCurrentLibraryState(binding.localAccountId)
       feedScopedConfig.reconcile(syncSpaceId)
     },
-    (localAccountId) => accountRepository?.get(localAccountId)?.type === 'local',
-    { apply: syncApplyCoordinator, signer: syncOperationSigner },
-    syncLocalBlobStore,
-    syncSnapshotInstaller
-  )
+    isAccountSyncEligible: (localAccountId) => syncAccounts.get(localAccountId)?.type === 'local',
+    apply: syncApplyCoordinator,
+    signer: syncOperationSigner,
+    localBlobStore: syncLocalBlobStore,
+    snapshotInstaller: syncSnapshotInstaller
+  })
   // 旧账户仍可被动接收数据，但只刷新当前窗口所选账户的阅读界面。
   desktopSyncService.setBusinessDataChangedListener((localAccountId) => {
     if (accountRepository?.current().id === localAccountId && mainWindow && !mainWindow.isDestroyed()) {

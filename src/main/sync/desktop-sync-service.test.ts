@@ -12,7 +12,10 @@ import { MemorySecretStore } from '../security/secret-store'
 import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { DesktopSyncBlobTransferCoordinator } from './sync-blob-transfer-coordinator'
-import { DesktopMdnsDiscoveryProvider } from './sync-discovery'
+import { DesktopMdnsAdvertisementProvider, DesktopMdnsDiscoveryProvider } from './sync-discovery'
+import { DesktopSyncLanListener } from './desktop-sync-lan-listener'
+import { LanInterfaces } from './sync-lan-interfaces'
+import { MdnsSockets } from './sync-mdns-sockets'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { makeAuth } from './server/server-auth-fixture'
@@ -82,8 +85,10 @@ function fixture(realClock = false) {
   const genesis = new DesktopGenesisSnapshotService({ runtime, coordinator, articleFilters: new ArticleFilterRepository('unused'),
     operationBuilder: new DesktopOperationBuilder(runtime), signer, signingKeys: keys })
   const accounts = new AccountRepository(database, secrets)
-  const service = new DesktopSyncService(runtime, state, identity, sessions, keys, secrets, () => accounts.currentId(), genesis,
-    undefined, undefined, { signer, apply })
+  const service = new DesktopSyncService({
+    runtime, state, sessions, keys, secrets, genesis, signer, apply, beforeRun: () => {},
+    localAccountId: () => accounts.currentId(), isAccountSyncEligible: id => accounts.get(id)?.type === 'local'
+  })
   accounts.onCurrentChanged(() => service.getPairingCoordinator().invalidate())
   for (const endpointId of ['a', 'b']) {
     service.configureEndpoint({ endpointId, displayName: endpointId, kind: 'SERVER', syncSpaceId: 'space',
@@ -600,6 +605,36 @@ it('persists the selected LAN interface and keeps it across edits that omit it',
   expect(state.findEndpoint(endpoint.endpointId)?.localBindAddress).toBe(localBindAddress)
   await service.close()
   database.close()
+})
+
+it.each(['cancel', 'release-error'])('关闭 LAN 时自动发现区分正常取消和 UDP 回收故障：%s', async mode => {
+  const { service, database } = fixture()
+  const failure = new Error('UDP release failed')
+  // 仅隔离物理网络，自动重连、发现器登记、代次取消和关闭屏障均走实际入口。
+  vi.spyOn(LanInterfaces.prototype, 'hasUsableLanAddress', 'get').mockReturnValue(true)
+  vi.spyOn(DesktopSyncLanListener.prototype, 'listen').mockResolvedValue({ host: '::', port: 8787 })
+  vi.spyOn(DesktopMdnsAdvertisementProvider.prototype, 'start').mockResolvedValue(undefined)
+  const open = vi.spyOn(MdnsSockets.prototype, 'open').mockResolvedValue(undefined)
+  vi.spyOn(MdnsSockets.prototype, 'requireActive').mockImplementation(() => {})
+  const release = vi.spyOn(MdnsSockets.prototype, 'close')
+  if (mode === 'release-error') release.mockRejectedValueOnce(failure)
+  try {
+    await service.setLanSyncEnabled(true)
+    expect(open).toHaveBeenCalled()
+    const stopped = service.setLanSyncEnabled(false)
+    if (mode === 'release-error') {
+      await expect(stopped).rejects.toMatchObject({
+        message: 'LAN shutdown failed',
+        errors: [{ message: 'mDNS discovery shutdown failed', errors: [{ errors: [expect.anything(), failure] }] }]
+      })
+    } else {
+      await expect(stopped).resolves.toEqual({ enabled: false, port: null })
+    }
+    expect(release).toHaveBeenCalledOnce()
+  } finally {
+    await service.close()
+    database.close()
+  }
 })
 
 it('fails the run before negotiation if persistent progress cannot be written', async () => {
