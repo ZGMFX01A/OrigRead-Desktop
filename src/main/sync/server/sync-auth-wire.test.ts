@@ -22,7 +22,8 @@ describe('signed single-owner AUTH history', () => {
     const payloadJson = '{"ownerDeviceId":"device-owner","spaceName":"demo"}'
     const payloadHash = sha256Hex(payloadJson)
     const object: SyncAuthProtocolObject = {
-      protocolVersion: 1, authObjectId: authObjectId('space-1', 0, 'SPACE_ROOT', 'device-owner', payloadHash),
+      protocolVersion: 1,
+      authObjectId: authObjectId({ syncSpaceId: 'space-1', authEpoch: 0, objectType: 'SPACE_ROOT', authorDeviceId: 'device-owner', payloadHash }),
       syncSpaceId: 'space-1', authEpoch: 0, authSequence: 0, objectType: 'SPACE_ROOT',
       authorDeviceId: 'device-owner', ownerDeviceId: 'device-owner', targetDeviceId: null,
       previousEpochFinalAcceptedPrefixByActorLane: {}, revokeCutoffByActorLane: null,
@@ -145,7 +146,10 @@ describe('signed single-owner AUTH history', () => {
     const root = makeAuth(keys, { syncSpaceId: 'space-transfer-client', authEpoch: 0, objectType: 'SPACE_ROOT', authorDeviceId: owner, ownerDeviceId: owner, payload: {} })
     auth.append('space-transfer-client', [root])
     const cut = {}
-    const acceptance = keys.signBase64(next, ownerRecoverySigningMaterial('space-transfer-client', 1, next, cut)
+    const acceptance = keys.signBase64(next, ownerRecoverySigningMaterial({
+      syncSpaceId: 'space-transfer-client', authEpoch: 1, targetDeviceId: next,
+      previousEpochFinalAcceptedPrefixByActorLane: cut
+    })
       .replace('ORIGREAD_OWNER_RECOVERY_PROOF_V1', 'ORIGREAD_OWNER_TRANSFER_ACCEPTANCE_V1'))
     const transfer = makeAuth(keys, {
       syncSpaceId: 'space-transfer-client', authEpoch: 1, authSequence: 0,
@@ -180,7 +184,10 @@ describe('signed single-owner AUTH history', () => {
     })
     auth.append('space-recovery-client', [root, grant])
     const cut = {}
-    const proof = keys.signBase64(owner, ownerRecoverySigningMaterial('space-recovery-client', 1, recoveryOwner, cut))
+    const proof = keys.signBase64(owner, ownerRecoverySigningMaterial({
+      syncSpaceId: 'space-recovery-client', authEpoch: 1, targetDeviceId: recoveryOwner,
+      previousEpochFinalAcceptedPrefixByActorLane: cut
+    }))
     const recovery = makeAuth(keys, {
       syncSpaceId: 'space-recovery-client', authEpoch: 1, authSequence: 0,
       objectType: 'OWNER_RECOVERY', authorDeviceId: recoveryOwner, ownerDeviceId: recoveryOwner, targetDeviceId: recoveryOwner,

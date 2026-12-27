@@ -253,7 +253,8 @@ it.each(['legacy', 'paged'])('旧 URL 败者携带本机凭据时禁止发布：
     const feed = p.identity.findByLocalId('space', 'feed', 'feed')!
     new SyncStateRepository(p.database).fields.retain({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: feed.syncId,
       entityGeneration: feed.generation, fieldId: 'url', valueJson: JSON.stringify('https://example.com/?token=blocked'),
-      versionToken: SyncVersionToken.genesis(first.genesisBaselineId, 'LIBRARY', feed.syncId, 'url'), sourceOperationId: null, updatedAt: 1 })
+      versionToken: SyncVersionToken.genesis(first.genesisBaselineId, { lane: 'LIBRARY', entitySyncId: feed.syncId, fieldId: 'url' }),
+      sourceOperationId: null, updatedAt: 1 })
     expect(() => mode === 'legacy' ? p.service.run(input) : p.service.runPaged(input)).toThrow('CREDENTIAL_REQUIRED')
     expect(p.runtime.snapshots.findLatestExportableSnapshotBundle('space')?.snapshotBundleId).toBe(first.snapshotBundleId)
   } finally { p.db.close(); p.control.close() }

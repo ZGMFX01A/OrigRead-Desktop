@@ -28,12 +28,14 @@ export function makeAuth(
         spaceRootPublicKey: keys.publicKeySpkiBase64(input.authorDeviceId)
       }
     : input.payload))
+  const payloadHash = sha256Hex(payloadJson)
+  const authSequence = input.authSequence ?? (input.objectType === 'MEMBER_GRANT' ? 1 : input.objectType === 'MEMBER_REVOKE' ? 2 : 0)
   const base: SyncAuthProtocolObject = {
     protocolVersion: 1,
-    authObjectId: authObjectId(input.syncSpaceId, input.authEpoch, input.objectType, input.authorDeviceId, sha256Hex(payloadJson), input.authSequence ?? (input.objectType === 'MEMBER_GRANT' ? 1 : input.objectType === 'MEMBER_REVOKE' ? 2 : 0)),
+    authObjectId: authObjectId({ ...input, authSequence, payloadHash }),
     syncSpaceId: input.syncSpaceId,
     authEpoch: input.authEpoch,
-    authSequence: input.authSequence ?? (input.objectType === 'MEMBER_GRANT' ? 1 : input.objectType === 'MEMBER_REVOKE' ? 2 : 0),
+    authSequence,
     objectType: input.objectType,
     authorDeviceId: input.authorDeviceId,
     ownerDeviceId: input.ownerDeviceId,
@@ -41,7 +43,7 @@ export function makeAuth(
     previousEpochFinalAcceptedPrefixByActorLane: input.previousEpochFinalAcceptedPrefixByActorLane ?? {},
     revokeCutoffByActorLane: input.revokeCutoffByActorLane ?? null,
     payloadJson,
-    payloadHash: sha256Hex(payloadJson),
+    payloadHash,
     signingDigest: '',
     authorSignature: '',
   }
@@ -62,7 +64,7 @@ export function makeOperation(
   const syncSpaceId = input.syncSpaceId ?? 'space-auth'
   const payloadJson = canonicalJson(JSON.stringify({ field: 'isStarred', value: true, sequence: input.sequence }))
   const unsigned: SyncOperationRecord = {
-    operationId: operationId(syncSpaceId, input.actor, 'ARTICLE_STATE', input.sequence),
+    operationId: operationId({ syncSpaceId, actorIncarnationId: input.actor, replicationLaneId: 'ARTICLE_STATE', sequence: input.sequence }),
     syncSpaceId, authorDeviceId: input.deviceId, actorIncarnationId: input.actor,
     replicationLaneId: 'ARTICLE_STATE', sequence: input.sequence, logicalClock: input.sequence,
     causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',

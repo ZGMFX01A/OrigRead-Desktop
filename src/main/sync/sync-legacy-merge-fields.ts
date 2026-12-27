@@ -53,7 +53,7 @@ function missingVersions(context: Context, entity: GenesisEntity, existing: Fiel
     const fieldId = body ? SYNC_ARTICLE_FULL_CONTENT_FIELD : name
     const column = legacyEntityField(entityType, fieldId)
     if (represented.has(column) || shared?.includes(column)) continue
-    const versionToken = SyncVersionToken.genesis(context.baselineId, context.lane, entitySyncId, fieldId)
+    const versionToken = SyncVersionToken.genesis(context.baselineId, { lane: context.lane, entitySyncId, fieldId })
     result.set(fieldId, new Map([[versionToken, {
       syncSpaceId: context.space, entityType, entitySyncId, entityGeneration: generation, fieldId, versionToken,
       valueJson: stableJson(value), sourceOperationId: null, updatedAt: context.now

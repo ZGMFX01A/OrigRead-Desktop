@@ -52,9 +52,8 @@ export class DesktopSyncOperationSigner {
     }
     const payloadJson = canonicalJson(object.payloadJson)
     const payloadHash = sha256Hex(payloadJson)
-    const unsigned = { ...object, payloadJson, payloadHash,
-      authObjectId: authObjectId(object.syncSpaceId, object.authEpoch, object.objectType,
-        object.authorDeviceId, payloadHash, object.authSequence ?? 0) }
+    const canonical = { ...object, payloadJson, payloadHash }
+    const unsigned = { ...canonical, authObjectId: authObjectId(canonical) }
     return { ...unsigned, signingDigest: authSigningDigest(unsigned),
       authorSignature: this.keys.signBase64(object.authorDeviceId, authSigningMaterial(unsigned)) }
   }

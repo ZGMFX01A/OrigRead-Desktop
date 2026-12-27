@@ -16,7 +16,9 @@ describe('Durable Sync Peer', () => {
     try {
       const payloadJson = canonicalJson('{"value":true,"field":"isStarred"}')
       const unsigned: SyncOperationRecord = {
-        operationId: operationId('space-server', 'actor-server', 'ARTICLE_STATE', 1),
+        operationId: operationId({
+          syncSpaceId: 'space-server', actorIncarnationId: 'actor-server', replicationLaneId: 'ARTICLE_STATE', sequence: 1
+        }),
         syncSpaceId: 'space-server', authorDeviceId: 'device-server', actorIncarnationId: 'actor-server',
         replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: 1,
         causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',
@@ -102,7 +104,9 @@ describe('Durable Sync Peer', () => {
       })
       const payloadJson = canonicalJson('{"field":"isStarred","value":true}')
       const unsigned: SyncOperationRecord = {
-        operationId: operationId('space-history', 'actor-history', 'ARTICLE_STATE', 1),
+        operationId: operationId({
+          syncSpaceId: 'space-history', actorIncarnationId: 'actor-history', replicationLaneId: 'ARTICLE_STATE', sequence: 1
+        }),
         syncSpaceId: 'space-history', authorDeviceId: deviceId, actorIncarnationId: 'actor-history',
         replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: 1,
         causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',
@@ -233,7 +237,9 @@ describe('Durable Sync Peer', () => {
       const makeOp = (seq: number): any => {
         const payload = canonicalJson('{"value":true,"field":"isStarred"}')
         const unsigned: SyncOperationRecord = {
-          operationId: operationId('space-p', 'act-1', 'ARTICLE_STATE', seq),
+          operationId: operationId({
+            syncSpaceId: 'space-p', actorIncarnationId: 'act-1', replicationLaneId: 'ARTICLE_STATE', sequence: seq
+          }),
           syncSpaceId: 'space-p', authorDeviceId: 'dev-p', actorIncarnationId: 'act-1',
           replicationLaneId: 'ARTICLE_STATE', sequence: seq, logicalClock: seq,
           causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',

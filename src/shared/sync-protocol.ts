@@ -369,41 +369,53 @@ export function cloneSyncCoverage(value: SyncCoverage): SyncCoverage {
   )
 }
 
+/** 按层校验覆盖向量，保留原始身份并省略没有正前缀的域。 */
 export function normalizeSyncCoverage(value: unknown): SyncCoverage {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Sync coverage')
+  if (!isCoverageMap(value)) throw new Error('Invalid Sync coverage')
   const result: SyncCoverage = {}
-  for (const [lane, rawActors] of Object.entries(value as Record<string, unknown>)) {
-    if (!lane.trim() || !rawActors || typeof rawActors !== 'object' || Array.isArray(rawActors)) {
-      throw new Error(`Invalid Sync coverage lane: ${lane}`)
-    }
-    const actors: Record<string, number> = {}
-    for (const [actor, prefix] of Object.entries(rawActors as Record<string, unknown>)) {
-      if (!actor.trim() || typeof prefix !== 'number' || !Number.isSafeInteger(prefix) || prefix < 0) {
-        throw new Error(`Invalid Sync coverage prefix for ${lane}/${actor}`)
-      }
-      if (prefix > 0) actors[actor] = prefix
-    }
+  for (const [lane, rawActors] of Object.entries(value)) {
+    if (!lane.trim() || !isCoverageMap(rawActors)) throw new Error(`Invalid Sync coverage lane: ${lane}`)
+    const actors = normalizeActorPrefixes(lane, rawActors)
     if (Object.keys(actors).length > 0) result[lane] = actors
   }
   return result
+}
+
+/** 覆盖向量的两层索引都是对象，不能把数组下标当域或写者 ID。 */
+function isCoverageMap(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 零前缀等价于未观察，非法前缀必须携带域和写者身份报错。 */
+function normalizeActorPrefixes(lane: string, rawActors: Record<string, unknown>): Record<string, number> {
+  const actors: Record<string, number> = {}
+  for (const [actor, prefix] of Object.entries(rawActors)) {
+    if (!actor.trim() || typeof prefix !== 'number' || !Number.isSafeInteger(prefix) || prefix < 0) {
+      throw new Error(`Invalid Sync coverage prefix for ${lane}/${actor}`)
+    }
+    if (prefix > 0) actors[actor] = prefix
+  }
+  return actors
 }
 
 export function coveragePrefix(coverage: SyncCoverage, lane: string, actor: string): number {
   return coverage[lane]?.[actor] ?? 0
 }
 
+/** 逐域聚合每位写者的最长连续前缀，不改写输入向量。 */
 export function mergeSyncCoverage(...coverages: SyncCoverage[]): SyncCoverage {
   const result: SyncCoverage = {}
-  for (const coverage of coverages) {
-    for (const [lane, actors] of Object.entries(coverage)) {
-      for (const [actor, prefix] of Object.entries(actors)) {
-        const current = coveragePrefix(result, lane, actor)
-        if (prefix > current) {
-          result[lane] ??= {}
-          result[lane]![actor] = prefix
-        }
+  // 只有前缀实际推进时才创建域，避免空域或零值进入签名材料。
+  const mergeLane = (lane: string, actors: Record<string, number>): void => {
+    for (const [actor, prefix] of Object.entries(actors)) {
+      if (prefix > coveragePrefix(result, lane, actor)) {
+        result[lane] ??= {}
+        result[lane]![actor] = prefix
       }
     }
+  }
+  for (const coverage of coverages) {
+    for (const [lane, actors] of Object.entries(coverage)) mergeLane(lane, actors)
   }
   return result
 }

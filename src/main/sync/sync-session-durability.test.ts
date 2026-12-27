@@ -259,7 +259,8 @@ function ownerRecord(local: Local, dot: { lane: 'AI_HISTORY' | 'LIBRARY'; sequen
   const { lane, sequence } = dot
   const payloadJson = canonicalJsonValue(data)
   const log: SyncOperationRecord = {
-    operationId: operationId('space', 'writer', lane, sequence), syncSpaceId: 'space', authorDeviceId: 'owner',
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: 'writer', replicationLaneId: lane, sequence }),
+    syncSpaceId: 'space', authorDeviceId: 'owner',
     actorIncarnationId: 'writer', replicationLaneId: lane, sequence, logicalClock: sequence,
     causalContextJson: dot.entity ? canonicalJsonValue({ schemaVersion: 1, lanes: sequence === 1 ? [] : [
       { replicationLaneId: lane, actors: [{ actorIncarnationId: 'writer', prefix: sequence - 1 }] }
@@ -647,7 +648,8 @@ function signedBody(keys: DesktopSyncDeviceSigningKeyStore, grant: string, actor
   const payloadJson = canonicalJsonValue({ field: ref.field, value: ref.manifest.hash, blobRefs: [ref] })
   const lanes = actor === 'C' ? [{ replicationLaneId: 'ARTICLE_STATE', actors: [{ actorIncarnationId: 'A', prefix: 1 }] }] : []
   const op: SyncOperationRecord = {
-    operationId: operationId('space', actor, 'ARTICLE_STATE', 1), syncSpaceId: 'space', authorDeviceId: 'author',
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: actor, replicationLaneId: 'ARTICLE_STATE', sequence: 1 }),
+    syncSpaceId: 'space', authorDeviceId: 'author',
     actorIncarnationId: actor, replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: { A: 10, B: 9, C: 1 }[actor],
     causalContextJson: canonicalJsonValue({ lanes, schemaVersion: 1 }), dependencyDotsJson: '[]', entityType: 'article',
     entitySyncId: 'article', entityGeneration: 0, operationType: 'FIELD_SET', payloadSchemaVersion: 1, payloadJson,
@@ -689,7 +691,7 @@ it('正文历史胜者缺件时不确认应用，重开文件库后按真实胜�
   const open = profile()
   const first = open()
   const apply = pendingWinner(first)
-  const c = operationId('space', 'C', 'ARTICLE_STATE', 1)
+  const c = operationId({ syncSpaceId: 'space', actorIncarnationId: 'C', replicationLaneId: 'ARTICLE_STATE', sequence: 1 })
   const { hash, totalBytes } = articleFullContentBlobRef('B').manifest
   first.blobs.remove(hash)
   expect(apply.applyPending('space').deferredOperationIds).toEqual([c])
@@ -732,7 +734,7 @@ function provisionalStar(local: Local, aliasAuthor = false) {
   new DesktopSyncAliasResolver(sql, state).applyEdge('space', { targetEntityType: 'article',
     leftSyncId: id, leftGeneration: 0, rightSyncId: alias, rightGeneration: 0 })
   for (const entitySyncId of [id, alias]) {
-    const versionToken = SyncVersionToken.genesis(first.genesisBaselineId, 'ARTICLE_STATE', entitySyncId, 'isStarred')
+    const versionToken = SyncVersionToken.genesis(first.genesisBaselineId, { lane: 'ARTICLE_STATE', entitySyncId, fieldId: 'isStarred' })
     state.fields.upsert({ syncSpaceId: 'space', entityType: 'article', entitySyncId, entityGeneration: 0,
       fieldId: 'isStarred', valueJson: 'false', versionToken, sourceOperationId: null, updatedAt: 1 })
   }
@@ -743,7 +745,8 @@ function provisionalStar(local: Local, aliasAuthor = false) {
   new DesktopAuthLedgerService(runtime, state).append('space', [grant])
   const payloadJson = '{"field":"isStarred","value":true}'
   const op: SyncOperationRecord = {
-    operationId: operationId('space', 'peer', 'ARTICLE_STATE', 1), syncSpaceId: 'space', authorDeviceId: 'author',
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: 'peer', replicationLaneId: 'ARTICLE_STATE', sequence: 1 }),
+    syncSpaceId: 'space', authorDeviceId: 'author',
     actorIncarnationId: 'peer', replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: 1,
     causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]', entityType: 'article',
     entitySyncId: aliasAuthor ? alias : id, entityGeneration: 0, operationType: 'FIELD_SET', payloadSchemaVersion: 1, payloadJson,
@@ -1087,7 +1090,8 @@ function queuedOperation(local: Local, sample: SyncOperationRecord, dot: { actor
   const dependency = prior ? [{ actorIncarnationId: prior.actor, replicationLaneId: 'ARTICLE_STATE', sequence: prior.sequence }] : []
   const payloadJson = canonicalJsonValue({ field: 'isStarred', value: sequence !== 2 })
   const op = { ...sample, payloadJson, payloadHash: sha256Hex(payloadJson), actorIncarnationId: actor, sequence, logicalClock: sequence + 1,
-    operationId: operationId('space', actor, 'ARTICLE_STATE', sequence), dependencyDotsJson: JSON.stringify(dependency),
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: actor, replicationLaneId: 'ARTICLE_STATE', sequence }),
+    dependencyDotsJson: JSON.stringify(dependency),
     signingDigest: '', authorSignature: null }
   const signed = { ...op, signingDigest: operationSigningDigest(op),
     authorSignature: local.keys.signBase64(op.authorDeviceId, operationSigningMaterial(op)) }
@@ -1164,7 +1168,7 @@ it.each([false, true])('入队后撤销只免除该 Dot 的重放义务，同根
 
 it('同一流能处理拒绝后的独立操作，但另一作者不能把拒绝当作已应用依赖', () => {
   const tail = pagedTail(3)
-  const rejected = operationId('space', 'A', 'ARTICLE_STATE', 2)
+  const rejected = operationId({ syncSpaceId: 'space', actorIncarnationId: 'A', replicationLaneId: 'ARTICLE_STATE', sequence: 2 })
   tail.deps.state.markRevoked(rejected)
   queuedOperation(tail.local, tail.sample, { actor: 'B', sequence: 1, dependsOn: { actor: 'A', sequence: 2 } })
   const cold = tail.restart()
@@ -1282,7 +1286,7 @@ it('旧包反向发布时，已验签收藏的令牌映射必须带回原始时�
   receiveStar(receiver, envelope)
   receiver.state.fields.upsert({ syncSpaceId: 'space', entityType: 'article', entitySyncId: id, entityGeneration: 0,
     fieldId: 'isStarred', valueJson: 'false', sourceOperationId: null, updatedAt: 1,
-    versionToken: SyncVersionToken.genesis('previous', 'ARTICLE_STATE', id, 'isStarred') })
+    versionToken: SyncVersionToken.genesis('previous', { lane: 'ARTICLE_STATE', entitySyncId: id, fieldId: 'isStarred' }) })
   receiver.state.upsertCoverage({ space: 'space', lane: 'LIBRARY', actor: 'compacted' }, { stableGcPrefix: 4 })
   try {
     receiver.installer.install(1, bundle, { now: 12, selectedLanes: READER_LANES })

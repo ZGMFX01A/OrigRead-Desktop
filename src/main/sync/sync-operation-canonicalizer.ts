@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { SyncDot } from '../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 
 export function sha256Hex(value: string): string {
@@ -16,12 +17,9 @@ export function operationSigningDigest(operation: SyncOperationRecord): string {
   return sha256Hex(operationSigningMaterial(operation))
 }
 
-export function operationId(
-  syncSpaceId: string,
-  actorIncarnationId: string,
-  replicationLaneId: string,
-  sequence: number
-): string {
+/** 操作身份只由空间和 Dot 决定，按 V1 字段顺序和 UTF-8 字节数编码。 */
+export function operationId(input: SyncDot & { syncSpaceId: string }): string {
+  const { syncSpaceId, actorIncarnationId, replicationLaneId, sequence } = input
   if (!syncSpaceId.trim()) throw new Error('syncSpaceId must not be blank')
   if (!actorIncarnationId.trim()) throw new Error('actorIncarnationId must not be blank')
   if (!replicationLaneId.trim()) throw new Error('replicationLaneId must not be blank')

@@ -120,15 +120,14 @@ export class AuthChain {
     if (payload.publicKeySpkiBase64 !== targetMember.publicKeySpkiBase64) throw new SyncServerError(403, 'AUTH_FAILED', 'Transition must bind the new owner key')
     if (object.objectType !== 'OWNER_TRANSFER') return
     const acceptance = nonBlankString(payload.ownerAcceptanceSignature)
-    if (!acceptance || !verifyOwnerTransferAcceptance(object.syncSpaceId, object.authEpoch, target,
-      object.previousEpochFinalAcceptedPrefixByActorLane, acceptance, targetMember.publicKeySpkiBase64)) {
+    if (!acceptance || !verifyOwnerTransferAcceptance(
+      { ...object, targetDeviceId: target }, acceptance, targetMember.publicKeySpkiBase64)) {
       throw new SyncServerError(403, 'AUTH_FAILED', 'OWNER_TRANSFER requires the new owner acceptance signature')
     }
   }
 
   /** 恢复证明的公钥来自初始 SPACE_ROOT，而不是新设备自报的公钥。 */
   private verifyRecovery(object: SyncAuthProtocolObject, target: string, payload: Record<string, unknown>): void {
-    const { syncSpaceId } = object
     const recoveryProof = nonBlankString(payload.recoveryProof)
     if (!recoveryProof) {
       throw new SyncServerError(403, 'AUTH_FAILED', 'Owner recovery requires a recovery proof when the old owner is unavailable')
@@ -139,14 +138,7 @@ export class AuthChain {
     if (!rootKey) {
       throw new SyncServerError(500, 'AUTH_FAILED', 'Cannot resolve SpaceRoot public key for recovery validation')
     }
-    const validProof = verifyOwnerRecoveryProof(
-      syncSpaceId,
-      object.authEpoch,
-      target,
-      object.previousEpochFinalAcceptedPrefixByActorLane,
-      recoveryProof,
-      rootKey
-    )
+    const validProof = verifyOwnerRecoveryProof({ ...object, targetDeviceId: target }, recoveryProof, rootKey)
     if (!validProof) {
       throw new SyncServerError(403, 'AUTH_FAILED', 'Invalid OWNER_RECOVERY cryptographic proof signature')
     }

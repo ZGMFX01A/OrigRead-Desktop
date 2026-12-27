@@ -13,7 +13,7 @@ describe('SYNC-2 operation builder', () => {
     )
     expect(payload).toBe('{"a":{"x":"汉","y":2},"z":1}')
     expect(sha256Hex(payload)).toBe('d73c001609cc6a22a49c7bddb0eb12101330ead01b152535ed3c7e17e2d5f2e1')
-    expect(operationId('space-1', 'actor-A', 'ARTICLE_STATE', 4))
+    expect(operationId({ syncSpaceId: 'space-1', actorIncarnationId: 'actor-A', replicationLaneId: 'ARTICLE_STATE', sequence: 4 }))
       .toBe('op1:c72e27cd6a19a23c0f3e853d363336fe5e7c8caa654f746fd0407c39a847000b')
     expect(operationSigningDigest({
       operationId: 'actor-A:ARTICLE_STATE:4', syncSpaceId: 'space-1', authorDeviceId: 'device-1',
@@ -49,7 +49,9 @@ describe('SYNC-2 operation builder', () => {
 
       expect(builder.buildPending('space-1', 100, 20)).toBe(1)
       expect(builder.buildPending('space-1', 100, 21)).toBe(0)
-      const operation = runtime.findOperation(operationId('space-1', 'actor-1', 'ARTICLE_STATE', 1))!
+      const operation = runtime.findOperation(operationId({
+        syncSpaceId: 'space-1', actorIncarnationId: 'actor-1', replicationLaneId: 'ARTICLE_STATE', sequence: 1
+      }))!
       expect(operation.payloadJson).toBe('{"field":"isStarred","value":true}')
       expect(operation.buildStatus).toBe('AWAITING_SIGNATURE')
 
@@ -106,7 +108,9 @@ describe('SYNC-2 operation builder', () => {
 
       // 3. 此时能够正常构建，并成功注入真实的 authGrantId 和 authEpoch
       expect(strictBuilder.buildPending('space-1', 100, 20)).toBe(1)
-      const operation = runtime.findOperation(operationId('space-1', 'actor-1', 'ARTICLE_STATE', 1))!
+      const operation = runtime.findOperation(operationId({
+        syncSpaceId: 'space-1', actorIncarnationId: 'actor-1', replicationLaneId: 'ARTICLE_STATE', sequence: 1
+      }))!
       expect(operation.authGrantId).toBe('auth1:root-1')
       expect(operation.authEpoch).toBe(0)
     } finally {

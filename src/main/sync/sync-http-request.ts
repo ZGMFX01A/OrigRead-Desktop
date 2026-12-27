@@ -28,18 +28,23 @@ export function syncRequestHeaders(options: SyncHttpEndpointOptions, request: { 
   headers.set(SYNC_COMPATIBILITY_HEADER, String(SYNC_COMPATIBILITY_VERSION))
   if (options.accessToken) headers.set('authorization', `Bearer ${options.accessToken}`)
   if (!options.signer) return headers
-  const body = init.body
-  if (body != null && typeof body !== 'string' && !(body instanceof Uint8Array) && !(body instanceof ArrayBuffer)) {
-    throw new Error('Signed Sync requests require a string or byte buffer body')
-  }
-  const bytes = body instanceof ArrayBuffer ? Buffer.from(body) : body instanceof Uint8Array ? Buffer.from(body) : body ?? ''
+  const bytes = signingBody(init.body)
   const timestamp = String(Date.now())
   const nonce = randomUUID()
   const digest = sha256Hex(bytes)
-  const material = canonicalSigningMaterial((init.method ?? 'GET').toUpperCase(), path, timestamp, nonce, digest)
+  const material = canonicalSigningMaterial({ method: init.method ?? 'GET', path, timestamp, nonce, bodySha256: digest })
   headers.set(HEADER_TIMESTAMP, timestamp)
   headers.set('x-sync-body-sha256', digest)
   headers.set(HEADER_NONCE, nonce)
   headers.set(HEADER_SIGNATURE, options.signer(material))
   return headers
+}
+
+/** 签名只接受能直接确定传输字节的请求体；流和表单不能靠隐式字符串转换求摘要。 */
+function signingBody(body: RequestInit['body']): string | Buffer {
+  if (body == null) return ''
+  if (typeof body === 'string') return body
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (body instanceof Uint8Array) return Buffer.from(body)
+  throw new Error('Signed Sync requests require a string or byte buffer body')
 }

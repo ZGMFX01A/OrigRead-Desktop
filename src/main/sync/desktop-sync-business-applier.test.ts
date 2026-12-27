@@ -33,7 +33,8 @@ it('clears obsolete RSSHub route and instance metadata on remote apply and rollb
     const state = new SyncStateRepository(db)
     const applier = new DesktopSyncBusinessApplier(db, state)
     const op: SyncOperationRecord = {
-      operationId: operationId('space', 'actor', 'CONFIG', 1), syncSpaceId: 'space', authorDeviceId: 'device', actorIncarnationId: 'actor',
+      operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: 'actor', replicationLaneId: 'CONFIG', sequence: 1 }),
+      syncSpaceId: 'space', authorDeviceId: 'device', actorIncarnationId: 'actor',
       replicationLaneId: 'CONFIG', sequence: 1, logicalClock: 1, causalContextJson: '{}', dependencyDotsJson: '[]',
       entityType: 'rsshub_subscription_source', entitySyncId: configId, entityGeneration: 0, operationType: 'UPSERT',
       payloadSchemaVersion: 1, payloadJson: JSON.stringify({ source: { feedSyncId: 'remote-feed', feedGeneration: 0, sourceUrl: 'rsshub://new/route' } }),
@@ -202,7 +203,8 @@ it.each([0, 1])('restores actual pre-sync local value %s when an operation is re
 
   // 2. Device-Bad 发出将 isStarred 设为 true 的操作，并已被 applied
   const badOp: SyncOperationRecord = {
-    operationId: operationId('space', 'actor-bad', 'ARTICLE_STATE', 5), syncSpaceId: 'space', authorDeviceId: 'device-bad', actorIncarnationId: 'actor-bad',
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: 'actor-bad', replicationLaneId: 'ARTICLE_STATE', sequence: 5 }),
+    syncSpaceId: 'space', authorDeviceId: 'device-bad', actorIncarnationId: 'actor-bad',
     replicationLaneId: 'ARTICLE_STATE', sequence: 5, logicalClock: 5, causalContextJson: '{}', dependencyDotsJson: '[]',
     entityType: 'article', entitySyncId: 'remote-art-1', entityGeneration: 0, operationType: 'FIELD_SET',
     payloadSchemaVersion: 1, payloadJson: JSON.stringify({ field: 'isStarred', value: original === 0 }), schemaVersion: 1,

@@ -171,7 +171,7 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
       generation: mapping.generation,
       versionToken: SyncVersionToken.operation(outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence),
       deletedAt: outbox.createdAt,
-      sourceOperationId: operationId(outbox.syncSpaceId, outbox.actorIncarnationId, outbox.replicationLaneId, outbox.sequence)
+      sourceOperationId: operationId(outbox)
     })
   }
 

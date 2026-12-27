@@ -1,6 +1,6 @@
 import type { SyncSnapshotRecord } from '../../shared/sync-paged-snapshot'
 import type { SyncReplicationLane } from '../../shared/sync-runtime'
-import { parseOperationVersionToken, SyncVersionToken } from './sync-version-token'
+import { GENESIS_TOKEN_PARTS, parseOperationVersionToken, SyncVersionToken } from './sync-version-token'
 
 /** 因果元数据沿用协议的六个逻辑 lane，不接受页面编号或未知域。 */
 const LANES = ['CORE_META', 'LIBRARY', 'ARTICLE_STATE', 'CONFIG', 'AI_HISTORY', 'AUTH'] as const
@@ -11,15 +11,22 @@ export function validatePagedFieldMetadata(lane: string, record: SyncSnapshotRec
   const token = String(value.versionToken)
   if (token.startsWith('GENESIS_V1|')) {
     const parts = token.split('|')
-    if (parts.length !== 6 || token !== SyncVersionToken.genesis(parts[1]!, lane as SyncReplicationLane,
-      String(value.entitySyncId), String(value.fieldId))) fail()
+    if (parts.length !== GENESIS_TOKEN_PARTS || token !== SyncVersionToken.genesis(parts[1]!, {
+      lane: lane as SyncReplicationLane, entitySyncId: String(value.entitySyncId), fieldId: String(value.fieldId)
+    })) fail()
     return
   }
-  const dot = parseOperationVersionToken(token)
-  if (!dot || dot.replicationLaneId !== lane || token !== SyncVersionToken.operation(dot.actorIncarnationId,
-    lane as SyncReplicationLane, dot.sequence) || typeof value.logicalClock !== 'number' ||
-    !Number.isSafeInteger(value.logicalClock) || value.logicalClock < 0 || typeof value.causalContextJson !== 'string') fail()
+  validateOperationToken(token, lane)
+  if (typeof value.logicalClock !== 'number' || !Number.isSafeInteger(value.logicalClock) ||
+    value.logicalClock < 0 || typeof value.causalContextJson !== 'string') fail()
   validateContext(JSON.parse(value.causalContextJson))
+}
+
+/** Operation 令牌必须可还原为当前域内同一个规范 Dot。 */
+function validateOperationToken(token: string, lane: string): void {
+  const dot = parseOperationVersionToken(token)
+  if (!dot || dot.replicationLaneId !== lane || token !== SyncVersionToken.operation(
+    dot.actorIncarnationId, lane as SyncReplicationLane, dot.sequence)) fail()
 }
 
 /** 禁止重复 lane/actor 被 Map 转换静默折叠，保留作者实际承诺的唯一因果向量。 */

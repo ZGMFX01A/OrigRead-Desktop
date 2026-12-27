@@ -33,10 +33,10 @@ export function subjectOf(input: Subject): Subject {
 
 /** 同一操作的所有字段共用真实 Dot 和因果证据。 */
 function operationSource(op: SyncOperationRecord): Source {
-  const { syncSpaceId, actorIncarnationId, replicationLaneId, sequence, causalContextJson, logicalClock } = op
+  const { actorIncarnationId, replicationLaneId, sequence, causalContextJson, logicalClock } = op
   return {
     versionToken: SyncVersionToken.operation(actorIncarnationId, replicationLaneId, sequence),
-    sourceOperationId: operationId(syncSpaceId, actorIncarnationId, replicationLaneId, sequence),
+    sourceOperationId: operationId(op),
     causalContextJson, logicalClock
   }
 }
@@ -64,7 +64,9 @@ function* mutations(statement: ReturnType<typeof historyStatement>, entity: Subj
   const rows = statement.iterate(...args, ...args)
   for (const item of rows) {
     const row = item as unknown as MutationRow
-    const id = row.sourceId ?? operationId(syncSpaceId, row.actor, row.lane, row.sequence)
+    const id = row.sourceId ?? operationId({
+      syncSpaceId, actorIncarnationId: row.actor, replicationLaneId: row.lane, sequence: row.sequence
+    })
     if (excluded.has(id) || row.mutation === 'GLOBAL_DELETE') continue
     const payload = payloadObject(JSON.parse(row.payload), 'Retained mutation ' + id)
     const fields = mutationFields(row.mutation, payload, entity)

@@ -55,7 +55,7 @@ function fixture(withLedger = true) {
       authEpoch: 0, createdWallClock: 1, payloadHash: '', signingDigest: '',
       authorSignature: null, buildStatus: 'SIGNED', createdAt: 1, updatedAt: 1, ...overrides
     }
-    row.operationId = operationId(row.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence)
+    row.operationId = operationId(row)
     row.payloadHash = sha256Hex(row.payloadJson)
     row.signingDigest = operationSigningDigest(row)
     row.authorSignature = keys.signBase64(row.authorDeviceId, operationSigningMaterial(row))

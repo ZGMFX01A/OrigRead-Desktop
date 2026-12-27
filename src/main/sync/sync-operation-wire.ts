@@ -10,35 +10,10 @@ export class SyncWireValidationError extends Error {
   readonly code = 'INVALID_OPERATION' as const
 }
 
+/** 未验真的外部输入先验证完整信封，再赋予本机接收时间。 */
 export function operationRecordFromWire(envelope: SyncOperationEnvelope, receivedAt = Date.now()): SyncOperationRecord {
   validateSyncOperationEnvelope(envelope)
-  return {
-    operationId: envelope.operationId,
-    syncSpaceId: envelope.syncSpaceId,
-    authorDeviceId: envelope.authorDeviceId,
-    actorIncarnationId: envelope.actorIncarnationId,
-    replicationLaneId: envelope.replicationLaneId as SyncReplicationLane,
-    sequence: envelope.sequence,
-    logicalClock: envelope.logicalClock,
-    causalContextJson: envelope.causalContextJson,
-    dependencyDotsJson: envelope.dependencyDotsJson,
-    entityType: envelope.entityType,
-    entitySyncId: envelope.entitySyncId,
-    entityGeneration: envelope.entityGeneration,
-    operationType: envelope.operationType as SyncOperationRecord['operationType'],
-    payloadSchemaVersion: envelope.payloadSchemaVersion,
-    payloadJson: envelope.payloadJson,
-    schemaVersion: envelope.schemaVersion,
-    authGrantId: envelope.authGrantId,
-    authEpoch: envelope.authEpoch,
-    createdWallClock: envelope.createdWallClock,
-    payloadHash: envelope.payloadHash,
-    signingDigest: envelope.signingDigest,
-    authorSignature: envelope.authorSignature,
-    buildStatus: 'SIGNED',
-    createdAt: receivedAt,
-    updatedAt: receivedAt
-  }
+  return operationRecordFromWireUnchecked(envelope, receivedAt)
 }
 
 /** 仅供已匹配完整签名证明的读取器转换 DTO；不能用于未经验证的网络输入。 */
@@ -46,7 +21,30 @@ export function operationRecordFromVerifiedWire(envelope: SyncOperationEnvelope)
   return operationRecordFromWireUnchecked(envelope)
 }
 
+/** 先检查外层字段和标量，再核对规范 JSON、载荷哈希、操作身份和签名摘要。 */
 export function validateSyncOperationEnvelope(envelope: SyncOperationEnvelope): void {
+  validateEnvelopeFields(envelope)
+  validateEnvelopeNumbers(envelope)
+  try {
+    const normalizedPayload = canonicalJson(envelope.payloadJson)
+    const normalizedCausal = canonicalJson(envelope.causalContextJson)
+    const normalizedDependencies = canonicalJson(envelope.dependencyDotsJson)
+    if (normalizedPayload !== envelope.payloadJson) throw new SyncWireValidationError('payloadJson is not canonical')
+    if (normalizedCausal !== envelope.causalContextJson) throw new SyncWireValidationError('causalContextJson is not canonical')
+    if (normalizedDependencies !== envelope.dependencyDotsJson) throw new SyncWireValidationError('dependencyDotsJson is not canonical')
+    if (envelope.payloadHash !== sha256Hex(normalizedPayload)) throw new SyncWireValidationError('payloadHash mismatch')
+    const operation = operationRecordFromWireUnchecked(envelope)
+    if (operationId(operation) !== operation.operationId) throw new SyncWireValidationError('operationId mismatch')
+    if (operationSigningDigest(operation) !== operation.signingDigest) throw new SyncWireValidationError('signingDigest mismatch')
+  } catch (error) {
+    // 解析和编码错误统一归为协议拒绝，保留已有的逐字段错误。
+    if (error instanceof SyncWireValidationError) throw error
+    throw new SyncWireValidationError(error instanceof Error ? error.message : 'Invalid operation JSON')
+  }
+}
+
+/** 必填文本按协议顺序检查，空白判断不改写原签名内容。 */
+function validateEnvelopeFields(envelope: SyncOperationEnvelope): void {
   if (!envelope || typeof envelope !== 'object') throw new SyncWireValidationError('Operation envelope must be an object')
   if (Object.keys(envelope).some(key => !OPERATION_ENVELOPE_FIELDS.has(key))) {
     throw new SyncWireValidationError('Unsupported operation envelope extension')
@@ -70,6 +68,10 @@ export function validateSyncOperationEnvelope(envelope: SyncOperationEnvelope): 
   ] as const) {
     if (typeof value !== 'string' || value.trim() === '') throw new SyncWireValidationError(`${name} must not be blank`)
   }
+}
+
+/** 序号和时钟从正数开始；代次、墙钟及非空授权任期允许为零。 */
+function validateEnvelopeNumbers(envelope: SyncOperationEnvelope): void {
   assertPositiveSafeInteger(envelope.sequence, 'sequence')
   assertPositiveSafeInteger(envelope.logicalClock, 'logicalClock')
   assertNonNegativeSafeInteger(envelope.entityGeneration, 'entityGeneration')
@@ -77,22 +79,6 @@ export function validateSyncOperationEnvelope(envelope: SyncOperationEnvelope): 
   assertPositiveSafeInteger(envelope.schemaVersion, 'schemaVersion')
   assertNonNegativeSafeInteger(envelope.createdWallClock, 'createdWallClock')
   if (envelope.authEpoch !== null) assertNonNegativeSafeInteger(envelope.authEpoch, 'authEpoch')
-  try {
-    const normalizedPayload = canonicalJson(envelope.payloadJson)
-    const normalizedCausal = canonicalJson(envelope.causalContextJson)
-    const normalizedDependencies = canonicalJson(envelope.dependencyDotsJson)
-    if (normalizedPayload !== envelope.payloadJson) throw new SyncWireValidationError('payloadJson is not canonical')
-    if (normalizedCausal !== envelope.causalContextJson) throw new SyncWireValidationError('causalContextJson is not canonical')
-    if (normalizedDependencies !== envelope.dependencyDotsJson) throw new SyncWireValidationError('dependencyDotsJson is not canonical')
-    if (envelope.payloadHash !== sha256Hex(normalizedPayload)) throw new SyncWireValidationError('payloadHash mismatch')
-    const operation = operationRecordFromWireUnchecked(envelope)
-    const expectedId = operationId(operation.syncSpaceId, operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
-    if (expectedId !== operation.operationId) throw new SyncWireValidationError('operationId mismatch')
-    if (operationSigningDigest(operation) !== operation.signingDigest) throw new SyncWireValidationError('signingDigest mismatch')
-  } catch (error) {
-    if (error instanceof SyncWireValidationError) throw error
-    throw new SyncWireValidationError(error instanceof Error ? error.message : 'Invalid operation JSON')
-  }
 }
 
 /** 客户端沿用布尔验签契约：输入或公钥无法验证时均不接受该操作。 */
@@ -121,7 +107,8 @@ export function verifyValidatedOperationSignature(envelope: SyncOperationEnvelop
   )
 }
 
-function operationRecordFromWireUnchecked(envelope: SyncOperationEnvelope): SyncOperationRecord {
+/** 签名计算和已验证记录投影共用字段映射；未指定接收时间时不引入本机时钟。 */
+function operationRecordFromWireUnchecked(envelope: SyncOperationEnvelope, receivedAt = 0): SyncOperationRecord {
   return {
     operationId: envelope.operationId,
     syncSpaceId: envelope.syncSpaceId,
@@ -146,8 +133,8 @@ function operationRecordFromWireUnchecked(envelope: SyncOperationEnvelope): Sync
     signingDigest: envelope.signingDigest,
     authorSignature: envelope.authorSignature,
     buildStatus: 'SIGNED',
-    createdAt: 0,
-    updatedAt: 0
+    createdAt: receivedAt,
+    updatedAt: receivedAt
   }
 }
 

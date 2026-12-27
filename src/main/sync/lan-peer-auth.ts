@@ -43,7 +43,9 @@ function verifySignature(input: LanSpaceRequest): string {
     throw new Error('AUTH_FAILED: Invalid or missing nonce header')
   }
   const signature = requiredHeader(request.headers, HEADER_SIGNATURE, 'signature')
-  const material = canonicalSigningMaterial(method, request.url ?? '/', rawTimestamp, nonce, sha256Hex(body))
+  const material = canonicalSigningMaterial({
+    method, path: request.url ?? '/', timestamp: rawTimestamp, nonce, bodySha256: sha256Hex(body)
+  })
   const key = createPublicKey({ key: Buffer.from(peerKey, 'base64'), format: 'der', type: 'spki' })
   if (!verify('sha256', Buffer.from(material, 'utf8'), key, Buffer.from(signature, 'base64'))) {
     throw new Error('INVALID_SIGNATURE: Signature verification failed')

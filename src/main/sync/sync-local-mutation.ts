@@ -147,7 +147,7 @@ export class LocalMutationWriter {
   /** 每条操作只派生一次版本和来源 ID，所有字段复用该 Dot 冻结的因果上下文。 */
   private project(change: LocalChange, row: SyncOutboxRecord): void {
     const { syncSpaceId, entityType, entitySyncId, entityGeneration, actorIncarnationId, replicationLaneId, sequence } = row
-    const sourceOperationId = operationId(syncSpaceId, actorIncarnationId, replicationLaneId, sequence)
+    const sourceOperationId = operationId(row)
     if (change.kind === 'GLOBAL_DELETE' && replicationLaneId !== 'CONFIG') {
       this.ports.aliases.applyGlobalDelete({ ...row, operationId: sourceOperationId }, row.createdAt, change.members)
       return

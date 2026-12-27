@@ -2,10 +2,19 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { SyncPolicyByLane, SyncReplicationPolicy } from '../../shared/sync-protocol'
 import { SYNC_REPLICATION_LANES, type SyncReplicationLane } from '../../shared/sync-runtime'
 
-/** Device-local preferences survive restarts and never overwrite another Space's policy. */
+/** 本地域策略的可持久化取值，读写共用同一集合。 */
+const LANE_POLICIES: readonly string[] = ['ENABLED', 'PAUSED', 'UNSUPPORTED', 'LOCAL_PURGE']
+
+/** 核心元数据和授权是其他域可同步的前提。 */
+function disablesRequiredLane(lane: string, policy: unknown): boolean {
+  return (lane === 'AUTH' || lane === 'CORE_META') && policy !== 'ENABLED'
+}
+
+/** 本机策略按空间隔离，不随远端设置覆盖。 */
 export class SyncLocalLanePolicy {
   constructor(private readonly database: DatabaseSync) {}
 
+  /** 读取已知域与策略；损坏的顶层格式不能被视为尚未配置。 */
   read(syncSpaceId: string): SyncPolicyByLane {
     const row = this.database.prepare('SELECT value FROM app_settings WHERE key=?')
       .get(this.key(syncSpaceId)) as { value: string } | undefined
@@ -16,18 +25,19 @@ export class SyncLocalLanePolicy {
     const result: SyncPolicyByLane = {}
     for (const [lane, policy] of Object.entries(parsed as Record<string, unknown>)) {
       if (!SYNC_REPLICATION_LANES.includes(lane as SyncReplicationLane)) continue
-      if (!['ENABLED', 'PAUSED', 'UNSUPPORTED', 'LOCAL_PURGE'].includes(String(policy))) continue
-      if ((lane === 'AUTH' || lane === 'CORE_META') && policy !== 'ENABLED') continue
+      if (!LANE_POLICIES.includes(String(policy))) continue
+      if (disablesRequiredLane(lane, policy)) continue
       result[lane] = policy as SyncReplicationPolicy
     }
     return result
   }
 
+  /** 写入前拒绝未知策略和核心域停用，保留同空间其他域的设置。 */
   set(syncSpaceId: string, lane: SyncReplicationLane, policy: SyncReplicationPolicy): void {
-    if (!SYNC_REPLICATION_LANES.includes(lane) || !['ENABLED', 'PAUSED', 'UNSUPPORTED', 'LOCAL_PURGE'].includes(policy)) {
+    if (!SYNC_REPLICATION_LANES.includes(lane) || !LANE_POLICIES.includes(policy)) {
       throw new Error('Unsupported lane policy')
     }
-    if ((lane === 'AUTH' || lane === 'CORE_META') && policy !== 'ENABLED') {
+    if (disablesRequiredLane(lane, policy)) {
       throw new Error(lane + ' is a required Sync core lane and cannot be disabled by local policy')
     }
     this.database.prepare(`INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,?)

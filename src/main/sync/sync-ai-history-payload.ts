@@ -25,7 +25,7 @@ function mergeInputsForEntity({ runtime, identities }: HistoryStores, operation:
   const retained = runtime.listVisibleEntityOperations(operation)
   const local = runtime.outbox.listGenesisCandidatesForEntity(operation).map((row) => ({
     ...operation,
-    operationId: operationId(operation.syncSpaceId, row.actorIncarnationId, row.replicationLaneId, row.sequence),
+    operationId: operationId(row),
     actorIncarnationId: row.actorIncarnationId,
     replicationLaneId: row.replicationLaneId,
     sequence: row.sequence,

@@ -28,7 +28,7 @@ export function captureGenesisFieldVersion(context: CaptureContext, input: Genes
   return {
     entityType: input.entityType, entitySyncId: input.entitySyncId, entityGeneration: input.entityGeneration, fieldId: input.fieldId,
     valueJson: reusable ? current.valueJson : valueJson,
-    versionToken: reusable ? current.versionToken : SyncVersionToken.genesis(context.cut.genesisBaselineId, input.lane, input.entitySyncId, input.fieldId),
+    versionToken: reusable ? current.versionToken : SyncVersionToken.genesis(context.cut.genesisBaselineId, input),
     causalContextJson: reusable ? causal.causalContextJson : null, logicalClock: reusable ? causal.logicalClock : null
   }
 }

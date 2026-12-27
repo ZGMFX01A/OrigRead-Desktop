@@ -241,7 +241,9 @@ export class SyncServerHttp {
     if (typeof signature !== 'string' || !signature.trim()) {
       throw new SyncServerError(401, 'AUTH_FAILED', `${HEADER_SIGNATURE} header is required`)
     }
-    const material = canonicalSigningMaterial(request.method ?? 'GET', targetPath, rawTimestamp, nonce, sha256Hex(bodyBuffer))
+    const material = canonicalSigningMaterial({
+      method: request.method ?? 'GET', path: targetPath, timestamp: rawTimestamp, nonce, bodySha256: sha256Hex(bodyBuffer)
+    })
     if (!verifySignatureBase64(member.publicKeySpkiBase64, material, signature.trim())) {
       throw new SyncServerError(401, 'INVALID_SIGNATURE', 'Request signature verification failed')
     }

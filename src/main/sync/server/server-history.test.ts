@@ -108,7 +108,10 @@ it('commits a grant and owner recovery atomically and reads ordered history once
   const target = 'phone'
   const publicKeySpkiBase64 = keys.publicKeySpkiBase64(target)
   const grant = makeAuth(keys, { ...owner, objectType: 'MEMBER_GRANT', targetDeviceId: target, payload: { publicKeySpkiBase64 } })
-  const material = ownerRecoverySigningMaterial(owner.syncSpaceId, 1, target, {})
+  const material = ownerRecoverySigningMaterial({
+    syncSpaceId: owner.syncSpaceId, authEpoch: 1, targetDeviceId: target,
+    previousEpochFinalAcceptedPrefixByActorLane: {}
+  })
   const recover = (signer: string) => makeAuth(keys, { ...owner, objectType: 'OWNER_RECOVERY', targetDeviceId: target,
     ownerDeviceId: target, authorDeviceId: target, authEpoch: 1, authSequence: 0,
     payload: { publicKeySpkiBase64, recoveryProof: keys.signBase64(signer, material) } })

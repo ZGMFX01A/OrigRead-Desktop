@@ -75,8 +75,7 @@ function verifyAuthor(peers: Peers, history: History, entry: SyncAuthProtocolObj
 function verifyOwnerChange(peers: Peers, history: History, entry: OwnerChange): void {
   const payload = JSON.parse(entry.payloadJson) as Record<string, unknown>
   const key = payload.publicKeySpkiBase64
-  const { syncSpaceId, authEpoch, targetDeviceId, previousEpochFinalAcceptedPrefixByActorLane: cut } = entry
-  const target = peers.findPeer(syncSpaceId, targetDeviceId)
+  const target = peers.findPeer(entry.syncSpaceId, entry.targetDeviceId)
   if (typeof key !== 'string' || target?.publicKeySpkiBase64 !== key) {
     throw new Error('AUTH_FAILED: owner transition target key is not confirmed')
   }
@@ -86,7 +85,7 @@ function verifyOwnerChange(peers: Peers, history: History, entry: OwnerChange): 
     }
     const acceptance = payload.ownerAcceptanceSignature
     if (typeof acceptance !== 'string' ||
-      !verifyOwnerTransferAcceptance(syncSpaceId, authEpoch, targetDeviceId, cut, acceptance, key)) {
+      !verifyOwnerTransferAcceptance(entry, acceptance, key)) {
       throw new Error('AUTH_FAILED: invalid owner transfer acceptance')
     }
     return
@@ -96,11 +95,10 @@ function verifyOwnerChange(peers: Peers, history: History, entry: OwnerChange): 
 
 /** 恢复证明只接受最初根公钥，不能用当前持有者或新持有者的设备密钥替代。 */
 function verifyRecovery(history: History, entry: OwnerChange, proof: unknown): void {
-  const { syncSpaceId, authEpoch, targetDeviceId, previousEpochFinalAcceptedPrefixByActorLane: cut } = entry
   const root = history.find(object => object.objectType === 'SPACE_ROOT')
   const rootKey = root && (JSON.parse(root.payloadJson) as Record<string, unknown>).spaceRootPublicKey
   if (typeof rootKey !== 'string' || typeof proof !== 'string' ||
-    !verifyOwnerRecoveryProof(syncSpaceId, authEpoch, targetDeviceId, cut, proof, rootKey)) {
+    !verifyOwnerRecoveryProof(entry, proof, rootKey)) {
     throw new Error('AUTH_FAILED: invalid owner recovery proof')
   }
 }

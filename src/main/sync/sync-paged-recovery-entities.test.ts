@@ -58,7 +58,7 @@ function genesis(index: RecoveryIndex, bundle: string, input: {
   const fieldId = typeof input.value === 'string' ? 'title' : 'isUnread'
   append(index, bundle, { kind: 'FIELD_VERSION', value: { entityType: 'article', entitySyncId: input.id,
     entityGeneration: input.generation ?? 0, fieldId, valueJson: JSON.stringify(input.value),
-    versionToken: SyncVersionToken.genesis(input.baseline ?? bundle, LANE, input.id, fieldId) } })
+    versionToken: SyncVersionToken.genesis(input.baseline ?? bundle, { lane: LANE, entitySyncId: input.id, fieldId }) } })
 }
 
 /** 从真实工作索引恢复完整来源，避免仅凭记录数判定候选正确。 */
@@ -151,7 +151,8 @@ function signedSource(actor = 'actor') {
   const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
   const payloadJson = '{"field":"isStarred","value":true}'
   const operation: SyncOperationRecord = {
-    operationId: operationId('space', actor, LANE, 1), syncSpaceId: 'space', authorDeviceId: 'owner',
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: actor, replicationLaneId: LANE, sequence: 1 }),
+    syncSpaceId: 'space', authorDeviceId: 'owner',
     actorIncarnationId: actor, replicationLaneId: LANE, sequence: 1, logicalClock: 1,
     causalContextJson: '{"lanes":[],"schemaVersion":1}', dependencyDotsJson: '[]',
     entityType: 'article', entitySyncId: 'signed', entityGeneration: 0, operationType: 'FIELD_SET',
@@ -194,7 +195,7 @@ function librarySnapshot(index: RecoveryIndex, snapshotBundleId: string): SyncPa
   writer.append({ lane, kind: 'ENTITY', value: { ...identity, generation: 0, fields: { name: snapshotBundleId } } })
   writer.append({ lane, kind: 'FIELD_VERSION', value: { ...identity, entityGeneration: 0,
     fieldId: 'name', valueJson: JSON.stringify(snapshotBundleId),
-    versionToken: SyncVersionToken.genesis(snapshotBundleId, lane, identity.entitySyncId, 'name') } })
+    versionToken: SyncVersionToken.genesis(snapshotBundleId, { lane, entitySyncId: identity.entitySyncId, fieldId: 'name' }) } })
   const manifest: SyncPagedSnapshotManifest = {
     formatVersion: PAGED_SNAPSHOT_FORMAT, snapshotBundleId, syncSpaceId: 'space', sourceSnapshotBundleId: snapshotBundleId,
     snapshotClass: 'WORKING', genesisBaselineId: snapshotBundleId, crossDbCutId: 'cut', policyHash: 'policy', capturedAt: 1,

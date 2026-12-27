@@ -18,7 +18,9 @@ export function snapshotRollbackCandidate(input: { database: DatabaseSync; space
   const baselineId = 'rollback-' + sha256Hex(canonicalJson(JSON.stringify([input.space, value.entityType,
     value.entitySyncId, value.entityGeneration, value.fieldId, valueJson])))
   return { entityType: value.entityType, entitySyncId: value.entitySyncId, entityGeneration: value.entityGeneration,
-    fieldId: value.fieldId, valueJson, versionToken: SyncVersionToken.genesis(baselineId, input.lane, String(value.entitySyncId), String(value.fieldId)),
+    fieldId: value.fieldId, valueJson, versionToken: SyncVersionToken.genesis(baselineId, {
+      lane: input.lane, entitySyncId: String(value.entitySyncId), fieldId: String(value.fieldId)
+    }),
     causalContextJson: null, logicalClock: null }
 }
 

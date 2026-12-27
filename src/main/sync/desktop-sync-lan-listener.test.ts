@@ -185,7 +185,10 @@ function recoverOwner(owner: PairingDevice): void {
   const device = 'desktop-owner'
   const root = owner.runtime.listAuthObjects(space)[0]!
   const authEpoch = root.authEpoch + 1
-  const recoveryProof = owner.keys.signBase64(device, ownerRecoverySigningMaterial(space, authEpoch, device, {}))
+  const recoveryProof = owner.keys.signBase64(device, ownerRecoverySigningMaterial({
+    syncSpaceId: space, authEpoch, targetDeviceId: device,
+    previousEpochFinalAcceptedPrefixByActorLane: {}
+  }))
   const publicKeySpkiBase64 = owner.keys.publicKeySpkiBase64(device)
   const recovery = owner.signer.signAuth({
     ...root, authEpoch, objectType: 'OWNER_RECOVERY', targetDeviceId: device,
@@ -284,7 +287,7 @@ function signedFeed(source: PairingDevice, template: SyncOperationRecord, input:
   const { operationType, url } = input
   const payloadJson = JSON.stringify(operationType === 'FIELD_SET' ? { field: 'url', value: url } : { url })
   const row: SyncOperationRecord = { ...template, entityType: 'feed', operationType, replicationLaneId: 'LIBRARY',
-    operationId: operationId(template.syncSpaceId, template.actorIncarnationId, 'LIBRARY', template.sequence),
+    operationId: operationId({ ...template, replicationLaneId: 'LIBRARY' }),
     payloadJson, payloadHash: sha256Hex(payloadJson) }
   return toSyncOperationEnvelope({ ...row, signingDigest: operationSigningDigest(row),
     authorSignature: source.keys.signBase64(row.authorDeviceId, operationSigningMaterial(row)) })

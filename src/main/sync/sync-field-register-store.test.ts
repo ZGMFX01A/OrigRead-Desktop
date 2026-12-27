@@ -9,7 +9,7 @@ import { SyncVersionToken } from './sync-version-token'
 function field(value: string) {
   return { syncSpaceId: 'space', entityType: 'group', entitySyncId: 'id', entityGeneration: 0,
     fieldId: 'name', valueJson: JSON.stringify(value), sourceOperationId: null, updatedAt: 1,
-    versionToken: SyncVersionToken.genesis(value, 'LIBRARY', 'id', 'name') }
+    versionToken: SyncVersionToken.genesis(value, { lane: 'LIBRARY', entitySyncId: 'id', fieldId: 'name' }) }
 }
 
 it('同一寄存器实例在冻结转换中读取原切点，退出后重新访问活库', () => {

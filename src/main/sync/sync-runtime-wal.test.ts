@@ -89,7 +89,9 @@ function seedOwner(runtime: SyncRuntimeRepository, state: SyncStateRepository) {
 function signedOperation({ root, keys }: ReturnType<typeof seedOwner>) {
   const payloadJson = '{"field":"isStarred","value":true}'
   const row: SyncOperationRecord = {
-    operationId: operationId(root.syncSpaceId, 'actor', 'ARTICLE_STATE', 1),
+    operationId: operationId({
+      syncSpaceId: root.syncSpaceId, actorIncarnationId: 'actor', replicationLaneId: 'ARTICLE_STATE', sequence: 1
+    }),
     syncSpaceId: root.syncSpaceId, authorDeviceId: root.authorDeviceId, actorIncarnationId: 'actor',
     replicationLaneId: 'ARTICLE_STATE', sequence: 1, logicalClock: 1, causalContextJson: '{}', dependencyDotsJson: '[]',
     entityType: 'article', entitySyncId: 'article', entityGeneration: 0, operationType: 'FIELD_SET',

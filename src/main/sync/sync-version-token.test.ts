@@ -3,7 +3,10 @@ import { happensBefore, parseOperationVersionToken, SyncGenesisVersionCollisionE
 
 describe('Sync VersionToken', () => {
   it('distinguishes a concurrent late Genesis from an observed lane baseline', () => {
-    const genesis = { versionToken: SyncVersionToken.genesis('late', 'ARTICLE_STATE', 'article', 'isStarred'), valueJson: 'true' }
+    const genesis = {
+      versionToken: SyncVersionToken.genesis('late', { lane: 'ARTICLE_STATE', entitySyncId: 'article', fieldId: 'isStarred' }),
+      valueJson: 'true'
+    }
     const operation = { versionToken: SyncVersionToken.operation('actor', 'ARTICLE_STATE', 1), valueJson: 'false' }
     expect(happensBefore(genesis, operation)).toBe(false)
     expect(SyncVersionResolver.resolve([genesis, operation], 'STARRED_WINS').versionToken).toBe(operation.versionToken)
@@ -16,18 +19,18 @@ describe('Sync VersionToken', () => {
   })
 
   it('is stable for Genesis values and distinguishes Operation dots', () => {
-    const first = SyncVersionToken.genesis('baseline-1', 'ARTICLE_STATE', 'article-1', 'isUnread')
-    const second = SyncVersionToken.genesis('baseline-1', 'ARTICLE_STATE', 'article-1', 'isUnread')
+    const first = SyncVersionToken.genesis('baseline-1', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isUnread' })
+    const second = SyncVersionToken.genesis('baseline-1', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isUnread' })
     expect(first).toBe(second)
     expect(SyncVersionToken.source(first)).toBe('GENESIS')
     expect(SyncVersionToken.source(SyncVersionToken.operation('actor-1', 'ARTICLE_STATE', 7))).toBe('OPERATION')
-    expect(SyncVersionToken.genesis('baseline-a', 'ARTICLE_STATE', 'article-1', 'isStarred'))
+    expect(SyncVersionToken.genesis('baseline-a', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isStarred' }))
       .toBe('GENESIS_V1|baseline-a|ARTICLE_STATE|article-1|isStarred|9d29aea2342bcde6bb2fca175acfb7c15c0f2344b8cfdb89ca0c382066d9bcd0')
   })
 
   it('applies bootstrap policies while Operation candidates win over Genesis', () => {
-    const read = SyncVersionToken.genesis('baseline-1', 'ARTICLE_STATE', 'article-1', 'isUnread')
-    const unread = SyncVersionToken.genesis('baseline-2', 'ARTICLE_STATE', 'article-1', 'isUnread')
+    const read = SyncVersionToken.genesis('baseline-1', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isUnread' })
+    const unread = SyncVersionToken.genesis('baseline-2', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isUnread' })
     expect(SyncVersionResolver.resolve([
       { versionToken: read, valueJson: 'true' },
       { versionToken: unread, valueJson: 'false' }
@@ -41,7 +44,7 @@ describe('Sync VersionToken', () => {
   })
 
   it('rejects two values claiming one VersionToken', () => {
-    const token = SyncVersionToken.genesis('baseline-1', 'ARTICLE_STATE', 'article-1', 'isStarred')
+    const token = SyncVersionToken.genesis('baseline-1', { lane: 'ARTICLE_STATE', entitySyncId: 'article-1', fieldId: 'isStarred' })
     expect(() => SyncVersionResolver.resolve([
       { versionToken: token, valueJson: 'true' },
       { versionToken: token, valueJson: 'false' }

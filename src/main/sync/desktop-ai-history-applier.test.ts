@@ -62,7 +62,7 @@ function operation(overrides: Partial<SyncOperationRecord> = {}): SyncOperationR
     createdAt: sequence,
     updatedAt: sequence,
     ...overrides,
-    operationId: overrides.operationId ?? buildOperationId(syncSpaceId, actorIncarnationId, replicationLaneId, sequence)
+    operationId: overrides.operationId ?? buildOperationId({ syncSpaceId, actorIncarnationId, replicationLaneId, sequence })
   }
 }
 

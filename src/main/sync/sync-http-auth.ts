@@ -31,28 +31,15 @@ export function sha256Hex(data?: Buffer | Uint8Array | string | null): string {
   return createHash('sha256').update(data).digest('hex')
 }
 
-/**
- * 构建规范化的 HTTP 请求签名材料。
- *
- * 格式：
- * ```text
- * $method\n$path\n$timestamp\n$nonce\n$bodySha256
- * ```
- *
- * @param method HTTP 请求方法（大写，如 GET, POST）
- * @param path 请求目标路径和查询参数（如 /v1/spaces/space-1/operations?ranges=%5B%5D）
- * @param timestamp 请求头中的时间戳字符串
- * @param nonce 请求头中的随机 Nonce 字符串
- * @param bodySha256 请求体的 SHA-256 小写十六进制摘要
- * @returns 规范待签名字符串
- */
-export function canonicalSigningMaterial(
-  method: string,
-  path: string,
-  timestamp: string,
-  nonce: string,
+/** 签名顺序固定为方法、原始路径（含查询）、原时间戳、nonce、正文摘要，各占一行。 */
+export function canonicalSigningMaterial(input: {
+  method: string
+  path: string
+  timestamp: string
+  nonce: string
   bodySha256: string
-): string {
+}): string {
+  const { method, path, timestamp, nonce, bodySha256 } = input
   return `${method.toUpperCase()}\n${path}\n${timestamp}\n${nonce}\n${bodySha256}`
 }
 

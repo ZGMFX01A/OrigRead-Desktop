@@ -45,7 +45,8 @@ function operation(sequence: number, payload: object, extra: Partial<SyncOperati
   const actor = extra.actorIncarnationId ?? 'peer'
   const lane = extra.replicationLaneId ?? 'ARTICLE_STATE'
   return {
-    operationId: operationId('space', actor, lane, sequence), syncSpaceId: 'space', authorDeviceId: 'remote', actorIncarnationId: actor,
+    operationId: operationId({ syncSpaceId: 'space', actorIncarnationId: actor, replicationLaneId: lane, sequence }),
+    syncSpaceId: 'space', authorDeviceId: 'remote', actorIncarnationId: actor,
     replicationLaneId: lane, sequence, logicalClock: sequence, causalContextJson: '{}', dependencyDotsJson: '[]',
     entityType: 'article', entitySyncId: 'remote-article', entityGeneration: 0, operationType: 'UPSERT',
     payloadSchemaVersion: 1, payloadJson: JSON.stringify(payload), schemaVersion: 1, authGrantId: null, authEpoch: 0,
@@ -196,7 +197,7 @@ it('preserves Genesis provenance and rejects a corrupted rollback envelope atomi
     const base = article(1)
     apply(base)
     state.markAuthorizationStable(base.operationId, 'accepted')
-    const token = SyncVersionToken.genesis('frozen', 'ARTICLE_STATE', 'remote-article', 'isStarred')
+    const token = SyncVersionToken.genesis('frozen', { lane: 'ARTICLE_STATE', entitySyncId: 'remote-article', fieldId: 'isStarred' })
     state.fields.upsert({ ...state.fields.find({
       syncSpaceId: 'space', entityType: 'article', entitySyncId: 'remote-article', fieldId: 'isStarred'
     })!,
@@ -616,7 +617,8 @@ it('resolves a wide concurrent frontier with pairwise final comparisons rather t
       const actor = 'actor-' + index
       state.fields.retain({ syncSpaceId: 'space', entityType: 'feed', entitySyncId: 'remote-feed',
         entityGeneration: GENERATION, fieldId: 'name', valueJson: JSON.stringify(actor), logicalClock: index,
-        sourceOperationId: operationId('space', actor, 'LIBRARY', 1), causalContextJson: '{}',
+        sourceOperationId: operationId({ syncSpaceId: 'space', actorIncarnationId: actor, replicationLaneId: 'LIBRARY', sequence: 1 }),
+        causalContextJson: '{}',
         versionToken: SyncVersionToken.operation(actor, 'LIBRARY', 1), updatedAt: 1 })
     }
     apply(operation(1, { field: 'name', value: 'low' }, { entityType: 'feed', entitySyncId: 'alias-feed',

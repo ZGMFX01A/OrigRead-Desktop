@@ -67,12 +67,7 @@ export class DesktopOperationBuilder {
     const causalContextJson = canonicalJson(outbox.causalContextJson)
     const dependencyDotsJson = canonicalJson('[]')
     const provisional: SyncOperationRecord = {
-      operationId: operationId(
-        outbox.syncSpaceId,
-        outbox.actorIncarnationId,
-        outbox.replicationLaneId,
-        outbox.sequence
-      ),
+      operationId: operationId(outbox),
       syncSpaceId: outbox.syncSpaceId,
       authorDeviceId: actor.deviceId,
       actorIncarnationId: outbox.actorIncarnationId,
@@ -117,25 +112,15 @@ export class DesktopOperationBuilder {
   }
 }
 
+/** 同一 Dot 重建时逐项比较原始承诺；签名、构建进度和本地时间允许独立推进。 */
+const IMMUTABLE_OPERATION_FIELDS = [
+  'syncSpaceId', 'authorDeviceId', 'actorIncarnationId', 'replicationLaneId', 'sequence',
+  'logicalClock', 'causalContextJson', 'dependencyDotsJson', 'entityType', 'entitySyncId',
+  'entityGeneration', 'operationType', 'payloadSchemaVersion', 'payloadJson', 'schemaVersion',
+  'authGrantId', 'authEpoch', 'createdWallClock', 'payloadHash', 'signingDigest'
+] as const satisfies readonly (keyof SyncOperationRecord)[]
+
+/** 不对 JSON 再规范化，避免把签名输入不同的内容当作重复操作。 */
 function sameImmutableOperation(left: SyncOperationRecord, right: SyncOperationRecord): boolean {
-  return left.syncSpaceId === right.syncSpaceId &&
-    left.authorDeviceId === right.authorDeviceId &&
-    left.actorIncarnationId === right.actorIncarnationId &&
-    left.replicationLaneId === right.replicationLaneId &&
-    left.sequence === right.sequence &&
-    left.logicalClock === right.logicalClock &&
-    left.causalContextJson === right.causalContextJson &&
-    left.dependencyDotsJson === right.dependencyDotsJson &&
-    left.entityType === right.entityType &&
-    left.entitySyncId === right.entitySyncId &&
-    left.entityGeneration === right.entityGeneration &&
-    left.operationType === right.operationType &&
-    left.payloadSchemaVersion === right.payloadSchemaVersion &&
-    left.payloadJson === right.payloadJson &&
-    left.schemaVersion === right.schemaVersion &&
-    left.authGrantId === right.authGrantId &&
-    left.authEpoch === right.authEpoch &&
-    left.createdWallClock === right.createdWallClock &&
-    left.payloadHash === right.payloadHash &&
-    left.signingDigest === right.signingDigest
+  return IMMUTABLE_OPERATION_FIELDS.every(field => left[field] === right[field])
 }
