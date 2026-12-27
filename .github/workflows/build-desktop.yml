@@ -82,7 +82,7 @@ jobs:
             arch="${pair%%:*}"
             dir="${pair#*:}"
             test -d "${dir}/OrigRead.app"
-            out="$(pwd)/release/OrigRead-${version}-${arch}.zip"
+            out="$(pwd)/release/OrigRead-${version}-macOS-${arch}.zip"
             rm -f "$out"
             (cd "$dir" && zip -qry "$out" "OrigRead.app")
           done
@@ -93,7 +93,7 @@ jobs:
           for pair in "arm64:arm64" "x64:x86_64"; do
             arch="${pair%%:*}"
             expected_macho="${pair#*:}"
-            zip="release/OrigRead-${version}-${arch}.zip"
+            zip="release/OrigRead-${version}-macOS-${arch}.zip"
             ls -lh "$zip"
             test -s "$zip"
             unzip -tq "$zip"
@@ -112,8 +112,8 @@ jobs:
         with:
           name: origread-macos
           path: |
-            release/OrigRead-*-arm64.zip
-            release/OrigRead-*-x64.zip
+            release/OrigRead-*-macOS-arm64.zip
+            release/OrigRead-*-macOS-x64.zip
           if-no-files-found: error
 
   linux:

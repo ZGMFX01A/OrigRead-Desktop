@@ -138,7 +138,7 @@ npm run package:mac
 npm run package:linux
 ```
 
-在 macOS 上运行 `npm run package:mac` 会生成 Apple Silicon（`release/OrigRead-<版本号>-arm64.zip`）和 Intel（`release/OrigRead-<版本号>-x64.zip`）两个压缩包；CI 发版时由 Ubuntu 跨平台构建并使用原生 `zip -y` 保留符号链接。
+在 macOS 上运行 `npm run package:mac` 会生成 Apple Silicon（`release/OrigRead-<版本号>-macOS-arm64.zip`）和 Intel（`release/OrigRead-<版本号>-macOS-x64.zip`）两个压缩包；CI 发版时由 Ubuntu 跨平台构建并使用原生 `zip -y` 保留符号链接。
 
 构建脚本与安装包配置见 [package.json](package.json) 和 [electron-builder.yml](electron-builder.yml)。
 

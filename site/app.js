@@ -503,8 +503,8 @@ const platforms = {
 };
 const assetTemplates = {
   exe: v => 'OrigRead-' + v + '-x64.exe',
-  'mac-arm64': v => 'OrigRead-' + v + '-arm64.zip',
-  'mac-x64': v => 'OrigRead-' + v + '-x64.zip',
+  'mac-arm64': v => 'OrigRead-' + v + '-macOS-arm64.zip',
+  'mac-x64': v => 'OrigRead-' + v + '-macOS-x64.zip',
   AppImage: v => 'OrigRead-' + v + '-x64.AppImage',
   deb: v => 'OrigRead-' + v + '-x64.deb'
 };

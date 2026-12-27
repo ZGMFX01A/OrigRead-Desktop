@@ -67,7 +67,7 @@ export function platformAssetName(version: string, platform: string | null | und
     if (/^1\.(?:7\.[1-9]\d*|8\.\d+)$/.test(version)) {
       return `OrigRead-${version}-universal.dmg`
     }
-    return `OrigRead-${version}-${normalizedArch}.zip`
+    return `OrigRead-${version}-macOS-${normalizedArch}.zip`
   }
   if (normalizedPlatform === 'linux' && normalizedArch === 'x64') return `OrigRead-${version}-x64.AppImage`
   return null

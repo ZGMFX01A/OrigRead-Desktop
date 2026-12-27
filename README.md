@@ -147,7 +147,7 @@ npm run package:mac
 npm run package:linux
 ```
 
-On macOS, `npm run package:mac` produces `release/OrigRead-<version>-arm64.zip` (Apple Silicon) and `release/OrigRead-<version>-x64.zip` (Intel); CI releases cross-build both archives on Ubuntu and package them with native `zip -y` to preserve symlinks.
+On macOS, `npm run package:mac` produces `release/OrigRead-<version>-macOS-arm64.zip` (Apple Silicon) and `release/OrigRead-<version>-macOS-x64.zip` (Intel); CI releases cross-build both archives on Ubuntu and package them with native `zip -y` to preserve symlinks.
 
 See [package.json](package.json) and [electron-builder.yml](electron-builder.yml) for build scripts and package settings.
 

@@ -28,7 +28,7 @@ mac:
         - arm64
         - x64
   category: public.app-category.news
-  artifactName: OrigRead-${version}-${arch}.${ext}
+  artifactName: OrigRead-${version}-macOS-${arch}.${ext}
 linux:
   target:
     - AppImage

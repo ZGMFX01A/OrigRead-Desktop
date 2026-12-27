@@ -29,7 +29,7 @@ describe('OrigRead Desktop release links', () => {
   it.each(['x64', 'arm64'])('links %s Macs from v1.9.0 onward to the matching ZIP archive', arch => {
     const releases = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases'
     expect(toOrigReadDesktopReleaseLinks(releases + '/tag/v1.9.0', 'darwin', arch)?.downloadUrl)
-      .toBe(`${releases}/download/v1.9.0/OrigRead-1.9.0-${arch}.zip`)
+      .toBe(`${releases}/download/v1.9.0/OrigRead-1.9.0-macOS-${arch}.zip`)
   })
 
   it('keeps the Release page available when the current architecture has no published installer', () => {
