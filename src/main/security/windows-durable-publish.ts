@@ -1,4 +1,5 @@
-import * as koffi from 'koffi'
+import type * as KoffiModule from 'koffi'
+import { createRequire } from 'node:module'
 import { resolve, toNamespacedPath } from 'node:path'
 
 /** 发布句柄同时需要写入与重命名权限，允许其他读取者继续打开对象。 */
@@ -20,10 +21,14 @@ const WCHAR_BYTES = 2
 /** 由原生指针宽度推导 INVALID_HANDLE_VALUE 的位数。 */
 const BITS_PER_BYTE = 8
 
-/** 在调用平台发布时才加载原生库，其他平台无需加载 kernel32。 */
-function nativePublication() {
+/** 仅在 Windows 实际执行耐久发布时按需加载 koffi 与 kernel32，避免非 Windows 跨平台包启动时解析原生二进制。 */
+function createWindowsPublication() {
+  const koffi = createRequire(import.meta.url)('koffi') as typeof KoffiModule
   const library = koffi.load('kernel32.dll')
+  const renameLayout = koffi.struct({ flags: 'uint32', root: 'void *', length: 'uint32', name: koffi.array('uint16', 1) })
   return {
+    koffi,
+    renameLayout,
     open: library.func('__stdcall', 'CreateFileW', 'void *', ['str16', 'uint32', 'uint32', 'void *', 'uint32', 'uint32', 'void *']),
     flush: library.func('__stdcall', 'FlushFileBuffers', 'int', ['void *']),
     rename: library.func('__stdcall', 'SetFileInformationByHandle', 'int', ['void *', 'int', 'void *', 'uint32']),
@@ -33,26 +38,34 @@ function nativePublication() {
   }
 }
 
-/** 每进程只加载一次平台 DLL，其他平台不绑定 Windows 入口。 */
-const windowsPublication = process.platform === 'win32' ? nativePublication() : null
+type WindowsPublication = ReturnType<typeof createWindowsPublication>
+
+/** 每进程仅初始化一次平台原生绑定，其他平台不触碰 koffi 或 Windows 入口。 */
+let windowsPublication: WindowsPublication | null = null
+
+function getWindowsPublication(): WindowsPublication | null {
+  if (process.platform !== 'win32') return null
+  windowsPublication ??= createWindowsPublication()
+  return windowsPublication
+}
 
 /** 按实际指针宽度构造 Win32 可变长结构，避免把 64 位字段偏移写死。 */
-function renameInformation(target: string): Buffer {
-  const layout = koffi.struct({ flags: 'uint32', root: 'void *', length: 'uint32', name: koffi.array('uint16', 1) })
+function renameInformation(native: WindowsPublication, target: string): Buffer {
+  const { koffi, renameLayout } = native
   const name = Buffer.from(toNamespacedPath(resolve(target)) + '\0', 'utf16le')
-  const buffer = Buffer.alloc(koffi.sizeof(layout) + name.length)
-  buffer.writeUInt32LE(RENAME_FLAGS, koffi.offsetof(layout, 'flags'))
-  buffer.writeUInt32LE(name.length - WCHAR_BYTES, koffi.offsetof(layout, 'length'))
-  name.copy(buffer, koffi.offsetof(layout, 'name'))
+  const buffer = Buffer.alloc(koffi.sizeof(renameLayout) + name.length)
+  buffer.writeUInt32LE(RENAME_FLAGS, koffi.offsetof(renameLayout, 'flags'))
+  buffer.writeUInt32LE(name.length - WCHAR_BYTES, koffi.offsetof(renameLayout, 'length'))
+  name.copy(buffer, koffi.offsetof(renameLayout, 'name'))
   return buffer
 }
 
 /** NTFS write-through 句柄完成 flush 与原子发布；任何平台错误必须先于耐久 ACK 暴露。 */
 export function publishWindowsFile(source: string, target: string): void {
-  const native = windowsPublication
+  const native = getWindowsPublication()
   if (!native) throw new Error('DURABLE_PUBLISH_FAILED: Windows publication called on another platform')
   const handle = native.open(toNamespacedPath(resolve(source)), PUBLISH_ACCESS, FILE_SHARING, null, OPEN_EXISTING, PUBLISH_FLAGS, null)
-  if (koffi.address(handle) === BigInt.asUintN(koffi.sizeof('void *') * BITS_PER_BYTE, -1n)) {
+  if (native.koffi.address(handle) === BigInt.asUintN(native.koffi.sizeof('void *') * BITS_PER_BYTE, -1n)) {
     throw new Error(`DURABLE_PUBLISH_FAILED: CreateFileW error ${native.error()}`)
   }
   try {
@@ -64,7 +77,7 @@ export function publishWindowsFile(source: string, target: string): void {
       throw new Error('DURABLE_PUBLISH_UNSUPPORTED: Windows durable receipt requires NTFS namespace write-through')
     }
     if (!native.flush(handle)) throw new Error(`DURABLE_PUBLISH_FAILED: FlushFileBuffers error ${native.error()}`)
-    const information = renameInformation(target)
+    const information = renameInformation(native, target)
     if (!native.rename(handle, RENAME_INFO_EX, information, information.length)) {
       throw new Error(`DURABLE_PUBLISH_FAILED: SetFileInformationByHandle error ${native.error()}`)
     }

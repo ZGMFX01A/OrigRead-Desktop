@@ -181,9 +181,46 @@ describe('release update service', () => {
     )
     expect(releaseTagFromPageUrl('https://github.com/ZGMFX01A/OrigRead-Desktop/releases/tag/v2.0.0')).toBe('v2.0.0')
     expect(releaseTagFromPageUrl('https://example.com/ZGMFX01A/OrigRead-Desktop/releases/tag/v2.0.0')).toBeNull()
-    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'arm64')?.name).toBe('OrigRead-2.0.0-universal.dmg')
-    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'x64')?.name).toBe('OrigRead-2.0.0-universal.dmg')
+    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'arm64')?.name).toBe('OrigRead-2.0.0-arm64.zip')
+    expect(buildFallbackReleaseAsset('v2.0.0', 'darwin', 'x64')?.name).toBe('OrigRead-2.0.0-x64.zip')
+    expect(buildFallbackReleaseAsset('v1.8.0', 'darwin', 'arm64')?.name).toBe('OrigRead-1.8.0-universal.dmg')
     expect(buildFallbackReleaseAsset('v2.0.0', 'linux', 'x64')?.name).toBe('OrigRead-2.0.0-x64.AppImage')
+  })
+
+  it('selects matching macOS architecture zip assets and keeps legacy universal dmg compatibility', () => {
+    const assets = [
+      {
+        id: 1,
+        name: 'OrigRead-1.9.0-arm64.zip',
+        size: 100,
+        browser_download_url: 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v1.9.0/OrigRead-1.9.0-arm64.zip'
+      },
+      {
+        id: 2,
+        name: 'OrigRead-1.9.0-x64.zip',
+        size: 100,
+        browser_download_url: 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v1.9.0/OrigRead-1.9.0-x64.zip'
+      }
+    ]
+    expect(selectReleaseAsset(assets, 'darwin', 'arm64')?.name).toBe('OrigRead-1.9.0-arm64.zip')
+    expect(selectReleaseAsset(assets, 'darwin', 'x64')?.name).toBe('OrigRead-1.9.0-x64.zip')
+    expect(selectReleaseAsset([
+      ...assets,
+      {
+        id: 3,
+        name: 'OrigRead-1.9.0-universal.dmg',
+        size: 120,
+        browser_download_url: 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v1.9.0/OrigRead-1.9.0-universal.dmg'
+      }
+    ], 'darwin', 'arm64')?.name).toBe('OrigRead-1.9.0-arm64.zip')
+    expect(selectReleaseAsset([
+      {
+        id: 4,
+        name: 'OrigRead-1.8.0-universal.dmg',
+        size: 120,
+        browser_download_url: 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases/download/v1.8.0/OrigRead-1.8.0-universal.dmg'
+      }
+    ], 'darwin', 'x64')?.name).toBe('OrigRead-1.8.0-universal.dmg')
   })
 
   it('parses release, localizes notes, selects asset and reports update', async () => {

@@ -367,7 +367,8 @@ test('Ollama与LMStudio预设按钮创建仅本地配置、保留已有服务且
       await ollamaBtn.click()
 
       // 验证自动填充 Ollama 官方本地端点
-      await expect(page.locator('.ai-provider-detail-name')).toHaveValue('Ollama')
+      await expect(page.locator('.ai-provider-detail-name')).toHaveText('Ollama')
+      await expect(page.locator('.ai-provider-name-input')).toHaveValue('Ollama')
       await expect(page.locator('.ai-provider-form-field').filter({ hasText: 'Endpoint' }).locator('input')).toHaveValue(
         'http://localhost:11434/v1'
       )
@@ -393,7 +394,8 @@ test('Ollama与LMStudio预设按钮创建仅本地配置、保留已有服务且
 
       // 3. 点击 LM Studio 预设按钮创建另一个本地配置
       await lmStudioBtn.click()
-      await expect(page.locator('.ai-provider-detail-name')).toHaveValue('LM Studio')
+      await expect(page.locator('.ai-provider-detail-name')).toHaveText('LM Studio')
+      await expect(page.locator('.ai-provider-name-input')).toHaveValue('LM Studio')
       await expect(page.locator('.ai-provider-form-field').filter({ hasText: 'Endpoint' }).locator('input')).toHaveValue(
         'http://localhost:1234/v1'
       )

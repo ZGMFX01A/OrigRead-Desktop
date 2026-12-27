@@ -60,11 +60,14 @@ export function platformAssetName(version: string, platform: string | null | und
   const normalizedArch = arch?.trim().toLowerCase()
   if (normalizedPlatform === 'win32' && normalizedArch === 'x64') return `OrigRead-${version}-x64.exe`
   if (normalizedPlatform === 'darwin' && (normalizedArch === 'x64' || normalizedArch === 'arm64')) {
-    // Release articles have no asset manifest. Tags through v1.7.0 shipped only an ARM build.
+    // 历史版本兼容：v1.7.0 及以前仅发 arm64 DMG，v1.7.1–v1.8.x 发 universal DMG，v1.9.0 起分架构发 ZIP。
     if (/^1\.(?:[0-6]\.\d+|7\.0)$/.test(version)) {
       return normalizedArch === 'arm64' ? `OrigRead-${version}-arm64.dmg` : null
     }
-    return `OrigRead-${version}-universal.dmg`
+    if (/^1\.(?:7\.[1-9]\d*|8\.\d+)$/.test(version)) {
+      return `OrigRead-${version}-universal.dmg`
+    }
+    return `OrigRead-${version}-${normalizedArch}.zip`
   }
   if (normalizedPlatform === 'linux' && normalizedArch === 'x64') return `OrigRead-${version}-x64.AppImage`
   return null

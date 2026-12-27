@@ -431,7 +431,7 @@ Download the matching file from [GitHub Releases](https://github.com/ZGMFX01A/Or
 | System | Installation |
 | --- | --- |
 | Windows 11 x64 | Run the `.exe` installer and choose an installation location |
-| macOS 13+ · Intel / Apple Silicon | Open the `.dmg` and drag OrigRead into Applications |
+| macOS 13+ · Intel / Apple Silicon | Download the `.zip` matching your chip (Apple Silicon or Intel), extract it, and drag `OrigRead.app` into Applications |
 | Linux x64 | Use `.AppImage`, or install `.deb` on Ubuntu / Debian |
 
 If an AppImage will not launch, allow it to run as a program in its file properties.

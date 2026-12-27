@@ -18,10 +18,18 @@ describe('OrigRead Desktop release links', () => {
     expect(toOrigReadDesktopReleaseLinks(article, 'linux', 'x64')?.assetName).toBe('OrigRead-1.2.3-x64.AppImage')
   })
 
-  it.each(['x64', 'arm64'])('links %s Macs to the same Universal DMG', arch => {
+  it.each(['x64', 'arm64'])('links %s Macs on v1.7.1–v1.8.x to the Universal DMG', arch => {
     const releases = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases'
     expect(toOrigReadDesktopReleaseLinks(releases + '/tag/v1.7.1', 'darwin', arch)?.downloadUrl)
       .toBe(releases + '/download/v1.7.1/OrigRead-1.7.1-universal.dmg')
+    expect(toOrigReadDesktopReleaseLinks(releases + '/tag/v1.8.0', 'darwin', arch)?.downloadUrl)
+      .toBe(releases + '/download/v1.8.0/OrigRead-1.8.0-universal.dmg')
+  })
+
+  it.each(['x64', 'arm64'])('links %s Macs from v1.9.0 onward to the matching ZIP archive', arch => {
+    const releases = 'https://github.com/ZGMFX01A/OrigRead-Desktop/releases'
+    expect(toOrigReadDesktopReleaseLinks(releases + '/tag/v1.9.0', 'darwin', arch)?.downloadUrl)
+      .toBe(`${releases}/download/v1.9.0/OrigRead-1.9.0-${arch}.zip`)
   })
 
   it('keeps the Release page available when the current architecture has no published installer', () => {

@@ -101,7 +101,7 @@ v1 通过设备签名、时间戳和随机数防止冒名和请求重放。同�
 | 系统 | 安装包 |
 | --- | --- |
 | Windows 11 · x64 | `.exe` 安装程序 |
-| macOS 13+ · Intel / Apple Silicon | `.dmg` |
+| macOS 13+ · Apple Silicon / Intel | `.zip`（解压后将 `OrigRead.app` 拖入应用程序） |
 | Linux · x64 | `.AppImage`；Ubuntu / Debian 也可使用 `.deb` |
 
 安装后，保留默认 Local 账户，添加一个来源或导入 OPML，就可以开始阅读。应用内支持检查更新；安装遇到问题时，查看[安装与更新说明](USER_GUIDE-zh-CN.md#安装与更新)。
@@ -138,7 +138,7 @@ npm run package:mac
 npm run package:linux
 ```
 
-在 macOS 上运行 `npm run package:mac` 会生成一个通用安装包 `release/OrigRead-<版本号>-universal.dmg`，同时包含 Intel（x86_64）和 Apple Silicon（arm64）两个架构。
+在 macOS 上运行 `npm run package:mac` 会生成 Apple Silicon（`release/OrigRead-<版本号>-arm64.zip`）和 Intel（`release/OrigRead-<版本号>-x64.zip`）两个压缩包；CI 发版时由 Ubuntu 跨平台构建并使用原生 `zip -y` 保留符号链接。
 
 构建脚本与安装包配置见 [package.json](package.json) 和 [electron-builder.yml](electron-builder.yml)。
 

@@ -495,11 +495,19 @@ $('#line-height').addEventListener('input', event => {
 });
 
 const platforms = {
-  windows: { label: 'Windows', ext: 'exe' },
-  macos: { label: 'macOS', ext: 'dmg' },
-  linux: { label: 'Linux', ext: 'AppImage' }
+  windows: { label: 'Windows', asset: 'exe' },
+  macos: { label: 'macOS', asset: null, card: 'macos' },
+  'macos-arm64': { label: 'macOS (Apple Silicon)', asset: 'mac-arm64', card: 'macos' },
+  'macos-x64': { label: 'macOS (Intel)', asset: 'mac-x64', card: 'macos' },
+  linux: { label: 'Linux', asset: 'AppImage' }
 };
-const extensions = { exe: 'x64', dmg: 'universal', AppImage: 'x64', deb: 'x64' };
+const assetTemplates = {
+  exe: v => 'OrigRead-' + v + '-x64.exe',
+  'mac-arm64': v => 'OrigRead-' + v + '-arm64.zip',
+  'mac-x64': v => 'OrigRead-' + v + '-x64.zip',
+  AppImage: v => 'OrigRead-' + v + '-x64.AppImage',
+  deb: v => 'OrigRead-' + v + '-x64.deb'
+};
 
 async function detectPlatform() {
   const ua = navigator.userAgent;
@@ -508,12 +516,15 @@ async function detectPlatform() {
   const target = /Win/i.test(platform) ? 'windows' : /Mac/i.test(platform) ? 'macos' : /Linux/i.test(platform) ? 'linux' : null;
   if (!target) return null;
   if (target !== 'macos' && /aarch64|arm(?:v\d|64)|Windows Phone/i.test(ua + ' ' + platform)) return null;
+  let arch = '';
   if (navigator.userAgentData?.getHighEntropyValues) {
     try {
       const { architecture, bitness } = await navigator.userAgentData.getHighEntropyValues(['architecture', 'bitness']);
       if (bitness === '32' || (target !== 'macos' && architecture === 'arm')) return null;
+      arch = architecture || '';
     } catch { /* Basic OS detection is already available. */ }
   }
+  if (target === 'macos') return arch === 'x86' ? 'macos-x64' : arch === 'arm' ? 'macos-arm64' : 'macos';
   return target;
 }
 
@@ -521,10 +532,10 @@ function releaseAssets(release) {
   if (typeof release?.tag_name !== 'string' || !/^v\d+\.\d+\.\d+$/.test(release.tag_name) || !Array.isArray(release.assets)) return null;
   const version = release.tag_name.slice(1);
   const links = new Map();
-  for (const [ext, arch] of Object.entries(extensions)) {
-    const name = 'OrigRead-' + version + '-' + arch + '.' + ext;
+  for (const [key, makeName] of Object.entries(assetTemplates)) {
+    const name = makeName(version);
     const url = github + '/releases/download/' + release.tag_name + '/' + name;
-    if (release.assets.some(item => item?.name === name && item.browser_download_url === url)) links.set(ext, url);
+    if (release.assets.some(item => item?.name === name && item.browser_download_url === url)) links.set(key, url);
   }
   return { version: release.tag_name, links };
 }
@@ -538,7 +549,7 @@ async function loadRelease() {
     $('span', primary).textContent = title;
     primary.href = url;
   };
-  if (platform) $('[data-platform="' + visitor + '"]').classList.add('recommended');
+  if (platform) $('[data-platform="' + (platform.card || visitor) + '"]').classList.add('recommended');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4500);
   try {
@@ -551,16 +562,18 @@ async function loadRelease() {
     if (!release) throw new Error('Unexpected release metadata');
     $('[data-version]').textContent = release.version;
     for (const button of $$('[data-asset]')) button.href = release.links.get(button.dataset.asset) || latest;
-    const recommended = platform && release.links.get(platform.ext);
+    const recommended = platform?.asset ? release.links.get(platform.asset) : null;
     if (recommended) {
-      const title = visitor === 'macos'
-        ? say('下载 macOS 通用版', 'Download for macOS (Universal)')
-        : say('下载 ' + platform.label + ' 版', 'Download for ' + platform.label);
+      const title = visitor === 'macos-arm64'
+        ? say('下载 macOS (Apple Silicon)', 'Download for macOS (Apple Silicon)')
+        : visitor === 'macos-x64'
+          ? say('下载 macOS (Intel)', 'Download for macOS (Intel)')
+          : say('下载 ' + platform.label + ' 版', 'Download for ' + platform.label);
       setPrimary(title, recommended);
     } else {
       setPrimary(say('查看下载选项', 'See download options'), '#download');
     }
-    status.textContent = release.links.size === Object.keys(extensions).length
+    status.textContent = release.links.size === Object.keys(assetTemplates).length
       ? say('最新版本 ', 'Latest release ') + release.version
       : say('最新版本 ', 'Latest release ') + release.version + say(' · 未匹配的安装包请查看 GitHub Releases', ' · See GitHub Releases for unmatched installers');
   } catch {

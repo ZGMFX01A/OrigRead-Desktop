@@ -110,7 +110,7 @@ Choose a package for your system from [GitHub Releases](https://github.com/ZGMFX
 | System | Package |
 | --- | --- |
 | Windows 11 · x64 | `.exe` installer |
-| macOS 13+ · Intel / Apple Silicon | `.dmg` |
+| macOS 13+ · Apple Silicon / Intel | `.zip` (unzip and drag `OrigRead.app` into Applications) |
 | Linux · x64 | `.AppImage`; Ubuntu / Debian can also use `.deb` |
 
 Keep the default Local account, add a source or import OPML, and start reading. The app can check for updates. See [installation and updates](USER_GUIDE.md#installation-and-updates) if you need help installing.
@@ -147,7 +147,7 @@ npm run package:mac
 npm run package:linux
 ```
 
-On macOS, `npm run package:mac` produces a single Universal installer, `release/OrigRead-<version>-universal.dmg`, for both Intel (x86_64) and Apple Silicon (arm64).
+On macOS, `npm run package:mac` produces `release/OrigRead-<version>-arm64.zip` (Apple Silicon) and `release/OrigRead-<version>-x64.zip` (Intel); CI releases cross-build both archives on Ubuntu and package them with native `zip -y` to preserve symlinks.
 
 See [package.json](package.json) and [electron-builder.yml](electron-builder.yml) for build scripts and package settings.
 

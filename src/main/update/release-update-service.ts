@@ -396,7 +396,7 @@ export function selectReleaseAsset(assets: GitHubReleaseAssetPayload[], platform
     if (platform === 'darwin') {
       if (arch !== 'x64' && arch !== 'arm64') return false
       if (name.endsWith('-universal.dmg')) return true
-      return arch === 'x64' ? /-(x64|amd64|x86_64)\.dmg$/.test(name) : /-(arm64|aarch64)\.dmg$/.test(name)
+      return arch === 'x64' ? /-(x64|amd64|x86_64)\.(zip|dmg)$/.test(name) : /-(arm64|aarch64)\.(zip|dmg)$/.test(name)
     }
     if (platform === 'linux') return name.endsWith('.appimage') || name.endsWith('.deb')
     return false
@@ -555,6 +555,7 @@ function assetScore(asset: DesktopReleaseAsset, platform: NodeJS.Platform, arch:
   // 平台已经由扩展名筛选，不再依赖 Windows/macOS/Linux 出现在文件名中。
   // 这样新产物可以统一使用 OrigRead-{version}-{arch}.{ext}，同时旧 Release 仍可兼容。
   if (platform === 'darwin' && name.endsWith('-universal.dmg')) return 40
+  if (platform === 'darwin' && name.endsWith('.zip')) score += 30
   if (platform === 'linux' && name.endsWith('.appimage')) score += 30
   if (arch === 'x64' && (name.includes('x64') || name.includes('amd64'))) score += 20
   if (arch === 'arm64' && (name.includes('arm64') || name.includes('aarch64'))) score += 20

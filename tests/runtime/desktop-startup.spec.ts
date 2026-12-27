@@ -79,7 +79,16 @@ test('生产构建的窗口、preload、IPC 和真实数据库正常启动', asy
 test('sync IPC activates Genesis and persists an endpoint in the real desktop runtime', async ({ userDataDir }) => {
   await withDesktop(userDataDir, async ({ page }) => {
     await expect(page.locator('.app-shell')).toBeVisible()
-    await page.evaluate(() => window.origread.activateSyncGenesis())
+    try {
+      await page.evaluate(() => window.origread.activateSyncGenesis())
+    } catch (error) {
+      // 无可用桌面密钥环的 Linux CI 无法启用 safeStorage，仅按该安全边界跳过私钥持久化冒烟。
+      const message = error instanceof Error ? error.message : String(error)
+      if (process.platform === 'linux' && /系统安全存储当前不可用|CREDENTIAL_REQUIRED: Linux 系统密钥环不可用/.test(message)) {
+        test.skip(true, 'Linux runtime has no unlocked desktop keyring')
+      }
+      throw error
+    }
     const status = await page.evaluate(() => window.origread.getSyncStatus())
     expect(status.syncSpaceId).toBeTruthy()
     expect(status.deviceId).toBeTruthy()

@@ -431,7 +431,7 @@ Windows / Linux 使用 Ctrl，macOS 使用 Cmd。
 | 系统 | 安装方法 |
 | --- | --- |
 | Windows 11 x64 | 运行 `.exe` 安装程序，按向导选择安装位置 |
-| macOS 13+ · Intel / Apple Silicon | 打开 `.dmg`，将 OrigRead 拖入“应用程序” |
+| macOS 13+ · Intel / Apple Silicon | 下载对应芯片架构的 `.zip`（Apple Silicon 或 Intel），解压后将 `OrigRead.app` 拖入“应用程序” |
 | Linux x64 | 使用 `.AppImage`，或在 Ubuntu / Debian 安装 `.deb` |
 
 AppImage 如果不能直接运行，先在文件属性中允许作为程序执行。

@@ -56,9 +56,9 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    name: macOS Universal (Intel + Apple Silicon)
+    name: macOS (Apple Silicon & Intel via Ubuntu)
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,41 +69,52 @@ jobs:
       - name: Apply tag version
         if: startsWith(github.ref, 'refs/tags/v')
         run: npm version "${{ github.ref_name }}" --no-git-tag-version --allow-same-version --ignore-scripts
-      - run: npm run typecheck
-      - run: npm test
       - run: npm run build
-      - name: Electron runtime suite
-        run: npx playwright test
-      - name: Build unsigned Universal DMG
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+      - name: Build unsigned macOS app bundles (arm64 & x64)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --mac --publish never
-      - name: Verify macOS package
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: npx electron-builder --mac dir --arm64 --x64 --publish never -c.npmRebuild=false
+      - name: Archive macOS ZIP packages preserving symlinks
         run: |
+          set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          dmg="release/OrigRead-${version}-universal.dmg"
-          mount_dir=$(mktemp -d)
-          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount_dir"
-          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
-          contents="$mount_dir/OrigRead.app/Contents"
-          lipo "$contents/MacOS/OrigRead" -verify_arch x86_64 arm64
-          lipo "$contents/Frameworks/Electron Framework.framework/Electron Framework" -verify_arch x86_64 arm64
+          for pair in "arm64:release/mac-arm64" "x64:release/mac"; do
+            arch="${pair%%:*}"
+            dir="${pair#*:}"
+            test -d "${dir}/OrigRead.app"
+            out="$(pwd)/release/OrigRead-${version}-${arch}.zip"
+            rm -f "$out"
+            (cd "$dir" && zip -qry "$out" "OrigRead.app")
+          done
+      - name: Verify macOS packages
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          for pair in "arm64:arm64" "x64:x86_64"; do
+            arch="${pair%%:*}"
+            expected_macho="${pair#*:}"
+            zip="release/OrigRead-${version}-${arch}.zip"
+            ls -lh "$zip"
+            test -s "$zip"
+            unzip -tq "$zip"
+            tmp=$(mktemp -d)
+            unzip -q "$zip" -d "$tmp"
+            contents="$tmp/OrigRead.app/Contents"
+            app_bin="$contents/MacOS/OrigRead"
+            framework_link="$contents/Frameworks/Electron Framework.framework/Electron Framework"
+            test -x "$app_bin"
+            test -L "$framework_link"
+            file -L "$app_bin" | grep -F "$expected_macho" > /dev/null
+            file -L "$framework_link" | grep -F "$expected_macho" > /dev/null
+            rm -rf "$tmp"
+          done
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
-          name: origread-macos-universal
-          path: release/OrigRead-*-universal.dmg
+          name: origread-macos
+          path: |
+            release/OrigRead-*-arm64.zip
+            release/OrigRead-*-x64.zip
           if-no-files-found: error
-      - name: Upload runtime failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-desktop-macos-test-results
-          path: test-results/
-          retention-days: 7
-          if-no-files-found: ignore
 
   linux:
     name: Ubuntu x64
