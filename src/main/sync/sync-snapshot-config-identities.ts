@@ -82,7 +82,7 @@ export class SnapshotConfigIdentities {
     const generation = raw == null ? null : Number(raw)
     const direct = this.mappings.get('feed:' + id)
     const mapping = generation == null || direct?.generation === generation ? direct :
-      this.deps.aliases.resolveMapping(this.scope.syncSpaceId, 'feed', id, generation)
+      this.deps.aliases.resolveMapping({ syncSpaceId: this.scope.syncSpaceId, entityType: 'feed', syncId: id, generation })
     if (!mapping) throw new SnapshotDependencyMissingError(label + ' is waiting for feed ' + id)
     if (generation != null && !validGeneration(generation)) {
       throw new SnapshotCorruptedError(label + ' has invalid feedGeneration')

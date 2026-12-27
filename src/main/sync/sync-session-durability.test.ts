@@ -177,7 +177,9 @@ async function articles(local: Local) {
       ownerEntityGeneration: 0, referenceKind: ref.referenceKind, hash: ref.manifest.hash
     })
   }
-  new DesktopSyncLocalEvictionService(sql).markEvicted('space', 'article', 'evicted', 0, ref.referenceKind)
+  new DesktopSyncLocalEvictionService(sql).markEvicted({
+    syncSpaceId: 'space', entityType: 'article', syncId: 'evicted', generation: 0
+  }, ref.referenceKind)
   const { session, blobs } = await exchange(local)
   const { hash, totalBytes } = ref.manifest
   await session.pushBlob!({ hash, totalBytes, offset: 0, bytes: Buffer.from(text), isFinal: true })

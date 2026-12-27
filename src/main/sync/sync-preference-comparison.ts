@@ -69,7 +69,8 @@ function preferenceWinner(ports: MutationPorts, logical: ReadonlyMap<string, unk
   const raw = value as Fields
   if (raw.feedSyncId !== id) throw new Error('Website preference parent identity mismatch')
   const generation = parentGeneration(raw.feedGeneration, 'feedGeneration') ?? 0
-  const component = raw.feedGeneration == null ? new Set([id]) : ports.aliases.componentMembers(space, 'feed', id, generation)
+  const component = raw.feedGeneration == null ? new Set([id]) :
+    ports.aliases.componentMembers({ syncSpaceId: space, entityType: 'feed', syncId: id, generation })
   const members = currentPreferences(logical, component, generation)
   const winner = members.size === 1 ? raw : projectCurrentFeedConfig({
     database: ports.database, state: ports.state, space, type: 'website_parse_preference', parent: raw, members

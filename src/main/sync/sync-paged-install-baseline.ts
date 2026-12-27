@@ -105,10 +105,14 @@ function* configEntities(deps: InstallDependencies, input: Baseline,
   const { snapshotBundleId, syncSpaceId, store } = input
   for (const record of store.records({ snapshotBundleId, lane: 'CONFIG', kind: 'ENTITY' })) {
     if (!live(record.value)) continue
-    const members = deps.aliases.componentMembers(syncSpaceId, record.value.entityType as SyncEntityType,
-      String(record.value.entitySyncId), Number(record.value.generation))
+    const members = deps.aliases.componentMembers({
+      syncSpaceId, entityType: record.value.entityType as SyncEntityType,
+      syncId: String(record.value.entitySyncId), generation: Number(record.value.generation)
+    })
     const value = pagedAliasProjection({ store, bundleId: snapshotBundleId, lane: 'CONFIG', entity: record, members })
     yield projectPagedFeedConfig({ store, bundleId: snapshotBundleId, entity: { ...record, value }, live,
-      members: parent => deps.aliases.componentMembers(syncSpaceId, 'feed', parent.id, parent.generation) }) as unknown as LegacyEntity
+      members: parent => deps.aliases.componentMembers({
+        syncSpaceId, entityType: 'feed', syncId: parent.id, generation: parent.generation
+      }) }) as unknown as LegacyEntity
   }
 }

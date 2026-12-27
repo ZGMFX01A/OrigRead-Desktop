@@ -37,6 +37,12 @@ import { iterateLlmSnapshotSeeds, type LlmSnapshotSeed } from '../sync/llm-snaps
 type DbRowValue = string | number | bigint | null | undefined
 type Row = Record<string, DbRowValue>
 
+/** 只有会话、终态消息和会话删除可以作为单条聊天变更发布。 */
+type StableChatChange =
+  | { entityType: 'conversation'; mutationType: 'UPSERT'; record: LlmConversationRecord }
+  | { entityType: 'message'; mutationType: 'UPSERT'; record: LlmMessageRecord }
+  | { entityType: 'conversation'; mutationType: 'GLOBAL_DELETE'; record: { id: string } }
+
 export interface CreateLlmConversationInput {
   id?: string
   title?: string
@@ -97,7 +103,7 @@ export class LlmChatRepository {
         record.articleTitle, record.articleLink, record.createdAt, record.updatedAt
       )
     }
-    this.captureStable('conversation', record.id, 'UPSERT', record, mutate)
+    this.captureStable({ entityType: 'conversation', mutationType: 'UPSERT', record }, mutate)
     return record
   }
 
@@ -233,10 +239,7 @@ export class LlmChatRepository {
     const conversationId = id.trim()
     if (!this.getConversation(conversationId)) return false
     return this.captureStable(
-      'conversation',
-      conversationId,
-      'GLOBAL_DELETE',
-      { id: conversationId },
+      { entityType: 'conversation', mutationType: 'GLOBAL_DELETE', record: { id: conversationId } },
       () => Number(this.database.prepare('DELETE FROM llm_conversations WHERE id=?').run(conversationId).changes) === 1
     )
   }
@@ -274,7 +277,7 @@ export class LlmChatRepository {
       this.touchConversation(record.conversationId, now)
     }
     if (record.status === 'STREAMING') mutate()
-    else this.captureStable('message', record.id, 'UPSERT', record, mutate)
+    else this.captureStable({ entityType: 'message', mutationType: 'UPSERT', record }, mutate)
     return record
   }
 
@@ -309,23 +312,19 @@ export class LlmChatRepository {
       if (touchConversation) this.touchConversation(record.conversationId, record.updatedAt)
     }
     if (record.status === 'STREAMING') mutate()
-    else this.captureStable('message', record.id, 'UPSERT', record, mutate)
+    else this.captureStable({ entityType: 'message', mutationType: 'UPSERT', record }, mutate)
   }
 
-  private captureStable<T>(
-    entityType: 'conversation' | 'message',
-    localId: string,
-    mutationType: 'UPSERT' | 'GLOBAL_DELETE',
-    payload: unknown,
-    mutate: () => T
-  ): T {
+  /** 已启用同步时才转换载荷，本地身份与签出内容取自同一条记录。 */
+  private captureStable<T>(change: StableChatChange, mutate: () => T): T {
     if (!this.syncMutations) return mutate()
+    const { entityType, mutationType, record } = change
     const payloadJson = mutationType === 'GLOBAL_DELETE'
-      ? JSON.stringify(payload)
+      ? JSON.stringify(record)
       : entityType === 'conversation'
-        ? conversationSyncPayload(payload as LlmConversationRecord)
-        : messageSyncPayload(payload as LlmMessageRecord)
-    return this.syncMutations.capture(entityType, localId, mutationType, payloadJson, mutate)
+        ? conversationSyncPayload(record)
+        : messageSyncPayload(record)
+    return this.syncMutations.captureMany([{ entityType, localId: record.id, mutationType, payloadJson }], mutate)
   }
 
   /**
@@ -759,13 +758,10 @@ export class LlmChatRepository {
       mutate()
       return
     }
-    this.syncMutations.capture(
-      'tool_call',
-      record.id,
-      'UPSERT',
-      toolCallSyncPayload(record, this.requireSyncBlobStore()),
-      mutate
-    )
+    this.syncMutations.captureMany([{
+      entityType: 'tool_call', localId: record.id, mutationType: 'UPSERT',
+      payloadJson: toolCallSyncPayload(record, this.requireSyncBlobStore())
+    }], mutate)
   }
 
   /** Crash recovery never replays external work whose result is unknown. */

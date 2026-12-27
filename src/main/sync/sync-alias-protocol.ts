@@ -2,15 +2,14 @@ import { frozenSnapshotDatabase } from './sync-frozen-database-context'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SyncEntityType, SyncIdentityMappingRecord } from '../../shared/sync-identity'
-import type { SyncOperationRecord } from '../../shared/sync-runtime'
+import type { SyncOperationRecord, SyncWritableActorContext } from '../../shared/sync-runtime'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { SyncVersionToken } from './sync-version-token'
-import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
+import type { ChangeIdentity, MutationPorts } from './sync-local-mutation'
 import { SyncApplyDeferredError } from './sync-apply-coordinator'
-import { DesktopSyncRuntimeCoordinator, SyncActorRollbackDetectedError } from './sync-runtime-coordinator'
-import { SyncRuntimeRepository } from './sync-runtime-repository'
+import { SyncActorRollbackDetectedError } from './sync-runtime-coordinator'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 
 export interface SyncAliasEdgePayloadV1 {
@@ -80,6 +79,7 @@ export class DesktopSyncAliasResolver {
     if (!input.deferProjection) this.rebuild(syncSpaceId, payload.targetEntityType, now)
   }
 
+  /** 按代次重建别名投影，防止复活后的实体与旧代共享代表。 */
   rebuild(syncSpaceId: string, entityType: SyncEntityType, now = Date.now()): void {
     const rows = this.database.prepare(`
       SELECT left_sync_id,left_generation,right_sync_id,right_generation
@@ -101,34 +101,14 @@ export class DesktopSyncAliasResolver {
       byGeneration.set(row.left_generation, list)
     }
     for (const [generation, edges] of byGeneration) {
-      const graph = new Map<string, Set<string>>()
-      for (const edge of edges) {
-        getSet(graph, edge.left_sync_id).add(edge.right_sync_id)
-        getSet(graph, edge.right_sync_id).add(edge.left_sync_id)
-      }
-      const visited = new Set<string>()
-      for (const seed of [...graph.keys()].sort()) {
-        if (visited.has(seed)) continue
-        const members: string[] = []
-        const queue = [seed]
-        visited.add(seed)
-        while (queue.length) {
-          const current = queue.shift()!
-          members.push(current)
-          for (const next of [...(graph.get(current) ?? [])].sort()) {
-            if (!visited.has(next)) {
-              visited.add(next)
-              queue.push(next)
-            }
-          }
-        }
-        const representative = [...members].sort()[0]!
+      for (const { representative, members } of aliasComponents(edges)) {
         for (const member of members) insert.run(syncSpaceId, entityType, member, representative, generation, now)
       }
     }
   }
 
-  componentMembers(syncSpaceId: string, entityType: SyncEntityType, syncId: string, generation: number): Set<string> {
+  /** 未参与别名边的实体仅代表自身。 */
+  componentMembers({ syncSpaceId, entityType, syncId, generation }: ChangeIdentity): Set<string> {
     const rows = this.database.prepare(`SELECT alias_sync_id FROM sync_entity_alias
       WHERE sync_space_id=? AND entity_type=? AND generation=? AND canonical_sync_id=(
         SELECT canonical_sync_id FROM sync_entity_alias WHERE sync_space_id=? AND entity_type=? AND generation=? AND alias_sync_id=?)`)
@@ -136,15 +116,12 @@ export class DesktopSyncAliasResolver {
     return new Set(rows.length ? rows.map(row => String(row.alias_sync_id)) : [syncId])
   }
 
-  resolveMapping(
-    syncSpaceId: string,
-    entityType: SyncEntityType,
-    syncId: string,
-    generation: number
-  ): SyncIdentityMappingRecord | null {
+  /** 同代直接映射优先，其次按稳定顺序查找同组件的本地身份。 */
+  resolveMapping(identity: ChangeIdentity): SyncIdentityMappingRecord | null {
+    const { syncSpaceId, entityType, syncId, generation } = identity
     const direct = this.identities.findBySyncId(syncSpaceId, entityType, syncId)
     if (direct?.generation === generation) return direct
-    for (const member of [...this.componentMembers(syncSpaceId, entityType, syncId, generation)].sort()) {
+    for (const member of [...this.componentMembers(identity)].sort()) {
       const mapping = this.identities.findBySyncId(syncSpaceId, entityType, member)
       if (mapping?.generation === generation) return mapping
     }
@@ -168,7 +145,9 @@ export class DesktopSyncAliasResolver {
     const { syncSpaceId: space, entityGeneration: generation } = operation
     const type = operation.entityType as SyncEntityType
     // 本地批量删除已在本次写事务固定组件；入站单条删除按当前边查找。
-    const members = capturedMembers ?? this.componentMembers(space, type, operation.entitySyncId, generation)
+    const members = capturedMembers ?? this.componentMembers({
+      syncSpaceId: space, entityType: type, syncId: operation.entitySyncId, generation
+    })
     const token = SyncVersionToken.operation(operation.actorIncarnationId, operation.replicationLaneId, operation.sequence)
     this.projectDelete({ space, type, generation, token, now, source: operation.operationId }, members)
   }
@@ -222,7 +201,7 @@ export class DesktopSyncAliasResolver {
   reconcileDeleteWins(syncSpaceId: string,
     { entityType, syncId, generation }: Pick<SyncIdentityMappingRecord, 'entityType' | 'syncId' | 'generation'>,
     now = Date.now()): void {
-    const members = this.componentMembers(syncSpaceId, entityType, syncId, generation)
+    const members = this.componentMembers({ syncSpaceId, entityType, syncId, generation })
     // 与单行 upsert 同一顺序；真实操作见证必须覆盖同代的旧格式占位符。
     const witness = this.database.prepare(`
       SELECT t.version_token,t.source_operation_id FROM json_each(?) m
@@ -258,64 +237,60 @@ export class DesktopSyncAliasResolver {
 export class DesktopSyncLocalEvictionService {
   constructor(private readonly database: DatabaseSync) {}
 
-  markEvicted(syncSpaceId: string, entityType: SyncEntityType, entitySyncId: string, generation: number, resourceKind: string, now = Date.now()): void {
+  /** 仅标记本机当前代次的指定资源，不产生同步删除。 */
+  markEvicted(identity: ChangeIdentity, resourceKind: string, now = Date.now()): void {
+    const { syncSpaceId, entityType, syncId, generation } = identity
     if (!resourceKind.trim()) throw new Error('resourceKind must not be blank')
     this.database.prepare(`
       INSERT INTO sync_local_eviction(sync_space_id,entity_type,entity_sync_id,entity_generation,resource_kind,evicted_at)
       VALUES(?,?,?,?,?,?)
       ON CONFLICT(sync_space_id,entity_type,entity_sync_id,entity_generation,resource_kind)
       DO UPDATE SET evicted_at=excluded.evicted_at
-    `).run(syncSpaceId, entityType, entitySyncId, generation, resourceKind, now)
+    `).run(syncSpaceId, entityType, syncId, generation, resourceKind, now)
   }
 
-  clearEvicted(syncSpaceId: string, entityType: SyncEntityType, entitySyncId: string, generation: number, resourceKind: string): void {
+  /** 用户重新写入资源后解除该代次的驱逐标记。 */
+  clearEvicted({ syncSpaceId, entityType, syncId, generation }: ChangeIdentity, resourceKind: string): void {
     this.database.prepare(`
       DELETE FROM sync_local_eviction WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=? AND resource_kind=?
-    `).run(syncSpaceId, entityType, entitySyncId, generation, resourceKind)
+    `).run(syncSpaceId, entityType, syncId, generation, resourceKind)
   }
 
-  isEvicted(syncSpaceId: string, entityType: SyncEntityType, entitySyncId: string, generation: number, resourceKind: string): boolean {
+  /** 检查同代资源能否在本机自动回填。 */
+  isEvicted({ syncSpaceId, entityType, syncId, generation }: ChangeIdentity, resourceKind: string): boolean {
     return Boolean(this.database.prepare(`
       SELECT 1 AS present FROM sync_local_eviction WHERE sync_space_id=? AND entity_type=? AND entity_sync_id=? AND entity_generation=? AND resource_kind=? LIMIT 1
-    `).get(syncSpaceId, entityType, entitySyncId, generation, resourceKind))
+    `).get(syncSpaceId, entityType, syncId, generation, resourceKind))
   }
 }
 
 export class DesktopSyncAliasMutationCapture {
-  private readonly resolver: DesktopSyncAliasResolver
+  constructor(private readonly ports: Pick<MutationPorts, 'aliases' | 'runtime' | 'coordinator' | 'allocator'>) {}
 
-  constructor(
-    private readonly database: DatabaseSync,
-    private readonly runtime: SyncRuntimeRepository,
-    private readonly coordinator: DesktopSyncRuntimeCoordinator,
-    private readonly allocator: DesktopSyncOutboxAllocator,
-    onFeedDeleted: (localFeedId: string) => void = () => {}
-  ) {
-    this.resolver = new DesktopSyncAliasResolver(database, new SyncStateRepository(database), onFeedDeleted)
-  }
-
+  /** 别名边和对应的 CORE_META 操作必须在同一事务提交。 */
   capture(accountId: number, payload: SyncAliasEdgePayloadV1, now = Date.now()) {
-    const edgeSyncId = this.resolver.edgeSyncId(payload)
-    let context = this.coordinator.currentWritableContext(accountId, now)
+    const { aliases, runtime, coordinator, allocator } = this.ports
+    const edgeSyncId = aliases.edgeSyncId(payload)
+    const context = coordinator.currentWritableContext(accountId, now)
     if (!context) return null
 
-    const attempt = () => this.runtime.transaction(() => {
-      this.resolver.applyEdge(context!.syncSpaceId, payload, { now })
-      return this.allocator.allocate(context!, 'CORE_META', { now,
+    const attempt = (actor: SyncWritableActorContext) => runtime.transaction(() => {
+      aliases.applyEdge(actor.syncSpaceId, payload, { now })
+      return allocator.allocate(actor, 'CORE_META', { now,
         entityType: 'alias_edge',
         entitySyncId: edgeSyncId,
         entityGeneration: payload.leftGeneration,
         mutationType: 'UPSERT',
-        payloadJson: this.resolver.payloadJson(payload)
+        payloadJson: aliases.payloadJson(payload)
       })
     })
 
     try {
-      return attempt()
+      return attempt(context)
     } catch (error) {
+      // 仅当回滚见证不匹配时轮换作者；其他错误保持原事务失败。
       if (!(error instanceof SyncActorRollbackDetectedError)) throw error
-      context = this.coordinator.rotateActor(accountId, 'alias-edge-outbox-witness-mismatch', now)
-      return attempt()
+      return attempt(coordinator.rotateActor(accountId, 'alias-edge-outbox-witness-mismatch', now))
     }
   }
 }
@@ -329,11 +304,29 @@ function normalizedEndpoints(payload: SyncAliasEdgePayloadV1): [
   return left.syncId < right.syncId ? [left, right] : [right, left]
 }
 
-function getSet(map: Map<string, Set<string>>, key: string): Set<string> {
-  let result = map.get(key)
-  if (!result) {
-    result = new Set<string>()
-    map.set(key, result)
+/** 同代无向图按字典序选择尚未访问的起点，它就是所在组件的最小同步 ID。 */
+function* aliasComponents(edges: readonly AliasEdgeRow[]) {
+  const graph = new Map<string, Set<string>>()
+  // 两端都登记邻接表，沿反向边也能找到全部成员。
+  const neighbors = (id: string): Set<string> => {
+    const existing = graph.get(id)
+    if (existing) return existing
+    const adjacent = new Set<string>()
+    graph.set(id, adjacent)
+    return adjacent
   }
-  return result
+  for (const edge of edges) {
+    neighbors(edge.left_sync_id).add(edge.right_sync_id)
+    neighbors(edge.right_sync_id).add(edge.left_sync_id)
+  }
+  const pending = new Set([...graph.keys()].sort())
+  for (const representative of pending) {
+    // Set 按插入顺序遍历新增成员，兼作广度优先队列和去重集合。
+    const members = new Set([representative])
+    for (const current of members) {
+      pending.delete(current)
+      for (const next of [...graph.get(current)!].sort()) members.add(next)
+    }
+    yield { representative, members }
+  }
 }

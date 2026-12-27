@@ -7,6 +7,7 @@ import { DesktopDatabase } from '../database/database'
 import { LlmChatRepository } from '../llm/chat-repository'
 import { MemorySecretStore } from '../security/secret-store'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
+import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { DesktopLlmSyncMutationCapture } from './llm-sync-mutation-capture'
 import { DesktopSyncOutboxAllocator } from './sync-outbox-allocator'
@@ -24,7 +25,11 @@ function fixture() {
   const witness = new DesktopSyncRollbackWitnessStore(new MemorySecretStore(), 'test-profile')
   const coordinator = localRuntimeCoordinator(runtime, identity, witness)
   const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
-  return { database, runtime, identity, witness, coordinator, allocator }
+  const llmPorts = {
+    database: database.connection, runtime, identities: identity, coordinator, allocator,
+    blobs: new DesktopSyncBlobStateService(database.connection), state: new SyncStateRepository(database.connection)
+  }
+  return { database, runtime, identity, witness, coordinator, allocator, llmPorts }
 }
 
 /** 测试使用进程临时目录中的独立 Blob 库，只清理本次创建的目录。 */
@@ -129,11 +134,11 @@ describe('R10 SYNC-1 runtime foundation', () => {
   })
 
   it('captures only stable AI history and supports capture inside an existing chat transaction', () => {
-    const { database, runtime, coordinator, allocator, witness } = fixture()
+    const { database, runtime, coordinator, llmPorts, witness } = fixture()
     try {
       coordinator.prepareSpace(1, 'space-ai', 100)
       coordinator.beginGenesisCapture(1, 'genesis-ai', 101)
-      const capture = new DesktopLlmSyncMutationCapture(database.connection, runtime, coordinator, allocator)
+      const capture = new DesktopLlmSyncMutationCapture(llmPorts)
       const repository = new LlmChatRepository(database.connection, capture)
 
       const conversation = repository.createConversation({ id: 'conversation-ai', now: 110 })
@@ -160,12 +165,12 @@ describe('R10 SYNC-1 runtime foundation', () => {
   })
 
   it('captures regenerated branch deactivation, then publishes terminal answers across cancel and restart', () => {
-    const { database, runtime, coordinator, allocator, identity } = fixture()
+    const { database, runtime, coordinator, llmPorts, identity } = fixture()
     const blobs = blobFixture()
     try {
       coordinator.prepareSpace(1, 'space-ai-branches', 100)
       coordinator.beginGenesisCapture(1, 'genesis-ai-branches', 101)
-      const capture = new DesktopLlmSyncMutationCapture(database.connection, runtime, coordinator, allocator, blobs.store)
+      const capture = new DesktopLlmSyncMutationCapture({ ...llmPorts, localBlobStore: blobs.store })
       const repository = new LlmChatRepository(database.connection, capture, blobs.store)
       const conversation = repository.createConversation({ id: 'conversation-branches', now: 110 })
       const original = repository.appendMessage(conversation.id, {
@@ -209,14 +214,14 @@ describe('R10 SYNC-1 runtime foundation', () => {
   })
 
   it.each([true, false])('rolls back the full regenerated branch when deactivation fails (bound=%s)', (bound) => {
-    const { database, runtime, coordinator, allocator } = fixture()
+    const { database, runtime, coordinator, llmPorts } = fixture()
     try {
       const space = 'space-ai-rollback'
       if (bound) {
         coordinator.prepareSpace(1, space, 100)
         coordinator.beginGenesisCapture(1, 'genesis-ai-rollback', 101)
       }
-      const capture = new DesktopLlmSyncMutationCapture(database.connection, runtime, coordinator, allocator)
+      const capture = new DesktopLlmSyncMutationCapture(llmPorts)
       const repository = new LlmChatRepository(database.connection, capture)
       const conversation = repository.createConversation({ id: 'branch-rollback', now: 110 })
       const original = repository.appendMessage(conversation.id, { role: 'ASSISTANT', content: 'Original', now: 120 })
@@ -236,12 +241,12 @@ describe('R10 SYNC-1 runtime foundation', () => {
   })
 
   it.each([false, true])('advances only a re-created relation generation (legacy Outbox only=%s)', (legacy) => {
-    const { database, runtime, identity, coordinator, allocator } = fixture()
+    const { database, runtime, identity, coordinator, llmPorts } = fixture()
     const blobs = blobFixture()
     try {
       coordinator.prepareSpace(1, 'space-ai-relations', 100)
       coordinator.beginGenesisCapture(1, 'genesis-ai-relations', 101)
-      const capture = new DesktopLlmSyncMutationCapture(database.connection, runtime, coordinator, allocator, blobs.store)
+      const capture = new DesktopLlmSyncMutationCapture({ ...llmPorts, localBlobStore: blobs.store })
       const repository = new LlmChatRepository(database.connection, capture, blobs.store)
       const conversation = repository.createConversation({ id: 'conversation-relations', now: 110 })
       identity.insertMapping({

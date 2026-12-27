@@ -55,7 +55,9 @@ export class SnapshotLibrary {
   /** 没有实际别名的文章不需要再次读取组件，映射与投影使用相同的批次索引。 */
   members(type: string, id: string, generation: number) {
     if (type === 'article' && !this.aliased.has(id)) return new Set([id])
-    return this.deps.aliases.componentMembers(this.scope.syncSpaceId, type as Mapping['entityType'], id, generation)
+    return this.deps.aliases.componentMembers({
+      syncSpaceId: this.scope.syncSpaceId, entityType: type as Mapping['entityType'], syncId: id, generation
+    })
   }
 
   /** 单独处理分组、订阅及文章，避免把协议元数据当作本机业务行。 */
@@ -73,7 +75,7 @@ export class SnapshotLibrary {
     const { syncSpaceId: space, now } = this.scope
     const direct = type === 'article' ? this.articles.get(id) : this.deps.identities.findBySyncId(space, type, id)
     if (!direct && type === 'article' && !this.aliased.has(id)) return null
-    if (!direct) return this.deps.aliases.resolveMapping(space, type, id, generation)
+    if (!direct) return this.deps.aliases.resolveMapping({ syncSpaceId: space, entityType: type, syncId: id, generation })
     if (generation < direct.generation) {
       throw new SyncLocalRecoverySnapshotRequiredError(
         `LOCAL_RECOVERY_REQUIRED: Snapshot ${type} ${id} generation ${generation} is behind local generation ${direct.generation}`
@@ -172,7 +174,9 @@ export class SnapshotLibrary {
     const key = generation + ':' + feed
     const cached = this.parents.get(key)
     if (cached) return cached
-    const parent = this.deps.aliases.resolveMapping(this.scope.syncSpaceId, 'feed', feed, generation)
+    const parent = this.deps.aliases.resolveMapping({
+      syncSpaceId: this.scope.syncSpaceId, entityType: 'feed', syncId: feed, generation
+    })
     if (!parent) throw new SnapshotDependencyMissingError(`Missing feed dependency ${feed} for article ${id}`)
     const exists = this.deps.database.prepare('SELECT 1 FROM feeds WHERE id=? AND account_id=?')
       .get(parent.localId, this.scope.localAccountId)

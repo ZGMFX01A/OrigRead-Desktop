@@ -9,6 +9,7 @@ import { LibraryRepository } from '../database/library-repository'
 import { DesktopSyncLocalBlobStore } from '../sync/sync-local-blob-store'
 import { DesktopSyncBlobStateService } from '../sync/sync-blob-state'
 import { DesktopSyncLocalEvictionService } from '../sync/sync-alias-protocol'
+import type { ChangeIdentity } from '../sync/sync-local-mutation'
 import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from '../sync/sync-blob-payload'
 import { ContentExtractionService } from './content-extraction-service'
 import { DynamicArticleContentService } from './dynamic-article-content-service'
@@ -127,28 +128,12 @@ export class ArticleFullContentService {
     return this.success(request, html)
   }
 
+  /** 仅从未被本机驱逐的同代引用恢复已验签正文。 */
   private restoreSyncedFullContent(request: ContentRequest): FullContentFetchResult | null {
     if (!this.database || !this.localBlobStore) return null
     const articleId = request.article.id
-    const accountId = request.article.accountId!
-    const binding = this.database.prepare(
-      'SELECT sync_space_id FROM sync_local_space_binding WHERE local_account_id=? LIMIT 1'
-    ).get(accountId) as { sync_space_id: string } | undefined
-    if (!binding) return null
-    const mapping = this.database.prepare(`
-      SELECT sync_id,generation FROM sync_identity_mapping
-      WHERE sync_space_id=? AND entity_type='article' AND local_id=? LIMIT 1
-    `).get(binding.sync_space_id, articleId) as { sync_id: string; generation: number } | undefined
-    if (!mapping) return null
-
-    const localEviction = new DesktopSyncLocalEvictionService(this.database)
-    if (localEviction.isEvicted(
-      binding.sync_space_id,
-      'article',
-      mapping.sync_id,
-      Number(mapping.generation),
-      SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
-    )) return null
+    const identity = restorableArticle(this.database, request.article)
+    if (!identity) return null
 
     const reference = this.database.prepare(`
       SELECT hash FROM sync_blob_reference
@@ -157,9 +142,9 @@ export class ArticleFullContentService {
         AND reference_kind=?
       ORDER BY created_at DESC LIMIT 1
     `).get(
-      binding.sync_space_id,
-      mapping.sync_id,
-      Number(mapping.generation),
+      identity.syncSpaceId,
+      identity.syncId,
+      identity.generation,
       SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND
     ) as { hash: string } | undefined
     if (!reference) return null
@@ -194,6 +179,24 @@ export class ArticleFullContentService {
   private failure(reason: FullContentFailureReason): FullContentFetchResult {
     return { ok: false, content: null, failureReason: reason }
   }
+}
+
+/** 驱逐检查和正文查询复用同一账户绑定及映射代次。 */
+function restorableArticle(database: DatabaseSync, article: ArticleRecord): ChangeIdentity | null {
+  const binding = database.prepare(
+    'SELECT sync_space_id FROM sync_local_space_binding WHERE local_account_id=? LIMIT 1'
+  ).get(article.accountId!) as { sync_space_id: string } | undefined
+  if (!binding) return null
+  const mapping = database.prepare(`
+    SELECT sync_id,generation FROM sync_identity_mapping
+    WHERE sync_space_id=? AND entity_type='article' AND local_id=? LIMIT 1
+  `).get(binding.sync_space_id, article.id) as { sync_id: string; generation: number } | undefined
+  if (!mapping) return null
+  const identity: ChangeIdentity = {
+    syncSpaceId: binding.sync_space_id, entityType: 'article', syncId: mapping.sync_id, generation: Number(mapping.generation)
+  }
+  const localEviction = new DesktopSyncLocalEvictionService(database)
+  return localEviction.isEvicted(identity, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND) ? null : identity
 }
 
 export async function defaultArticlePageFetcher(url: string, signal?: AbortSignal, safeFetchOptions: SafeFetchOptions = {}): Promise<ArticlePagePayload> {

@@ -125,7 +125,8 @@ describe('DesktopSyncAliasResolver', () => {
     const { database, runtime, state, witness, coordinator } = fixture()
     try {
       const allocator = new DesktopSyncOutboxAllocator(runtime, witness)
-      const capture = new DesktopSyncAliasMutationCapture(database, runtime, coordinator, allocator)
+      const aliases = new DesktopSyncAliasResolver(database, state)
+      const capture = new DesktopSyncAliasMutationCapture({ aliases, runtime, coordinator, allocator })
       const payload = edge('a', 'b')
       const outbox = capture.capture(1, payload, 30)
       expect(outbox?.replicationLaneId).toBe('CORE_META')
@@ -134,8 +135,9 @@ describe('DesktopSyncAliasResolver', () => {
       expect(database.prepare('SELECT COUNT(*) AS count FROM sync_outbox').get()).toEqual({ count: 1 })
 
       const evictions = new DesktopSyncLocalEvictionService(database)
-      evictions.markEvicted('space-alias', 'article', 'article-a', 0, 'full_content', 40)
-      expect(evictions.isEvicted('space-alias', 'article', 'article-a', 0, 'full_content')).toBe(true)
+      const article = { syncSpaceId: 'space-alias', entityType: 'article', syncId: 'article-a', generation: 0 } as const
+      evictions.markEvicted(article, 'full_content', 40)
+      expect(evictions.isEvicted(article, 'full_content')).toBe(true)
       expect(database.prepare('SELECT COUNT(*) AS count FROM sync_outbox').get()).toEqual({ count: 1 })
       expect(database.prepare('SELECT COUNT(*) AS count FROM sync_entity_tombstone').get()).toEqual({ count: 0 })
       expect(state.getCoverage('space-alias').received).toEqual({})

@@ -158,7 +158,7 @@ export function projectFeedAliases(source: ProjectionSource, type: Type,
   const { database, state, aliases } = source
   const { space, id, generation, parent, pending } = ref
   if (generation == null) return null
-  const members = aliases.componentMembers(space, 'feed', id, generation)
+  const members = aliases.componentMembers({ syncSpaceId: space, entityType: 'feed', syncId: id, generation })
   if (members.size === 1) return null
   // 未物化的别名可参与裁决，但不能为其他账户、已删除或新代次的来源创建偏好。
   const rows = database.prepare(`SELECT m.local_id FROM json_each(?) member

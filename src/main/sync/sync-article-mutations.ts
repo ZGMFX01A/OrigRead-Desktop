@@ -107,16 +107,14 @@ export class DesktopArticleMutations {
     return this.ports.runtime.writeTransaction(() => {
       const changes = mutate()
       const mapping = changes ? this.boundArticle(accountId, articleId) : null
-      if (mapping) this.ports.localEviction.markEvicted(mapping.syncSpaceId, 'article', mapping.syncId,
-        mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
+      if (mapping) this.ports.localEviction.markEvicted(mapping, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
       return changes
     })
   }
 
   /** 只解除写入时固定的身份与代次。 */
   private clearEviction(mapping: Mapping): void {
-    this.ports.localEviction.clearEvicted(mapping.syncSpaceId, 'article', mapping.syncId,
-      mapping.generation, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
+    this.ports.localEviction.clearEvicted(mapping, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND)
   }
 }
 

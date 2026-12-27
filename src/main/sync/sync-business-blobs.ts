@@ -9,6 +9,7 @@ import { syncPayloadBlobRefs, SYNC_ARTICLE_FULL_CONTENT_FIELD as CONTENT,
   SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND as BODY } from './sync-blob-payload'
 import type { DesktopSyncBlobStateService, SyncBlobReferenceRecord as Owner } from './sync-blob-state'
 import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
+import type { ChangeIdentity } from './sync-local-mutation'
 import type { BusinessIdentity, Target } from './sync-business-identity'
 import type { Changes } from './sync-business-payload'
 import type { BusinessHistory } from './sync-business-history'
@@ -51,10 +52,9 @@ export class BusinessBlobs {
 
   /** 补件要求现有同代映射；首次接收可能在创建业务行之前。 */
   shouldRefillReferencedBlob(space: string, owner: Owner): boolean {
-    const { ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind } = owner
+    const { ownerEntityType, referenceKind } = owner
     if (ownerEntityType !== 'article' || referenceKind !== BODY) return this.canApplyWithoutBlob(ownerEntityType, referenceKind)
-    return this.shouldFetchBlob(space, owner) &&
-      this.identity.aliases.resolveMapping(space, 'article', ownerEntitySyncId, ownerEntityGeneration) != null
+    return this.shouldFetchBlob(space, owner) && this.identity.aliases.resolveMapping(articleIdentity(space, owner)) != null
   }
 
   /** 传输过程中持有者可能已变化。过期引用只留已验证字节，不回写现有业务行。 */
@@ -76,10 +76,11 @@ export class BusinessBlobs {
   /** 文件已验证，但仍要在写入前重新检查业务归属。 */
   private refill(space: string, owner: Owner, hash: string): void {
     if (!this.currentBody(space, owner)) return
-    const { ownerEntitySyncId: id, ownerEntityGeneration: generation } = owner
-    const mapping = this.identity.aliases.resolveMapping(space, 'article', id, generation)
+    const identity = articleIdentity(space, owner)
+    const mapping = this.identity.aliases.resolveMapping(identity)
     if (!mapping) throw new SyncApplyDeferredError('Missing Article mapping for Blob refill')
-    this.materializeSnapshot({ space, id, generation, account: this.identity.account(space), localId: mapping.localId, hash })
+    this.materializeSnapshot({ space, id: identity.syncId, generation: identity.generation,
+      account: this.identity.account(space), localId: mapping.localId, hash })
   }
 
   /** 保留每次到达的清单。当前操作遮蔽旧胜者后，早先的并发败者也可能成为新胜者。 */
@@ -107,9 +108,10 @@ export class BusinessBlobs {
   /** 本机对实际文章或其引用身份的驱逐均有效，不能经另一个别名绕开。 */
   private evicted(space: string, id: string, generation: number): boolean {
     const { eviction } = this.storage
-    if (eviction.isEvicted(space, 'article', id, generation, BODY)) return true
-    const mapping = this.identity.aliases.resolveMapping(space, 'article', id, generation)
-    return !!mapping && mapping.syncId !== id && eviction.isEvicted(space, 'article', mapping.syncId, generation, BODY)
+    const identity: ChangeIdentity = { syncSpaceId: space, entityType: 'article', syncId: id, generation }
+    if (eviction.isEvicted(identity, BODY)) return true
+    const mapping = this.identity.aliases.resolveMapping(identity)
+    return !!mapping && mapping.syncId !== id && eviction.isEvicted(mapping, BODY)
   }
 
   /** 老库中并发败者可能只剩原日志，按真实来源取回同字段、同哈希的清单。 */
@@ -189,7 +191,7 @@ export class BusinessBlobs {
       const update = this.db.prepare('UPDATE articles SET full_content_html=?,updated_at=? WHERE id=? AND account_id=?')
       for (const owner of this.storage.blobs.articleOwners(space, manifest.hash)) {
         if (!this.currentBody(space, owner)) continue
-        const mapping = this.identity.aliases.resolveMapping(space, 'article', owner.ownerEntitySyncId, owner.ownerEntityGeneration)
+        const mapping = this.identity.aliases.resolveMapping(articleIdentity(space, owner))
         if (!mapping) throw new SyncApplyDeferredError('Missing Article mapping for Blob refill')
         const article = current.get(mapping.localId, account)
         if (!article) throw new SyncApplyDeferredError('Missing current Article for Blob refill')
@@ -201,4 +203,9 @@ export class BusinessBlobs {
       }
     })
   }
+}
+
+/** 正文引用指向原始签名身份，不能提前改成当前物理行的别名。 */
+function articleIdentity(syncSpaceId: string, owner: Owner): ChangeIdentity {
+  return { syncSpaceId, entityType: 'article', syncId: owner.ownerEntitySyncId, generation: owner.ownerEntityGeneration }
 }

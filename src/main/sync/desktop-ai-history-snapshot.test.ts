@@ -56,8 +56,10 @@ function device() {
     signingKeys: keys, signer, operationBuilder: new DesktopOperationBuilder(runtime), localBlobStore: blobs,
     rssHubSettings: new RssHubSettingsRepository(database), pagedGenesis: { store } })
   const installer = snapshotInstallRuntime({ database, userData, blobRoot })
-  const capture = new DesktopLlmSyncMutationCapture(database, runtime, coordinator,
-    new DesktopSyncOutboxAllocator(runtime, witness), blobs)
+  const capture = new DesktopLlmSyncMutationCapture({
+    database, runtime, coordinator, identities, state, allocator: new DesktopSyncOutboxAllocator(runtime, witness),
+    blobs: new DesktopSyncBlobStateService(database), localBlobStore: blobs
+  })
   const repository = new LlmChatRepository(database, capture, blobs)
   return { database, runtime, identities, state, coordinator, blobs, store, keys, genesis, installer, repository }
 }

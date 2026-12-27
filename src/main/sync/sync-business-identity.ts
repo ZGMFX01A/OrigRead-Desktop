@@ -29,7 +29,9 @@ export class BusinessIdentity {
     if (!isSyncEntityType(entityType)) throw new Error('REBASE_UNSAFE: unsupported rollback projection')
     const direct = this.identities.findBySyncId(syncSpaceId, entityType, entitySyncId)
     const shared = ['article', 'feed', 'group'].includes(entityType)
-    const mapping = !direct && shared ? this.aliases.resolveMapping(syncSpaceId, entityType, entitySyncId, entityGeneration) : direct
+    const mapping = !direct && shared ? this.aliases.resolveMapping({
+      syncSpaceId, entityType, syncId: entitySyncId, generation: entityGeneration
+    }) : direct
     if (mapping?.generation !== entityGeneration) throw new Error('REBASE_UNSAFE: rollback generation mismatch')
     return { account: this.account(syncSpaceId, true), localId: mapping.localId }
   }
@@ -54,8 +56,9 @@ export class BusinessIdentity {
     if (direct && direct.generation > op.entityGeneration) return null
     if (direct?.generation === op.entityGeneration) return { account, mapping: direct }
     // 新增实体通常没有别名，不应再用相同键重复查询已经确认缺失的直接映射。
-    const members = this.aliases.componentMembers(op.syncSpaceId, type, op.entitySyncId, op.entityGeneration)
-    const sibling = members.size > 1 ? this.aliases.resolveMapping(op.syncSpaceId, type, op.entitySyncId, op.entityGeneration) : null
+    const identity = { syncSpaceId: op.syncSpaceId, entityType: type, syncId: op.entitySyncId, generation: op.entityGeneration }
+    const members = this.aliases.componentMembers(identity)
+    const sibling = members.size > 1 ? this.aliases.resolveMapping(identity) : null
     if (sibling || !direct) return { account, mapping: sibling }
     if (op.operationType !== 'UPSERT') throw new SyncApplyDeferredError('Waiting for ' + type + ' generation ' + op.entityGeneration)
     // 删除不移除映射。复活沿用原本地键与候选键，不能重新分配主键或借用旧代次的寄存器。
@@ -100,7 +103,7 @@ export class BusinessIdentity {
   private feedMapping(space: string, ref: Parent) {
     const direct = this.identities.findBySyncId(space, 'feed', ref.id)
     if (ref.generation == null || direct?.generation === ref.generation) return direct
-    return this.aliases.resolveMapping(space, 'feed', ref.id, ref.generation) ?? direct
+    return this.aliases.resolveMapping({ syncSpaceId: space, entityType: 'feed', syncId: ref.id, generation: ref.generation }) ?? direct
   }
 
   /** 一次读取同时证明父行存在及归属，避免再按账户反查一次。 */
@@ -120,7 +123,9 @@ export function groupParent(deps: { database: DatabaseSync; identities: Pick<Ide
   const { id, generation } = ref
   const direct = deps.identities.findBySyncId(space, 'group', id)
   const exact = generation != null && (!direct || direct.generation < generation)
-  const mapping = exact ? deps.aliases.resolveMapping(space, 'group', id, generation) ?? direct : direct
+  const mapping = exact
+    ? deps.aliases.resolveMapping({ syncSpaceId: space, entityType: 'group', syncId: id, generation }) ?? direct
+    : direct
   const deleted = deps.database.prepare(`SELECT 1 FROM sync_entity_tombstone
     WHERE sync_space_id=? AND entity_type='group' AND entity_sync_id IN (?,?) AND generation>=? LIMIT 1`)
     .get(space, id, mapping?.syncId ?? id, generation ?? 0)
