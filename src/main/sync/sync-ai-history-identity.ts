@@ -116,10 +116,11 @@ export function bindHistoryRow(stores: HistoryDatabase, operation: HistoryWrite,
   function required(entityType: SyncEntityType, syncId: string | null): string {
     if (!syncId) throw new SyncApplyDeferredError('Missing ' + entityType + ' Sync ID dependency')
     const localId = optional(entityType, syncId)
-    if (!localId) throw new SyncApplyDeferredError('Missing ' + entityType + ' mapping ' + syncId)
+    const parent = { entityType, entitySyncId: syncId }
+    if (!localId) throw new SyncApplyDeferredError('Missing ' + entityType + ' mapping ' + syncId, parent)
     const table = HISTORY_TABLES.get(entityType)
     if (table && !database.prepare(`SELECT 1 FROM ${table} WHERE id=? LIMIT 1`).get(localId)) {
-      throw new SyncApplyDeferredError('Missing ' + entityType + ' entity ' + syncId)
+      throw new SyncApplyDeferredError('Missing ' + entityType + ' entity ' + syncId, parent)
     }
     return localId
   }

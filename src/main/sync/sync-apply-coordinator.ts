@@ -30,6 +30,18 @@ interface PendingResult {
   bodies: Map<string, SyncBlobUploadReservation>
 }
 
+/** 原子段按原作者顺序返回；正文缺件与一般延期沿用原来的业务统计。 */
+function collectProjection(batch: PendingResult, id: string, result: ReturnType<typeof projectPending>): void {
+  if (Array.isArray(result)) {
+    for (const applied of result) batch.appliedOperationIds.push(applied)
+    return
+  }
+  if (result === 'APPLIED') batch.appliedOperationIds.push(id)
+  if (result === 'FAILED') batch.failedOperationIds.push(id)
+  if (typeof result === 'object') batch.bodies.set(id, result)
+  if (result === 'DEFERRED' || typeof result === 'object') batch.deferredOperationIds.push(id)
+}
+
 export interface SyncIngestReport extends Pick<SyncOperationBatchResult, 'acceptedOperationIds' | 'duplicateOperationIds' | 'rejected'> {
   diagnostics: SyncDiagnostic[]
 }
@@ -65,25 +77,19 @@ export class SyncApplyCoordinator {
     return report
   }
 
-  /** 以成功物化数计入预算；整页延期时仍继续扫描下一页的依赖生产者。 */
+  /** 以成功物化数计入预算；旧版反序段跨页时，必须完整返回同一事务的全部真实回执。 */
   applyPending(space: string, options: PendingOptions = {}): PendingResult {
     const { limit = DEFAULT_APPLY_LIMIT, now = Date.now(), policyByLane = {} } = options
     resumeRejectedEffects(this.context, space, now)
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('Apply limit must be positive')
     const pausedLanes = Object.keys(policyByLane).filter(lane => policyByLane[lane] !== 'ENABLED')
-    const appliedOperationIds: string[] = []
-    const deferredOperationIds: string[] = []
-    const failedOperationIds: string[] = []
-    const bodies = new Map<string, SyncBlobUploadReservation>()
+    const batch: PendingResult = { appliedOperationIds: [], deferredOperationIds: [], failedOperationIds: [], bodies: new Map() }
     for (const inbox of this.pending(space, limit, pausedLanes)) {
       const result = projectPending(this.context, inbox, now)
-      if (result === 'APPLIED') appliedOperationIds.push(inbox.operationId)
-      if (result === 'FAILED') failedOperationIds.push(inbox.operationId)
-      if (typeof result === 'object') bodies.set(inbox.operationId, result)
-      if (result === 'DEFERRED' || typeof result === 'object') deferredOperationIds.push(inbox.operationId)
-      if (appliedOperationIds.length >= limit) break
+      collectProjection(batch, inbox.operationId, result)
+      if (batch.appliedOperationIds.length >= limit) break
     }
-    return { appliedOperationIds, deferredOperationIds, failedOperationIds, bodies }
+    return batch
   }
 
   /** 已完成行会离开队列，使用上一页最后一条 Dot 作游标而非行偏移量。 */

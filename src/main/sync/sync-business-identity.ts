@@ -86,13 +86,14 @@ export class BusinessIdentity {
     if (parent.deleted) return null
     const { mapping } = parent
     const waiting = 'Waiting for ' + type + ' ' + id
-    if (!mapping) throw new SyncApplyDeferredError(waiting)
     const expected = generation ?? 0
-    if (mapping.generation < expected) throw new SyncApplyDeferredError(waiting + ' generation ' + expected)
+    const missing = { entityType: type, entitySyncId: id, generation: expected }
+    if (!mapping) throw new SyncApplyDeferredError(waiting, missing)
+    if (mapping.generation < expected) throw new SyncApplyDeferredError(waiting + ' generation ' + expected, missing)
     if (mapping.generation > expected) return null
     if (this.hasParent(scope, type, mapping)) return mapping
     if (this.deleted({ syncSpaceId: space, entityType: type, entitySyncId: id, entityGeneration: expected })) return null
-    throw new SyncApplyDeferredError(waiting)
+    throw new SyncApplyDeferredError(waiting, missing)
   }
 
   /** 缺失显式父代次时不得跨代套用当前别名；同代直连命中时无需再查组件。 */

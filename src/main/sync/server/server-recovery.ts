@@ -8,7 +8,7 @@ import { ServerAuthLedger } from './server-auth-ledger'
 import { canonicalAuthObjectContent } from '../sync-auth-wire'
 import { SyncServerStore } from './sync-server-store'
 import { assertSnapshotIntegrity } from '../sync-snapshot-wire'
-import { syncPayloadBlobRefs } from '../sync-blob-payload'
+import { operationBlobRefs } from '../sync-history-attachments'
 import { sha256Hex } from '../sync-operation-canonicalizer'
 import type { SyncBlobManifest, SyncSnapshotBundleWire } from '../../../shared/sync-protocol'
 
@@ -50,7 +50,7 @@ function requireReferences(db: DatabaseSync, files: Set<string>): void {
   const operations = db.prepare("SELECT sync_space_id,operation_json FROM sync_server_operations WHERE state='ACCEPTED'")
   for (const row of operations.iterate()) {
     const operation = JSON.parse(String(row.operation_json))
-    for (const ref of syncPayloadBlobRefs(operation.payloadJson)) check(String(row.sync_space_id), ref.manifest)
+    for (const ref of operationBlobRefs(operation)) check(String(row.sync_space_id), ref.manifest)
   }
   for (const row of db.prepare('SELECT snapshot_json FROM sync_server_snapshots').iterate()) {
     const snapshot = JSON.parse(String(row.snapshot_json)) as SyncSnapshotBundleWire

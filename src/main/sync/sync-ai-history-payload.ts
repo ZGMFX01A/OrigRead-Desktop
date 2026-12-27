@@ -3,7 +3,8 @@ import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncFieldVersionRecord, SyncStateRepository } from './sync-state-repository'
 import type { DesktopSyncBlobStateService } from './sync-blob-state'
 import type { HistoryDatabase, HistoryWrite } from './sync-ai-history-identity'
-import { isHistoryBody, validateHistoryAttachments, type SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { isHistoryBody, type SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { operationBlobRefs, validateHistoryAttachments } from './sync-history-attachments'
 import { SyncApplyDeferredError } from './sync-apply-coordinator'
 import { syncPayloadBlobRefs } from './sync-blob-payload'
 import { operationId } from './sync-operation-canonicalizer'
@@ -39,6 +40,8 @@ function mergeInputsForEntity({ runtime, identities }: HistoryStores, operation:
 /** 只裁决同代同实体的已应用历史。小字段只投影其胜者，完整记录须恢复其他字段的历史胜者。 */
 export function mergeHistoryPayload(stores: HistoryStores, bodies: SyncSnapshotBodies, operation: SyncOperationRecord): HistoryPayload {
   const { syncSpaceId, entityType, entitySyncId, entityGeneration } = operation
+  // 旧待办可在传输前由预检直接投影，不能因本机已持有原件就绕过双层引用校验。
+  if (operation.operationType === 'UPSERT') operationBlobRefs(operation)
   const { fields } = stores.state
   const stored = fields.iterateForEntity({ syncSpaceId, entityType, entitySyncId, generation: entityGeneration })
   const { winners, pending } = mergePayloadVersions(mergeInputsForEntity(stores, operation), stored)

@@ -46,28 +46,38 @@ export class SessionInbox {
 
   /** 按主键翻页，避免前一页依赖未满足时遗漏后续记录。 */
   hasMissingGenesis(policy: SyncPolicyByLane): boolean {
-    const { space, limits } = this.round
     const paused = Object.keys(policy).filter(lane => !laneIsEnabled(policy, lane))
-    let after: SyncInboxRecord | undefined
     let known: Record<string, string[]> | undefined
-    for (;;) {
-      const rows = this.deps.state.listPendingInbox(space, { limit: limits.maxOperations, pausedLanes: paused, after })
+    for (const rows of this.pages(paused)) {
       for (const row of rows) {
         const { observed } = pendingGenesis(row)
         if (!Object.keys(observed).length) continue
-        known ??= this.deps.snapshots.observedGenesisBaselinesByLane(space)
+        known ??= this.deps.snapshots.observedGenesisBaselinesByLane(this.round.space)
         if (missing(observed, known, policy)) return true
       }
-      if (rows.length < limits.maxOperations) return false
+    }
+    return false
+  }
+
+  /** 断线前已 ACK 的后续页不会再次拉取；按实际 Dot 续读，不能用前一页已应用数判断结束。 */
+  private *pages(pausedLanes: string[]): Generator<SyncInboxRecord[]> {
+    const { space, limits } = this.round
+    let after: SyncInboxRecord | undefined
+    for (;;) {
+      const rows = this.deps.state.listPendingInbox(space, { limit: limits.maxOperations, pausedLanes, after })
+      if (!rows.length) return
+      yield rows
+      if (rows.length < limits.maxOperations) return
       after = rows.at(-1)
     }
   }
 
-  /** 按当前批量为遗留待处理日志预取必需附件。 */
-  pending(paused: string[]): SyncOperationEnvelope[] {
-    return this.deps.state.listPendingInbox(this.round.space, { limit: this.round.limits.maxOperations, pausedLanes: paused })
-      .filter(row => row.replicationLaneId !== 'ARTICLE_STATE' || !row.lastError?.startsWith('BLOB_MISSING:'))
-      .map(row => pendingGenesis(row).operation)
+  /** 文章胜者缺件由投影器点查；Chat 依赖段中的必需正文可能位于另一页。 */
+  *pending(paused: string[]): Generator<SyncOperationEnvelope[]> {
+    for (const rows of this.pages(paused)) {
+      yield rows.filter(row => row.replicationLaneId !== 'ARTICLE_STATE' || !row.lastError?.startsWith('BLOB_MISSING:'))
+        .map(row => pendingGenesis(row).operation)
+    }
   }
 
   /** 旧收件箱和刚持久化的页必须经过同一依赖判断，Received 不能直接推进 Applied。 */

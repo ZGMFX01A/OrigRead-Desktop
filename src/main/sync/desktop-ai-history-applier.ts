@@ -4,6 +4,7 @@ import type { SyncSnapshotBodies } from './sync-snapshot-bodies'
 import type { PagedSource } from './sync-snapshot-install-model'
 import type { LegacyEntity } from './sync-legacy-alias-fields'
 import { SyncApplyDeferredError } from './sync-apply-coordinator'
+import { isLegacyJoinRelation } from './sync-legacy-join'
 import { bindHistoryRow, isObsoleteGeneration, type HistoryRow, type HistoryWrite } from './sync-ai-history-identity'
 import { attachHistoryBodies, mergeHistoryPayload, type HistoryPayload, type HistoryStores } from './sync-ai-history-payload'
 import { deleteHistoryOperation, materializeHistoryDeletion, type HistoryTombstone } from './sync-ai-history-deletion'
@@ -71,6 +72,10 @@ export class DesktopAiHistoryApplier {
     if (operation.operationType === 'GLOBAL_DELETE') return deleteHistoryOperation(this.stores, operation)
     if (isObsoleteGeneration(this.stores.database, operation)) return
     const payload = mergeHistoryPayload(this.stores, this.bodies, operation)
-    projection.write(bindHistoryRow(this.stores, operation), payload)
+    // 旧入组把关系整行装在 UPSERT.fields；只还原业务写端语义，候选和签名原件仍是 UPSERT。
+    const { syncSpaceId, entityType, entitySyncId, entityGeneration, replicationLaneId } = operation
+    const owner: HistoryWrite = projection.snapshotType === 'RELATION_SET' && isLegacyJoinRelation(operation)
+      ? { syncSpaceId, entityType, entitySyncId, entityGeneration, replicationLaneId, operationType: 'RELATION_SET' } : operation
+    projection.write(bindHistoryRow(this.stores, owner), payload)
   }
 }

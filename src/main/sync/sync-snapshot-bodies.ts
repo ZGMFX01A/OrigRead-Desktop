@@ -9,12 +9,11 @@ import type { SyncPagedSnapshotManifest } from '../../shared/sync-paged-snapshot
 import type { SyncPagedSnapshotStore } from './sync-paged-snapshot-store'
 import { withSnapshotWriteOwner } from './sync-snapshot-access'
 import { SNAPSHOT_PAGE_BYTES } from '../../shared/sync-paged-snapshot'
+import { ATTACHMENTS, type Column } from './sync-history-attachments'
 
 interface Body { rowid: number; owner_entity_type: string; owner_entity_sync_id: string; owner_entity_generation: number;
   reference_kind: string; hash: string; total_bytes: number; local_id: string; generation: number }
 interface BodyWork { space: string; bundle: string; body: Body }
-interface Column { table: string; column: string }
-interface Attachment { type: string; field: string; late?: Column }
 interface Arrival { space: string; type: string; id: string; generation: number; kind: string; hash: string }
 
 /** 完成以当前 winner 对应的真实正文为依据，文件先到与旧 receipt 都走同一验收。 */
@@ -174,20 +173,6 @@ export class SyncSnapshotBodies {
   }
 }
 
-/** 与两端发送端一致的实体、引用种类和字段；只有标注 late 的正文可在元数据之后写入。 */
-const ATTACHMENTS = new Map<string, Attachment>([
-  ['tool_result', { type: 'tool_call', field: 'resultContent' }],
-  ['conversation_article_original', { type: 'conversation_article', field: 'originalContent' }],
-  ['context_snapshot', { type: 'context_ref', field: 'contentSnapshot',
-    late: { table: 'llm_context_refs', column: 'content_snapshot' } }],
-  ['context_prompt_snapshot', { type: 'context_ref', field: 'promptContentSnapshot',
-    late: { table: 'llm_context_refs', column: 'prompt_content_snapshot' } }],
-  ['evidence_text', { type: 'evidence_block', field: 'textSnapshot',
-    late: { table: 'llm_evidence_blocks', column: 'text_snapshot' } }],
-  ['citation_quote', { type: 'citation_ref', field: 'quoteSnapshot',
-    late: { table: 'llm_citation_refs', column: 'quote_snapshot' } }]
-])
-
 /** 正文义务只扫描允许异步回填的引用，不包含需先取回的工具结果和文章原文。 */
 const LATE_KINDS = [...ATTACHMENTS].filter(([, entry]) => entry.late).map(([kind]) => kind)
 
@@ -195,16 +180,6 @@ const LATE_KINDS = [...ATTACHMENTS].filter(([, entry]) => entry.late).map(([kind
 export function isHistoryBody(type: string, kind: string): boolean {
   const entry = ATTACHMENTS.get(kind)
   return entry?.type === type && entry.late != null
-}
-
-/** 一次核对全部引用后才能登记清单；不能让远端 field 把提示正文写入原文列。 */
-export function validateHistoryAttachments(type: string, refs: readonly SyncPayloadBlobRef[]): void {
-  for (const ref of refs) {
-    const expected = ATTACHMENTS.get(ref.referenceKind)
-    if (!expected || expected.type !== type || expected.field !== ref.field) {
-      throw new Error(`AI_HISTORY_BLOB_FIELD_MISMATCH: ${type}/${ref.referenceKind}/${ref.field}`)
-    }
-  }
 }
 
 /** 当前拥有者引用每批只保留轻量元数据。 */

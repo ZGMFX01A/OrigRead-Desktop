@@ -8,10 +8,15 @@ import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { SyncRuntimeRepository } from './sync-runtime-repository'
 import { SyncStateRepository } from './sync-state-repository'
 import { DesktopSyncDeviceSigningKeyStore } from './sync-device-signing-key-store'
-import { operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
+import { canonicalJsonValue, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 import { operationRecordFromWire } from './sync-operation-wire'
 import { makeAuth } from './server/server-auth-fixture'
 import { DesktopAuthLedgerService } from './sync-auth-ledger'
+import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
+import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
+import { SyncIdentityRepository } from './sync-identity-repository'
+import { SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { DesktopSyncBlobStateService } from './sync-blob-state'
 
 /** 验签、撤销和重放共用真实的根授权与成员证明；仅有配对身份的用例跳过入账。 */
 function fixture(withLedger = true) {
@@ -59,6 +64,165 @@ function fixture(withLedger = true) {
   const options = { resolvePeerKey: state.findPeer.bind(state) }
   return { db, runtime, state, coordinator, applied, operation, options, ledger, keys, owner }
 }
+
+/** 旧 Android 入组将整行包在 fields 内，因果向量观察上一条 Dot，但未声明显式依赖。 */
+function legacyJoin(lane: 'LIBRARY' | 'AI_HISTORY') {
+  const f = fixture()
+  const { db, state, runtime } = f
+  const identities = new SyncIdentityRepository(db)
+  const ai = new DesktopAiHistoryApplier({
+    database: db, state, runtime, identities, blobs: new DesktopSyncBlobStateService(db)
+  }, new SyncSnapshotBodies(db, undefined))
+  const receiver = new SyncApplyCoordinator(runtime, state, new DesktopSyncBusinessApplier(db, state, { ai }))
+  runtime.upsertBinding({ localAccountId: 1, syncSpaceId: 'space', lifecycleState: 'ACTIVE',
+    genesisSessionId: null, createdAt: 1, updatedAt: 1 })
+  // 保留首条之前的空观察以及后续操作的原始作者前缀。
+  const sign = (sequence: number, entity: { type: string; id: string; fields: Record<string, unknown> }, dependencies = '[]') =>
+    f.operation({
+      replicationLaneId: lane, sequence, logicalClock: sequence, operationType: 'UPSERT',
+      entityType: entity.type, entitySyncId: entity.id, payloadJson: canonicalJsonValue({ fields: entity.fields }),
+      dependencyDotsJson: dependencies, causalContextJson: canonicalJsonValue({ schemaVersion: 1, lanes: sequence === 1 ? [] :
+        [{ replicationLaneId: lane, actors: [{ actorIncarnationId: 'actor', prefix: sequence - 1 }] }] })
+    })
+  // fixture 已有根和两份成员授权，随后才签发 OWNER 的真实稳定证明。
+  const stabilize = (through: number) => f.ledger.append('space', [makeAuth(f.keys, {
+    ...f.owner, objectType: 'AUTH_STABILITY_CHECKPOINT', authSequence: f.runtime.listAuthObjects('space').length,
+    payload: { acceptedPrefixByActorLane: { [lane]: { actor: through } } }
+  })])
+  return { ...f, receiver, identities, sign, stabilize }
+}
+
+describe('旧入组日志', () => {
+  it('单个父组跨越默认投影页时仍一次提交完整连续段', () => {
+    const f = legacyJoin('LIBRARY')
+    try {
+      // 超过默认一页，确保不靠增大收件或投影批量处理反序。
+      const feedCount = 120
+      const feeds = Array.from({ length: feedCount }, (_, i) => f.sign(i + 1, {
+        type: 'feed', id: 'feed-' + i, fields: { groupSyncId: 'g', sourceType: 'rss', url: 'https://example.org/feed/' + i }
+      }))
+      const group = f.sign(feeds.length + 1, { type: 'group', id: 'g', fields: { name: '批量' } })
+      const rows = [...feeds, group]
+      const ids = rows.map(op => op.operationId)
+      expect(f.receiver.ingest(rows, f.options).acceptedOperationIds).toEqual(ids)
+      f.stabilize(group.sequence)
+      expect(f.receiver.applyPending('space').appliedOperationIds).toEqual(ids)
+      const mapping = f.identities.findBySyncId('space', 'group', 'g')!
+      expect(f.db.prepare('SELECT COUNT(*) AS n FROM feeds WHERE group_id=?').get(mapping.localId)).toEqual({ n: feedCount })
+      expect(f.state.getCoverage('space').applied.LIBRARY?.actor).toBe(rows.length)
+    } finally { f.db.close() }
+  })
+
+  it('缺少指定父代次时不能使用下一代同名分组', () => {
+    const f = legacyJoin('LIBRARY')
+    try {
+      const feed = f.sign(1, { type: 'feed', id: 'f', fields: { groupSyncId: 'g', groupGeneration: 0, sourceType: 'rss' } })
+      const group = f.operation({ replicationLaneId: 'LIBRARY', sequence: 2, operationType: 'UPSERT', entityType: 'group',
+        entitySyncId: 'g', entityGeneration: 1, payloadJson: '{"fields":{"name":"g"}}' })
+      expect(f.receiver.ingest([feed, group], f.options).acceptedOperationIds).toEqual([feed.operationId, group.operationId])
+      f.stabilize(group.sequence)
+      expect(f.receiver.applyPending('space').deferredOperationIds).toEqual([feed.operationId, group.operationId])
+      expect(f.identities.findBySyncId('space', 'group', 'g')).toBeNull()
+      expect(f.state.processedPrefix('space', 'LIBRARY', 'actor')).toBe(0)
+    } finally { f.db.close() }
+  })
+
+  it('跨页补齐两条反序订阅，缺口和未稳定父组均不能提前提交', () => {
+    const f = legacyJoin('LIBRARY')
+    try {
+      const first = f.sign(1, { type: 'feed', id: 'a',
+        fields: { name: 'a', groupSyncId: 'y', sourceType: 'rss', url: 'https://example.org/a' } })
+      const second = f.sign(2, { type: 'feed', id: 'b',
+        fields: { name: 'b', groupSyncId: 'x', sourceType: 'rss', url: 'https://example.org/b' } })
+      const x = f.sign(3, { type: 'group', id: 'x', fields: { name: 'x' } })
+      const y = f.sign(4, { type: 'group', id: 'y', fields: { name: 'y' } })
+      const rows = [first, second, x, y]
+      const ids = rows.map(op => op.operationId)
+      expect(f.receiver.ingest([first, x, y], f.options).acceptedOperationIds).toEqual([ids[0], ids[2], ids[3]])
+      f.stabilize(first.sequence)
+      expect(f.receiver.applyPending('space').appliedOperationIds).toEqual([])
+      expect(f.state.findInbox(first.operationId)?.lastError).toBe('Waiting for group y')
+      expect(f.receiver.ingest([second], f.options).acceptedOperationIds).toEqual([second.operationId])
+      expect(f.receiver.applyPending('space').appliedOperationIds).toEqual([])
+      expect(f.state.processedPrefix('space', 'LIBRARY', 'actor')).toBe(0)
+      expect(f.identities.findBySyncId('space', 'group', 'x')).toBeNull()
+      f.stabilize(y.sequence)
+      const projected = f.receiver.applyPending('space', { limit: 1 })
+      expect(projected, f.state.findInbox(first.operationId)?.lastError ?? '').toMatchObject({
+        appliedOperationIds: ids, deferredOperationIds: [], failedOperationIds: []
+      })
+      expect(f.db.prepare(`SELECT f.name,g.name AS parent FROM feeds f JOIN groups g ON g.id=f.group_id
+        WHERE f.url IN (?,?) ORDER BY f.name`).all('https://example.org/a', 'https://example.org/b'))
+        .toEqual([{ name: 'a', parent: 'y' }, { name: 'b', parent: 'x' }])
+      expect(f.state.getCoverage('space').applied.LIBRARY?.actor).toBe(rows.length)
+      for (const op of rows) expect(f.runtime.findOperation(op.operationId)?.authorSignature).toBe(op.authorSignature)
+      expect(f.receiver.ingest(rows, f.options).duplicateOperationIds).toEqual(ids)
+      expect(f.receiver.applyPending('space').appliedOperationIds).toEqual([])
+    } finally { f.db.close() }
+  })
+
+  it('第二条订阅违反真实 URL 唯一约束时回滚整段及前缀', () => {
+    const f = legacyJoin('LIBRARY')
+    try {
+      const fields = { groupSyncId: 'g', sourceType: 'rss', url: 'https://example.org/same' }
+      const first = f.sign(1, { type: 'feed', id: 'a', fields })
+      const second = f.sign(2, { type: 'feed', id: 'b', fields })
+      const group = f.sign(3, { type: 'group', id: 'g', fields: { name: 'g' } })
+      const rows = [first, second, group]
+      expect(f.receiver.ingest(rows, f.options).acceptedOperationIds).toEqual(rows.map(row => row.operationId))
+      f.stabilize(group.sequence)
+      expect(f.receiver.applyPending('space').failedOperationIds).toEqual([first.operationId])
+      expect(f.state.findInbox(first.operationId)?.lastError).toContain('UNIQUE constraint failed')
+      expect(f.identities.findBySyncId('space', 'group', 'g')).toBeNull()
+      expect(f.db.prepare('SELECT id FROM feeds WHERE url=?').all(fields.url)).toEqual([])
+      expect(f.state.processedPrefix('space', 'LIBRARY', 'actor')).toBe(0)
+      for (const row of rows) expect(f.state.findInboxState(row.operationId)).toBe('PENDING')
+    } finally { f.db.close() }
+  })
+
+  it('父组的外部显式依赖没有满足时不物化任何业务行', () => {
+    const f = legacyJoin('LIBRARY')
+    try {
+      const feed = f.sign(1, { type: 'feed', id: 'f', fields: { groupSyncId: 'g', sourceType: 'rss' } })
+      const group = f.sign(2, { type: 'group', id: 'g', fields: { name: 'g' } },
+        JSON.stringify([{ actorIncarnationId: 'unknown', replicationLaneId: 'LIBRARY', sequence: 1 }]))
+      expect(f.receiver.ingest([feed, group], f.options).acceptedOperationIds).toEqual([feed.operationId, group.operationId])
+      f.stabilize(group.sequence)
+      expect(f.receiver.applyPending('space').deferredOperationIds).toEqual([feed.operationId, group.operationId])
+      expect(f.identities.findBySyncId('space', 'group', 'g')).toBeNull()
+      expect(f.state.processedPrefix('space', 'LIBRARY', 'actor')).toBe(0)
+    } finally { f.db.close() }
+  })
+
+  it('反序上下文等待会话和消息，旧包装关系保留 UPSERT 原件', () => {
+    const f = legacyJoin('AI_HISTORY')
+    try {
+      const context = f.sign(1, { type: 'context_ref', id: 'r',
+        fields: { conversationSyncId: 'c', assistantMessageSyncId: 'm', contentSnapshot: '上下文' } })
+      const chat = f.sign(2, { type: 'conversation', id: 'c', fields: { title: '会话' } })
+      const link = f.sign(3, { type: 'conversation_article', id: 'l',
+        fields: { conversationSyncId: 'c', articleSyncId: 'a', originalContent: '附件' } })
+      const message = f.sign(4, { type: 'message', id: 'm', fields: { conversationSyncId: 'c', content: '回答' } })
+      const rows = [context, chat, link, message]
+      const ids = rows.map(op => op.operationId)
+      expect(f.receiver.ingest(rows, f.options).acceptedOperationIds).toEqual(ids)
+      f.stabilize(message.sequence)
+      // 跨域文章未到时，Chat 的父行、子行和前缀必须一起回滚。
+      expect(f.receiver.applyPending('space').deferredOperationIds).toEqual(ids)
+      expect(f.identities.findBySyncId('space', 'conversation', 'c')).toBeNull()
+      expect(f.state.processedPrefix('space', 'AI_HISTORY', 'actor')).toBe(0)
+      f.identities.insertMapping({ syncSpaceId: 'space', entityType: 'article', localId: 'article', syncId: 'a',
+        canonicalKey: null, generation: 0, createdAt: 1, updatedAt: 1 })
+      expect(f.receiver.applyPending('space').appliedOperationIds).toEqual(ids)
+      expect(f.db.prepare(`SELECT r.content_snapshot,m.content,c.title FROM llm_context_refs r
+        JOIN llm_messages m ON m.id=r.assistant_message_id JOIN llm_conversations c ON c.id=m.conversation_id`).get())
+        .toEqual({ content_snapshot: '上下文', content: '回答', title: '会话' })
+      expect(f.db.prepare('SELECT original_content FROM llm_conversation_articles').get()).toEqual({ original_content: '附件' })
+      expect(f.runtime.findOperation(link.operationId)).toMatchObject({ operationType: 'UPSERT', authorSignature: link.authorSignature })
+      expect(f.state.getCoverage('space').applied.AI_HISTORY?.actor).toBe(rows.length)
+    } finally { f.db.close() }
+  })
+})
 
 describe('R10 durable receive boundary', () => {
   it('treats an echoed locally-known operation as already applied without invoking business apply', () => {

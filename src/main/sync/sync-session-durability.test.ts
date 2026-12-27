@@ -11,7 +11,7 @@ import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { canonicalJsonValue, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from './sync-operation-canonicalizer'
 import { makeAuth } from './server/server-auth-fixture'
 import { SyncVersionToken } from './sync-version-token'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -49,6 +49,9 @@ import { SyncApplyCoordinator } from './sync-apply-coordinator'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import { SyncSnapshotBodies } from './sync-snapshot-bodies'
 import { SyncServerHttp } from './server/sync-server-http'
+import { initialize, volume } from './server/server-volume'
+import { backup } from './server/server-recovery'
+import { operationBlobRefs } from './sync-history-attachments'
 import { SyncHttpEndpointSession } from './sync-http-session'
 import type { SyncEndpointSession } from '../../shared/sync-protocol'
 import { SyncMemoryHub } from './sync-memory-session'
@@ -177,9 +180,9 @@ async function articles(local: Local) {
   return { text, ref, session, receive, bodies }
 }
 
-/** 成员使用正式授权、Outbox 和设备签名提交可延期的 Chat 正文，云端独立验证上传和日志。 */
-async function memberBody(local: Local, server: SyncServerHttp) {
-  const { runtime, control, keys, state, witness, blobs, blobState } = local
+/** 独立服务和新设备使用同一份已签根与成员授权，网络请求仍须经过真实 HTTP 验签。 */
+function authorizeMember(local: Local, server: SyncServerHttp) {
+  const { runtime, control, keys, state } = local
   const { deviceId } = control.prepareSpace(1, 'space')
   control.markActive(1)
   const owner = { syncSpaceId: 'space', authorDeviceId: 'owner', ownerDeviceId: 'owner', authEpoch: 0 }
@@ -191,6 +194,13 @@ async function memberBody(local: Local, server: SyncServerHttp) {
   new DesktopAuthLedgerService(runtime, state).append('space', [root, grant])
   server.store.initializeSpace(root)
   server.store.appendAuthObjects('space', [grant])
+  return { deviceId, owner }
+}
+
+/** 成员使用正式授权、Outbox 和设备签名提交可延期的 Chat 正文，云端独立验证上传和日志。 */
+async function memberBody(local: Local, server: SyncServerHttp) {
+  const { runtime, control, keys, witness, blobs, blobState } = local
+  const { deviceId } = authorizeMember(local, server)
   const ref = utf8TextBlobRef('contentSnapshot', 'context_snapshot', '原始正文', 'SYNC_DURABLE')
   blobs.putUtf8Text(ref, '原始正文')
   blobState.registerManifest(ref.manifest, 'READY')
@@ -229,15 +239,19 @@ function missingContexts(local: Local) {
 }
 
 /** 同一原作者签署缺件、其后无附件的操作及另一域的独立日志。 */
-function ownerRecord(local: Local, dot: { lane: 'AI_HISTORY' | 'LIBRARY'; sequence: number },
+function ownerRecord(local: Local, dot: { lane: 'AI_HISTORY' | 'LIBRARY'; sequence: number; entity?: string },
   data: Record<string, unknown>) {
   const { lane, sequence } = dot
   const payloadJson = canonicalJsonValue(data)
   const log: SyncOperationRecord = {
     operationId: operationId('space', 'writer', lane, sequence), syncSpaceId: 'space', authorDeviceId: 'owner',
     actorIncarnationId: 'writer', replicationLaneId: lane, sequence, logicalClock: sequence,
-    causalContextJson: '{}', dependencyDotsJson: '[]', entityType: lane === 'AI_HISTORY' ? 'context_ref' : 'group',
-    entitySyncId: lane === 'AI_HISTORY' ? String(data.contextId) : 'new-group', entityGeneration: 0, operationType: 'UPSERT',
+    causalContextJson: dot.entity ? canonicalJsonValue({ schemaVersion: 1, lanes: sequence === 1 ? [] : [
+      { replicationLaneId: lane, actors: [{ actorIncarnationId: 'writer', prefix: sequence - 1 }] }
+    ] }) : '{}',
+    dependencyDotsJson: '[]', entityType: dot.entity ?? (lane === 'AI_HISTORY' ? 'context_ref' : 'group'),
+    entitySyncId: dot.entity ?? (lane === 'AI_HISTORY' ? String(data.contextId) : 'new-group'),
+    entityGeneration: 0, operationType: 'UPSERT',
     payloadSchemaVersion: 1, payloadJson, schemaVersion: 1, authEpoch: 0,
     authGrantId: local.runtime.findActiveGrant('space', 'owner')!.authGrantId, createdWallClock: 1,
     payloadHash: sha256Hex(payloadJson), signingDigest: '', authorSignature: null,
@@ -269,6 +283,143 @@ async function relayContext(local: Local, session: SyncHttpEndpointSession, appl
   const group = ownerRecord(local, { lane: 'LIBRARY', sequence: 1 }, { name: 'From cloud' })
   expect((await session.pushOperations([group])).acceptedOperationIds).toEqual([group.operationId])
   return { ids, chunk, text, group }
+}
+
+/** 还原旧分配器的实体键顺序和 fields 包装。两种即时原件与四种允许后到的正文均使用真实 UTF-8 摘要。 */
+function oldHistory(local: Local) {
+  const bodies = [
+    ['contentSnapshot', 'context_snapshot'], ['promptContentSnapshot', 'context_prompt_snapshot'],
+    ['textSnapshot', 'evidence_text'], ['quoteSnapshot', 'citation_quote'],
+    ['originalContent', 'conversation_article_original'], ['resultContent', 'tool_result']
+  ].map(([field, kind]) => {
+    const text = '正文😀:' + kind
+    return { text, ref: utf8TextBlobRef(field!, kind!, text, 'SYNC_DURABLE') }
+  })
+  const [content, prompt, evidence, quote, article, tool] = bodies.map(body => body.ref)
+  const parent = { conversationSyncId: 'conversation', assistantMessageSyncId: 'message' }
+  const entities = [
+    ['citation_ref', { ...parent, contextRefSyncId: 'context_ref', targetKind: 'EVIDENCE_BLOCK',
+      evidenceBlockSyncId: 'evidence_block', blobRefs: [quote] }],
+    ['context_ref', { ...parent, blobRefs: [content, prompt] }],
+    ['conversation', { title: '会话' }],
+    ['conversation_article', { conversationSyncId: 'conversation', articleSyncId: 'article', blobRefs: [article] }],
+    ['evidence_block', { contextRefSyncId: 'context_ref', blobRefs: [evidence] }],
+    ['message', { conversationSyncId: 'conversation', content: '回答' }],
+    ['tool_call', { ...parent, blobRefs: [tool] }]
+  ] as const
+  const rows = entities.map(([entity, fields], index) =>
+    ownerRecord(local, { lane: 'AI_HISTORY', sequence: index + 1, entity }, { fields }))
+  return { bodies, rows }
+}
+
+describe('旧入组附件', () => {
+  it('只有合法旧包装可取内层索引，重复合并，冲突和错列拒绝', () => {
+    const local = profile()()
+    const server = new SyncServerHttp({ databasePath: join(local.dir, 'schema.db') })
+    try {
+      authorizeMember(local, server)
+      const source = { lane: 'AI_HISTORY', sequence: 1, entity: 'tool_call' } as const
+      const ref = utf8TextBlobRef('resultContent', 'tool_result', '原文', 'SYNC_DURABLE')
+      const other = utf8TextBlobRef('resultContent', 'tool_result', '另一个版本', 'SYNC_DURABLE')
+      const fields = { blobRefs: [ref] }
+      const valid = ownerRecord(local, source, { fields, blobRefs: [ref] })
+      expect(operationBlobRefs(valid)).toEqual([ref])
+      const conflict = ownerRecord(local, source, { fields, blobRefs: [other] })
+      expect(() => operationBlobRefs(conflict)).toThrow('AI_HISTORY_BLOB_CONFLICT')
+      const wrong = ownerRecord(local, source, { fields: { blobRefs: [{ ...ref, field: 'argumentsJson' }] } })
+      expect(() => operationBlobRefs(wrong)).toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
+      const invalidType = ownerRecord(local, { ...source, entity: 'message' }, { fields })
+      expect(() => operationBlobRefs(invalidType)).toThrow('AI_HISTORY_BLOB_FIELD_MISMATCH')
+      expect(operationBlobRefs(ownerRecord(local, { ...source, lane: 'LIBRARY' }, { fields }))).toEqual([])
+      expect(operationBlobRefs(ownerRecord(local, source, { fields, other: true }))).toEqual([])
+    } finally { server.store.close() }
+  })
+
+  it('服务端不能把缺少旧入组原件的同步卷标记为可恢复备份', () => {
+    const local = profile()()
+    const live = volume(join(local.dir, 'history-live'), 'history')
+    mkdirSync(live.root)
+    initialize(live)
+    const server = new SyncServerHttp(live)
+    try {
+      authorizeMember(local, server)
+      const { rows } = oldHistory(local)
+      expect(server.store.putOperations('space', rows).acceptedOperationIds).toEqual(rows.map(row => row.operationId))
+    } finally { server.store.close() }
+    expect(() => backup(live, join(local.dir, 'archive'))).toThrow('Missing durable reference')
+  })
+
+  it('签名成员上传旧包装日志前先取得六类原件的真实持久回执', async () => {
+    const local = profile()()
+    const server = new SyncServerHttp({ databasePath: join(local.dir, 'upload.db'), port: 0, blobDirectory: join(local.dir, 'cloud') })
+    const { deviceId } = authorizeMember(local, server)
+    const { port } = await server.listen()
+    const session = new SyncHttpEndpointSession({ baseUrl: 'http://127.0.0.1:' + port, syncSpaceId: 'space', deviceId,
+      signer: material => local.keys.signBase64(deviceId, material) })
+    try {
+      const { bodies, rows } = oldHistory(local)
+      for (const { text, ref } of bodies) local.blobs.putUtf8Text(ref, text)
+      const { blobs } = await exchange(local, session)
+      await blobs.operations('send', rows)
+      for (const { ref } of bodies) {
+        const hash = ref.manifest.hash
+        expect(await session.getBlobStatus(hash)).toMatchObject({ complete: true, receivedPrefixSha256: hash })
+        expect(local.sql.prepare('SELECT hash FROM sync_blob_persisted_ack WHERE hash=?').get(hash)).toEqual({ hash })
+      }
+      expect((await session.pushOperations(rows)).acceptedOperationIds).toEqual(rows.map(row => row.operationId))
+    } finally { await session.close(); await server.close() }
+  })
+
+  it('收到签名日志后断开，重开文件库从后续待办页取回必需原件和延迟正文', async () => {
+    const open = profile()
+    const local = open()
+    const server = new SyncServerHttp({ databasePath: join(local.dir, 'reconnect.db'), port: 0, blobDirectory: join(local.dir, 'cloud') })
+    const { deviceId, owner } = authorizeMember(local, server)
+    const { port } = await server.listen()
+    const connect = () => new SyncHttpEndpointSession({ baseUrl: 'http://127.0.0.1:' + port, syncSpaceId: 'space', deviceId,
+      signer: material => local.keys.signBase64(deviceId, material) })
+    let session = connect()
+    try {
+      const { bodies, rows } = oldHistory(local)
+      local.identity.insertMapping({ syncSpaceId: 'space', entityType: 'article', localId: 'article', syncId: 'article',
+        generation: 0, canonicalKey: null, createdAt: 1, updatedAt: 1 })
+      for (const { text, ref } of bodies) {
+        const { hash, totalBytes } = ref.manifest
+        await session.pushBlob({ hash, totalBytes, bytes: Buffer.from(text), offset: 0, isFinal: true })
+      }
+      const ids = rows.map(row => row.operationId)
+      expect((await session.pushOperations(rows)).acceptedOperationIds).toEqual(ids)
+      const proof = makeAuth(local.keys, { ...owner, authSequence: 2, objectType: 'AUTH_STABILITY_CHECKPOINT',
+        payload: { acceptedPrefixByActorLane: { AI_HISTORY: { writer: rows.length } } } })
+      server.store.appendAuthObjects('space', [proof])
+      const page = await session.requestOperations([{ replicationLaneId: 'AI_HISTORY', actorIncarnationId: 'writer',
+        fromSequence: 1, toSequence: rows.length }])
+      const { apply } = sessionSources(local)
+      expect(apply.ingest(page.operations, { resolvePeerKey: local.state.findPeer.bind(local.state) }).acceptedOperationIds).toEqual(ids)
+      await session.acknowledgeReceived(apply.getCoverage('space').received)
+      await session.close()
+      local.db.close()
+      const next = open()
+      session = connect()
+      const result = await new SyncSessionCoordinator(sessionSources(next)).run('space', session, {
+        resolvePeerKey: next.state.findPeer.bind(next.state), maxOperations: 1
+      })
+      expect(result.pulledOperationIds).toEqual([])
+      expect(result.appliedOperationIds).toEqual(ids)
+      expect(next.state.getCoverage('space').applied.AI_HISTORY?.writer).toBe(rows.length)
+      verifyHistoryBodies(next)
+    } finally { await session.close(); await server.close() }
+  })
+})
+
+/** 接收和物化是两种不同的完成事实，直接核对各自的业务列。 */
+function verifyHistoryBodies({ sql }: Local): void {
+  expect(sql.prepare('SELECT content_snapshot,prompt_content_snapshot FROM llm_context_refs').get())
+    .toEqual({ content_snapshot: '正文😀:context_snapshot', prompt_content_snapshot: '正文😀:context_prompt_snapshot' })
+  expect(sql.prepare('SELECT text_snapshot FROM llm_evidence_blocks').get()?.text_snapshot).toBe('正文😀:evidence_text')
+  expect(sql.prepare('SELECT quote_snapshot FROM llm_citation_refs').get()?.quote_snapshot).toBe('正文😀:citation_quote')
+  expect(sql.prepare('SELECT original_content FROM llm_conversation_articles').get()?.original_content).toBe('正文😀:conversation_article_original')
+  expect(sql.prepare('SELECT result_content FROM llm_tool_calls').get()?.result_content).toBe('正文😀:tool_result')
 }
 
 describe('会话的持久边界', () => {

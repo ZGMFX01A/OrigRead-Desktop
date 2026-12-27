@@ -1,7 +1,8 @@
 import type { SyncBlobManifest, SyncBlobUploadReservation, SyncOperationEnvelope, SyncPayloadBlobRef } from '../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import type { SyncBlobReferenceRecord } from './sync-blob-state'
-import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND, syncPayloadBlobRefs } from './sync-blob-payload'
+import { SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
+import { operationBlobRefs } from './sync-history-attachments'
 import type { SnapshotBlobIndex } from './sync-paged-session-snapshots'
 import { laneIsEnabled, type SessionScope } from './sync-session-scope'
 import type { BlobSources, SessionBlobIO } from './sync-session-blob-io'
@@ -11,7 +12,8 @@ const BLOB_OPERATIONS = new Set(['UPSERT', 'FIELD_SET', 'RELATION_SET', 'GLOBAL_
 /** 操作与 payload 的附件索引版本独立于 LAN 兼容号。 */
 const BLOB_SCHEMA = 1
 
-type IndexedOperation = { operation: SyncOperationEnvelope; refs: SyncPayloadBlobRef[] }
+type BlobOwner = Pick<SyncOperationEnvelope, 'syncSpaceId' | 'replicationLaneId' | 'entityType' | 'entitySyncId' | 'entityGeneration'>
+type IndexedOperation = { operation: BlobOwner; refs: SyncPayloadBlobRef[] }
 type Direction = 'send' | 'receive'
 
 /** 只有接收方可以先应用元数据。发送方必须在提交日志前拿到正文持久回执。 */
@@ -25,7 +27,7 @@ export class SessionBlobs {
   /** 只有非本机作者且全部附件可延期的历史允许等到下一轮。其他缺件沿用正式上传的失败语义。 */
   waitingForRelayBody(operation: SyncOperationRecord): boolean {
     if (operation.authorDeviceId === this.scope.localDeviceId || operation.replicationLaneId !== 'AI_HISTORY') return false
-    const refs = syncPayloadBlobRefs(operation.payloadJson)
+    const refs = operationBlobRefs(operation)
     return refs.every(ref => this.business?.canApplyWithoutBlob(operation.entityType, ref.referenceKind)) &&
       refs.some(ref => !this.io.hasVerifiedFile(ref.manifest.hash))
   }
@@ -36,10 +38,13 @@ export class SessionBlobs {
     for (const operation of operations) {
       if (!laneIsEnabled(this.scope.policy, operation.replicationLaneId)) continue
       if (direction === 'receive' && !supportsReferences(operation)) continue
-      const refs = syncPayloadBlobRefs(operation.payloadJson)
+      const refs = operationBlobRefs(operation)
       if (!refs.length) continue
       if (direction === 'receive' && refs.every(ref => this.business?.canApplyWithoutBlob(operation.entityType, ref.referenceKind))) {
-        this.pendingDownloads.set(operation.operationId, { operation, refs })
+        // 重连后可能跨多页，延期队列只保留引用与归属，不持有原始日志正文。
+        const { syncSpaceId, replicationLaneId, entityType, entitySyncId, entityGeneration } = operation
+        const owner = { syncSpaceId, replicationLaneId, entityType, entitySyncId, entityGeneration }
+        this.pendingDownloads.set(operation.operationId, { operation: owner, refs })
       } else {
         immediate.push({ operation, refs })
       }
@@ -126,7 +131,7 @@ function supportsReferences(operation: SyncOperationEnvelope): boolean {
 }
 
 /** 从作者签名的实体代次构造本次预约的真实归属。 */
-function operationOwner(operation: SyncOperationEnvelope, ref: SyncPayloadBlobRef): SyncBlobReferenceRecord {
+function operationOwner(operation: BlobOwner, ref: SyncPayloadBlobRef): SyncBlobReferenceRecord {
   return {
     replicationLaneId: operation.replicationLaneId, ownerEntityType: operation.entityType,
     ownerEntitySyncId: operation.entitySyncId, ownerEntityGeneration: operation.entityGeneration,

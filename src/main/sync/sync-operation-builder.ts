@@ -1,6 +1,6 @@
 import type { SyncOperationRecord, SyncOutboxRecord } from '../../shared/sync-runtime'
 import { canonicalJson, operationId, operationSigningDigest, sha256Hex } from './sync-operation-canonicalizer'
-import { syncPayloadBlobRefs } from './sync-blob-payload'
+import { operationBlobRefs } from './sync-history-attachments'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 import { SyncRuntimeRepository, type SyncActorRecord } from './sync-runtime-repository'
 import { requireExportableOperation } from './sync-config-export'
@@ -40,7 +40,7 @@ export class DesktopOperationBuilder {
         if (!actor) throw new Error(`Missing actor ${outbox.actorIncarnationId} for outbox ${outbox.outboxId}`)
         const operation = this.buildOperation(outbox, actor, now)
         this.persistIdempotently(operation)
-        for (const ref of syncPayloadBlobRefs(operation.payloadJson)) {
+        for (const ref of operationBlobRefs(operation)) {
           this.blobs.addReference(
             operation.syncSpaceId,
             operation.replicationLaneId,

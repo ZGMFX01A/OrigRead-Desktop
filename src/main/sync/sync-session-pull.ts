@@ -48,7 +48,7 @@ export class SessionPull {
   /** 预取旧收件箱的附件，避免未观察到的零序号 Genesis 被当成普通操作缺口。 */
   async prepare(): Promise<void> {
     const { inbox, blobs, scope } = this.deps
-    await blobs.operations('receive', inbox.pending(scope.paused))
+    for (const page of inbox.pending(scope.paused)) await blobs.operations('receive', page)
     await this.drain()
   }
 

@@ -3,6 +3,7 @@ import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { actorIsolated } from './sync-actor-integrity'
 import { dependenciesSatisfied } from './sync-apply-dependencies'
 import { authorizeOperation, checkpointFor } from './sync-operation-authorization'
+import { recoverLegacyJoin, type MissingParent } from './sync-legacy-join'
 import type { SyncRuntimeRepository } from './sync-runtime-repository'
 import type { SyncFieldVersionRecord, SyncInboxRecord, SyncStateRepository } from './sync-state-repository'
 
@@ -24,7 +25,7 @@ export interface ApplyContext {
 }
 
 export class SyncApplyDeferredError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly missingParent?: MissingParent) {
     super(message)
     this.name = 'SyncApplyDeferredError'
   }
@@ -37,7 +38,7 @@ export class PendingArticleBody extends SyncApplyDeferredError {
   }
 }
 
-type Projection = 'APPLIED' | 'DEFERRED' | 'FAILED' | 'REJECTED' | 'STALE' | SyncBlobUploadReservation
+type Projection = 'APPLIED' | 'DEFERRED' | 'FAILED' | 'REJECTED' | 'STALE' | SyncBlobUploadReservation | string[]
 
 /** 本机变更在 Builder 之前已经物化，依赖既可由已应用操作满足，也可由本机已提交序列满足。 */
 function ready(runtime: SyncRuntimeRepository, operation: SyncOperationRecord): boolean {
@@ -62,7 +63,7 @@ export function confirmLocalOperation({ runtime, state }: Pick<ApplyContext, 'ru
   state.markApplied(operation.operationId, now)
 }
 
-/** 一条待办对应一次提交；另一连接已经处理的分页旧行不再执行投影。 */
+/** 常规待办逐条提交；另一连接已经处理的分页旧行不再执行投影。 */
 export function projectPending(context: ApplyContext, inbox: SyncInboxRecord, now: number): Projection {
   const { runtime, state } = context
   let projecting = false
@@ -85,8 +86,23 @@ export function projectPending(context: ApplyContext, inbox: SyncInboxRecord, no
   } catch (error) {
     // 收件查询、写锁和本机确认故障直接上抛；只有实际进入远端投影后才写入业务错误。
     if (!projecting) throw error
-    return recordFailure(state, inbox.operationId, error)
+    return afterRollback(context, inbox, { error, now })
   }
+}
+
+/** 首次投影已完整回滚；只有实际缺少父行时才检查旧版入组的反序段。 */
+function afterRollback(context: ApplyContext, inbox: SyncInboxRecord, input: { error: unknown; now: number }): Projection {
+  const { error, now } = input
+  if (error instanceof SyncApplyDeferredError && error.missingParent) {
+    try {
+      const ids = recoverLegacyJoin(context, inbox, { now, parent: error.missingParent })
+      if (ids) return ids
+    } catch (failure) {
+      // 同段任一业务失败会回滚整段，仍以阻塞前缀的头部记录诊断。
+      return recordFailure(context.state, inbox.operationId, failure)
+    }
+  }
+  return recordFailure(context.state, inbox.operationId, error)
 }
 
 /** 已回滚的远端投影单独登记错误，只有显式延期的操作可以等待后续会话。 */
