@@ -8,6 +8,7 @@ import { canonicalJson } from './sync-operation-canonicalizer'
 import { parseSyncJson } from './sync-strict-json'
 import { verifyPagedSnapshotManifest } from './sync-paged-snapshot-wire'
 import { pagedMergeRoot } from './sync-paged-export-catalog'
+import type { SnapshotJobIdentity } from './sync-snapshot-jobs'
 
 interface Dependencies {
   runtime: SyncRuntimeRepository
@@ -150,8 +151,9 @@ async function commit(dependencies: Dependencies, request: RouteRequest): Promis
   if (!['RECEIVING','COMMITTING','READY'].includes(stage.state)) throw new Error('SNAPSHOT_CONFLICT: invalid Snapshot commit state')
   const account = dependencies.localAccountId()
   if (dependencies.runtime.findBinding(account)?.syncSpaceId !== request.syncSpaceId) throw new Error('SPACE_MISMATCH: Snapshot account changed')
+  const submissionId = request.url.searchParams.get('jobs') === 'v1' ? submission(request.body, manifest.rootHash) : undefined
   dependencies.genesis.prepareInstallTail(request.syncSpaceId)
-  const input = { space: request.syncSpaceId, peer: request.remoteDeviceId, account, manifest, now: Date.now() }
+  const input = { space: request.syncSpaceId, peer: request.remoteDeviceId, account, manifest, now: Date.now(), submissionId }
   const status = jobs.submit(input)
   if (status.state !== 'COMPLETED') dependencies.runtime.snapshots.upsertSnapshotStreamStage({ ...stage, state: 'COMMITTING', updatedAt: input.now })
   if (request.url.searchParams.get('jobs') === 'v1') return { status: status.state === 'COMPLETED' ? 200 : 202, body: status }
@@ -167,9 +169,45 @@ function control(dependencies: Dependencies, request: RouteRequest): RouteRespon
   if (!jobs) throw new Error('SNAPSHOT_WORKER_REQUIRED')
   const input = { space: request.syncSpaceId, peer: request.remoteDeviceId, manifest: { snapshotBundleId: request.segments[4]! } }
   if (request.method === 'GET' && request.segments[6] === 'job-status') return { status: 200, body: jobs.status(input) }
-  if (request.method === 'POST' && request.segments[6] === 'job-cancel') return { status: 200, body: jobs.cancel(input) }
+  if (request.method === 'POST' && request.segments[6] === 'job-cancel') return { status: 200, body: jobs.cancel(input, cancellation(request.body)) }
   throw new Error('REQUEST_ERROR: invalid job control method')
 }
+
+/** 只有原协议的空对象不携带身份；残缺或重复的字段不允许被当作旧请求。 */
+function jobBody(body: Buffer): Record<string, unknown> | null {
+  const value = parseSyncJson<Record<string, unknown>>(body.toString('utf8'))
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('REQUEST_ERROR: invalid job body')
+  if (!Object.keys(value).length) return null
+  if (Object.keys(value).length !== JOB_IDENTITY_FIELDS) throw new Error('REQUEST_ERROR: invalid job fields')
+  return value
+}
+
+/** 受理时将原请求标识绑定到执行器，重领、进程重启均不转交给后继。 */
+function submission(body: Buffer, root: string): string | undefined {
+  const value = jobBody(body)
+  if (!value) return
+  if (typeof value.submissionId !== 'string' || !SUBMISSION_ID.test(value.submissionId)) {
+    throw new Error('REQUEST_ERROR: invalid submission ID')
+  }
+  if (value.rootHash !== root) throw new Error('SNAPSHOT_JOB_CONFLICT: submitted root changed')
+  return value.submissionId
+}
+
+/** 取消身份与签名路径中的空间、来源、包共同确定唯一执行器。 */
+function cancellation(body: Buffer): SnapshotJobIdentity | null {
+  const value = jobBody(body)
+  if (!value) return null
+  const { rootHash, generation } = value
+  if (typeof rootHash !== 'string' || !rootHash.trim() || typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0) {
+    throw new Error('REQUEST_ERROR: invalid job identity')
+  }
+  return { rootHash, generation }
+}
+
+/** 新版请求包含根及一个操作标识（提交 ID 或执行代次）。 */
+const JOB_IDENTITY_FIELDS = 2
+/** 两端统一使用标准小写 UUID 表示一次提交。 */
+const SUBMISSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 
 /** 每个页/commit 都必须持有同一已认证来源的清单，不能只靠 bundle ID 访问别人的 stage。 */
 function staged(dependencies: Dependencies, request: RouteRequest): SyncPagedSnapshotManifest {

@@ -298,6 +298,42 @@ describe('持久安装恢复', () => {
     } finally { await jobs.close(); f.db.close() }
   })
 
+  it('同根 Worker 重领后拒绝旧代、错根和无代次取消，只有当前回执可以重复暂停', async () => {
+    const f = fixture()
+    const manifest = signedView(f, 'reclaimed')
+    const input = { space: 'space', peer: 'desktop', account: 1, manifest, now: Date.now() }
+    const jobs = f.open()
+    f.installer.snapshotJobs = jobs
+    const cancel = (body: unknown) => receive(f, manifest.snapshotBundleId, { method: 'POST', route: ['job-cancel'], body })
+    try {
+      const first = jobs.submit(input)
+      const original = jobs.install(input)
+      await expect(cancel({})).resolves.toMatchObject({ state: 'CANCELLING' })
+      await expect(original).rejects.toThrow()
+      expect(jobs.status(input).state).toBe('PAUSED')
+      const submissionId = crypto.randomUUID()
+      const next = jobs.submit({ ...input, submissionId })
+      expect(jobs.submit({ ...input, submissionId: crypto.randomUUID() })).toMatchObject({ submissionId })
+      const reclaimed = jobs.install(input)
+      const current = { generation: next.generation, rootHash: next.rootHash }
+      const delayed = { ...current, generation: first.generation }
+      const refusals = [delayed, { ...current, rootHash: 'other' }, {}].map(body => cancel(body))
+      const before = jobs.status(input)
+      const accepted = await cancel(current)
+      const results = await Promise.allSettled([...refusals, reclaimed])
+      expect(before).toEqual(next)
+      for (const result of results.slice(0, -1)) {
+        expect(result).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('SNAPSHOT_JOB_CONFLICT') } })
+      }
+      expect(accepted).toMatchObject({ state: 'CANCELLING', ...current })
+      await expect(cancel(current)).resolves.toMatchObject({ state: 'PAUSED', ...current })
+      // 此时 Worker 在首个 checkpoint 就被暂停，尚未进入业务围栏，原输入仍可重新领取。
+      expect(jobs.pending(input.space)).toEqual({ peer: input.peer, bundle: manifest.snapshotBundleId })
+      expect(jobs.isInstalling(input.space)).toBe(false)
+      await expect(jobs.install(input)).resolves.toMatchObject({ snapshotBundleId: manifest.snapshotBundleId })
+    } finally { await jobs.close(); f.db.close() }
+  })
+
   it.each(['STARTED', 'BATCH', 'BASELINE_READY', 'READY'])('真实 Worker 在 %s 中断后原代退出，重领完成才解除围栏', async phase => {
     const f = fixture()
     const manifest = signedView(f, 'preview')
@@ -524,7 +560,7 @@ describe('合并预览与交付分别恢复', () => {
       } finally { original.snapshots.close() }
       // 旧域暂停时不能借新一轮同步丢掉义务，也不能提前查询新头来替代原根。
       const latest = vi.fn(async () => {
-        expect(connection.commit).toHaveBeenCalledWith(preview.snapshotBundleId)
+        expect(connection.commit).toHaveBeenCalledWith(preview.snapshotBundleId, preview.rootHash)
         return null
       })
       connection.session.getLatestPagedSnapshot = latest
@@ -578,7 +614,7 @@ describe('合并预览与交付分别恢复', () => {
         else await next.snapshots.flushLazyBlobs()
         expect(pendingDeliveries(sender, session)).toEqual([])
         expect(connection.commit).toHaveBeenCalledTimes(1)
-        expect(connection.commit).toHaveBeenCalledWith(preview.snapshotBundleId)
+        expect(connection.commit).toHaveBeenCalledWith(preview.snapshotBundleId, preview.rootHash)
         expect(reservations(sender, target.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
         expect(reservations(sender, preview.snapshotBundleId)).toEqual({ staged: 0, working: 0 })
         for (const site of [sender, receiver]) {

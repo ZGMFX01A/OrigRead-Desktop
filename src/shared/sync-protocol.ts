@@ -73,6 +73,8 @@ export interface SyncPeerCapabilities {
   pagedSnapshots?: boolean
   /** 202 受理、固定代次轮询及真实执行器退出的提交契约。 */
   snapshotCommitJobsV1?: boolean
+  /** 接收端在取消前核对根与代次，提交响应中断后可查证原请求。 */
+  snapshotJobCancelV1?: boolean
   blobRangeRequests?: boolean
   authStabilityCheckpoints?: boolean
   blobUploadReservations?: boolean
@@ -340,7 +342,7 @@ export interface SyncEndpointSession {
   fetchSnapshotPage?(input: { snapshotBundleId: string; lane: string; pageIndex: number }): Promise<SyncSnapshotBytePage>
   pushPagedSnapshotManifest?(manifest: SyncPagedSnapshotManifest): Promise<void>
   pushSnapshotPage?(input: { snapshotBundleId: string; page: SyncSnapshotBytePage }): Promise<void>
-  commitPagedSnapshot?(snapshotBundleId: string): Promise<void>
+  commitPagedSnapshot?(snapshotBundleId: string, rootHash: string): Promise<void>
   getSnapshotPageStatus?(snapshotBundleId: string): Promise<SyncSnapshotPageStatus>
   acceptRecoverySnapshot?(snapshotBundleId: string, acceptance: SyncAuthProtocolObject): Promise<void>
   getBlobStatus?(hash: string): Promise<SyncBlobStatus | null>

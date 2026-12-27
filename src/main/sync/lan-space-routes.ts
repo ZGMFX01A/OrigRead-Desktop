@@ -38,6 +38,7 @@ export function lanCapabilities(jobs: boolean) {
     streamingSnapshots: true,
     pagedSnapshots: true,
     snapshotCommitJobsV1: jobs,
+    snapshotJobCancelV1: jobs,
     blobRangeRequests: true,
     authStabilityCheckpoints: true,
     blobUploadReservations: true

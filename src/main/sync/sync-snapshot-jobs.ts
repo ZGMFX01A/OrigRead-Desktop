@@ -7,9 +7,12 @@ import { SyncSnapshotSpaceOwner } from './sync-snapshot-space-owner'
 import { installInWorker } from './sync-snapshot-install-executor'
 import { cancelSnapshotPublications } from './sync-snapshot-publication-executor'
 
-export interface SnapshotJobStatus { snapshotBundleId: string; rootHash: string; generation: number; state: string; phase: string; error: string | null }
-interface Input { space: string; peer: string; account: number; manifest: SyncPagedSnapshotManifest; now: number }
-interface Owner { cancellation: Int32Array; completion: Promise<SnapshotInstallResult> }
+export interface SnapshotJobIdentity { rootHash: string; generation: number }
+export interface SnapshotJobStatus extends SnapshotJobIdentity {
+  snapshotBundleId: string; state: string; phase: string; error: string | null; submissionId?: string | null
+}
+interface Input { space: string; peer: string; account: number; manifest: SyncPagedSnapshotManifest; now: number; submissionId?: string }
+interface Owner { cancellation: Int32Array; completion: Promise<SnapshotInstallResult>; submissionId?: string }
 interface Options { workerUrl: URL; path: string; userData: string; blobRoot: string; completed(input: Input): void; published?(input: Input): void }
 interface Execution {
   input: Input
@@ -71,7 +74,7 @@ export class SyncSnapshotJobs {
     const completion = Promise.resolve().then(() => this.run(execution))
     // 后台错误已写入控制库，显式观察 rejection；调用方仍可 await 原 Promise 取得同一错误。
     void completion.catch(error => { console.error('Snapshot background executor failed', error) })
-    this.owners.set(input.space, { cancellation: new Int32Array(execution.cancellation), completion })
+    this.owners.set(input.space, { cancellation: new Int32Array(execution.cancellation), completion, submissionId: input.submissionId })
     return this.status(input)
   }
 
@@ -129,27 +132,36 @@ export class SyncSnapshotJobs {
     const row = this.database.prepare('SELECT * FROM snapshot_job WHERE space=?').get(input.space)
     if (!row || row.peer !== input.peer || row.bundle !== input.manifest.snapshotBundleId) throw new Error('SNAPSHOT_CONFLICT: job has another transport source')
     return { snapshotBundleId: String(row.bundle), rootHash: String(row.root), generation: Number(row.generation),
+      submissionId: this.owners.get(input.space)?.submissionId,
       state: String(row.state), phase: String(row.phase), error: row.error == null ? null : String(row.error) }
   }
 
-  /** 取消立即可见，但终态等待实际事务回滚、finally 与 Worker exit。 */
-  cancel(input: Parameters<SyncSnapshotJobs['status']>[0]): SnapshotJobStatus {
+  /** 在同一次同步调度中查证身份并通知 Worker。旧空请求只对尚未换代的旧端作业无歧义。 */
+  cancel(input: Parameters<SyncSnapshotJobs['status']>[0], expected: SnapshotJobIdentity | null): SnapshotJobStatus {
     const status = this.status(input)
-    if (status.state === 'RUNNING') {
-      const owner = this.owners.get(input.space)
-      if (!owner) throw new Error('SNAPSHOT_JOB_OWNER_MISSING')
-      this.database.prepare("UPDATE snapshot_job SET state='CANCELLING',phase='CANCEL_REQUESTED' WHERE space=? AND generation=?")
-        .run(input.space, status.generation)
-      Atomics.store(owner.cancellation, 0, 1)
-    }
+    const matches = expected === null ? status.generation === FIRST_GENERATION && !status.submissionId
+      : status.rootHash === expected.rootHash && status.generation === expected.generation
+    if (!matches) throw new Error('SNAPSHOT_JOB_CONFLICT: cancellation does not identify this executor')
+    if (status.state !== 'RUNNING') return status
+    this.cancelRunning(input.space, status.generation)
     return this.status(input)
+  }
+
+  /** 控制库先持久化取消请求，事务回滚及 Worker 退出前不写暂停终态。 */
+  private cancelRunning(space: string, generation: number): void {
+    const owner = this.owners.get(space)
+    if (!owner) throw new Error('SNAPSHOT_JOB_OWNER_MISSING')
+    const result = this.database.prepare("UPDATE snapshot_job SET state='CANCELLING',phase='CANCEL_REQUESTED' WHERE space=? AND generation=? AND state='RUNNING'")
+      .run(space, generation)
+    if (!result.changes) throw new Error('SNAPSHOT_JOB_CONFLICT: executor changed before cancellation')
+    Atomics.store(owner.cancellation, 0, 1)
   }
 
   /** 安装、发布和合并分别通知真实执行者，不提前释放任一 owner。 */
   cancelForSpace(space: string): void {
     cancelSnapshotPublications(this.options.path, space)
-    const row = this.database.prepare("SELECT peer,bundle FROM snapshot_job WHERE space=? AND state='RUNNING'").get(space)
-    if (row) this.cancel({ space, peer: String(row.peer), manifest: { snapshotBundleId: String(row.bundle) } })
+    const row = this.database.prepare("SELECT generation FROM snapshot_job WHERE space=? AND state='RUNNING'").get(space)
+    if (row) this.cancelRunning(space, Number(row.generation))
     this.spaceOwner.requestCancel(space)
   }
 
@@ -239,6 +251,8 @@ export class SyncSnapshotJobs {
   }
 }
 
+/** 空间代次持久单调递增，首代之前没有可能迟到的空取消请求。 */
+const FIRST_GENERATION = 1
 /** 来源池与原始固定输入的当前处理版本。 */
 const PIPELINE_VERSION = 2
 /** lane 的稳定排序参与持久作业身份，页面顺序不改变 scope。 */

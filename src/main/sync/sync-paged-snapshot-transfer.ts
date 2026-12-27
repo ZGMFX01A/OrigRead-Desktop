@@ -93,7 +93,7 @@ export class SyncPagedSnapshotTransfer {
       }
     }
     authorize()
-    await session.commitPagedSnapshot(manifest.snapshotBundleId)
+    await session.commitPagedSnapshot(manifest.snapshotBundleId, manifest.rootHash)
   }
 
   /** 每次只适配一个真实 Blob 引用，沿用现有业务 Blob 授权与传输，不伪造旧格式快照。 */

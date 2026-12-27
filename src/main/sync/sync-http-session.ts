@@ -1,6 +1,7 @@
 import { RemoteBlobMissingError } from './sync-remote-blob-missing'
 import { parseSyncJson } from './sync-strict-json'
-import { pollSnapshotJob } from './sync-snapshot-job-poll'
+import { randomUUID } from 'node:crypto'
+import { pollSnapshotJob, requireJobIdentity } from './sync-snapshot-job-poll'
 import type { SnapshotJobStatus } from './sync-snapshot-jobs'
 import { pushHttpOperationBatches } from './sync-http-operation-batches'
 import type {
@@ -62,7 +63,10 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   /** 只有明确协商成功才采用 202 后台提交，旧 peer 保留原同步完成语义。 */
   private snapshotCommitJobsV1 = false
   private snapshotPauseRequested = false
-  private readonly snapshotSubmissions = new Map<string, Promise<SnapshotJobStatus>>()
+  private snapshotJobCancelV1 = false
+  private readonly snapshotSubmissions = new Map<string, {
+    rootHash: string; submissionId?: string; receipt: Promise<SnapshotJobStatus>
+  }>()
   private snapshotCancellation: Promise<void> | undefined
   private readonly requests = new Set<AbortController>()
   private closing?: Promise<void>
@@ -92,6 +96,7 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
     })
     if (this.options.peerPublicKeySpkiBase64) requireSyncCompatibility(result.capabilities.syncCompatibilityVersion)
     this.snapshotCommitJobsV1 = result.capabilities.snapshotCommitJobsV1 === true
+    this.snapshotJobCancelV1 = result.capabilities.snapshotJobCancelV1 === true
     return result
   }
 
@@ -198,20 +203,24 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   }
 
   /** 所有摘要与跨页关联验证成功后，接收端才进入正式 rebase 安装事务。 */
-  async commitPagedSnapshot(snapshotBundleId: string): Promise<void> {
+  async commitPagedSnapshot(snapshotBundleId: string, rootHash: string): Promise<void> {
     if (this.snapshotPauseRequested) throw new Error('SNAPSHOT_JOB_PAUSED: user stopped Sync before submission')
     const path = `/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(snapshotBundleId)}/pages`
     if (!this.snapshotCommitJobsV1) {
       await this.request(`${path}/commit`, { method: 'POST', body: '{}' })
       return
     }
-    const receipt = this.request<SnapshotJobStatus>(`${path}/commit?jobs=v1`, { method: 'POST', body: '{}' })
-    this.snapshotSubmissions.set(snapshotBundleId, receipt)
+    const submissionId = this.snapshotJobCancelV1 ? randomUUID() : undefined
+    const body = submissionId ? JSON.stringify({ rootHash, submissionId }) : '{}'
+    const receipt = this.request<SnapshotJobStatus>(`${path}/commit?jobs=v1`, { method: 'POST', body })
+    const submission = { rootHash, submissionId, receipt }
+    this.snapshotSubmissions.set(snapshotBundleId, submission)
     const initial = await receipt
+    requireJobIdentity(initial, { snapshotBundleId, rootHash })
     if (this.snapshotPauseRequested) await this.requestSnapshotPause()
     await pollSnapshotJob({ initial, signal: this.options.signal,
       status: () => this.request<SnapshotJobStatus>(`${path}/job-status`) })
-    this.snapshotSubmissions.delete(snapshotBundleId)
+    if (this.snapshotSubmissions.get(snapshotBundleId) === submission) this.snapshotSubmissions.delete(snapshotBundleId)
   }
 
   /** 用户明确关闭同步时，先用原认证会话请求远端取消；普通断网只停止等待。 */
@@ -223,14 +232,22 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
 
   /** 受理响应未返回时等待真实身份；不能先关闭传输再宣告远端已经取消。 */
   private async cancelAcceptedSnapshots(): Promise<void> {
-    for (const [bundle, submission] of this.snapshotSubmissions) {
-      const base = `/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(bundle)}/pages`
-      const result = await Promise.allSettled([submission])
-      // POST 响应丢失时，取消必须查询真实受理身份；查询失败明确报告，不能假装未受理。
-      const identity = result[0]!.status === 'fulfilled' ? result[0]!.value : await this.request<SnapshotJobStatus>(`${base}/job-status`)
-      const path = `/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(bundle)}/pages/job-cancel`
-      const status = await this.request<SnapshotJobStatus>(path, { method: 'POST', body: '{}' })
-      if (status.generation !== identity.generation || status.rootHash !== identity.rootHash) throw new Error('SNAPSHOT_JOB_CONFLICT: cancelled executor identity changed')
+    for (const [snapshotBundleId, submission] of this.snapshotSubmissions) {
+      const base = `/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(snapshotBundleId)}/pages`
+      const { receipt, submissionId, rootHash } = submission
+      if (!submissionId) throw new Error('SNAPSHOT_JOB_UNSUPPORTED: peer cannot safely pause a Snapshot job')
+      const [result] = await Promise.allSettled([receipt])
+      // 回执中断时只能认领原 POST 的执行器；同根的后继任务不属于本次提交。
+      const identity = result.status === 'fulfilled' ? result.value : await this.request<SnapshotJobStatus>(`${base}/job-status`)
+      if (result.status === 'rejected' && identity.submissionId !== submissionId) {
+        throw new Error('SNAPSHOT_JOB_CONFLICT: missing receipt for the original submission', { cause: result.reason })
+      }
+      requireJobIdentity(identity, { snapshotBundleId, rootHash })
+      if (identity.state === 'COMPLETED') continue
+      const body = JSON.stringify({ rootHash, generation: identity.generation })
+      const status = await this.request<SnapshotJobStatus>(`${base}/job-cancel`, { method: 'POST', body })
+      requireJobIdentity(status, identity)
+      if (status.state === 'RUNNING') throw new Error('SNAPSHOT_JOB_CONFLICT: executor was not paused')
     }
   }
 
