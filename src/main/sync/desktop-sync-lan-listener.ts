@@ -21,6 +21,8 @@ const DYNAMIC_PORT_ATTEMPTS = 32
 const CERTIFICATE_BACKDATE_MS = 60_000
 /** LAN 自签名证书的有效年限。 */
 const CERTIFICATE_YEARS = 5
+/** 同步请求只有 2xx 响应可以继续使用当前 TLS 连接。 */
+const HTTP_SUCCESS = { min: 200, max: 299 } as const
 
 export interface DesktopSyncLanListenerOptions {
   host: string
@@ -135,6 +137,7 @@ export class DesktopSyncLanListener {
   /** 所有 JSON 结果统一签名；文件流已接管响应时不再重复写头。 */
   private async handle(request: IncomingMessage, response: ServerResponse, certificate: string): Promise<void> {
     let reply: LanReply | void
+    let reusable = false
     try {
       const input = openLanRequest(request)
       const { runtime, keys, pairing } = this.services
@@ -147,13 +150,22 @@ export class DesktopSyncLanListener {
         const body = await this.auth.readCompatibleBody(input)
         const signed = this.auth.authenticate(input, space, body)
         reply = await routeSpace(this.spaces, signed, response)
+        if (!reply) return
+        reusable = this.canReuseConnection(reply)
       }
     } catch (error) {
       // 已开始的流不能再返回 JSON；尚未写头的错误按原协议映射。
       if (response.headersSent) throw error
       reply = failureReply(error)
     }
-    if (reply) sendLanJson(response, reply, this.services)
+    // 公开握手、未读完正文或鉴权失败时仍关闭；成功时由 Node 尊重客户端的 Connection 协商。
+    if (!reusable) response.setHeader('connection', 'close')
+    sendLanJson(response, reply, this.services)
+  }
+
+  /** 只在读完正文并逐请求鉴权后判断；异步任务返回时监听可能已经关闭。 */
+  private canReuseConnection({ status }: LanReply): boolean {
+    return this.servers?.secure.listening === true && status >= HTTP_SUCCESS.min && status <= HTTP_SUCCESS.max
   }
 
   /** 使用持久设备密钥生成证书并逐项核对自签名和 SPKI，不生成临时替代身份。 */

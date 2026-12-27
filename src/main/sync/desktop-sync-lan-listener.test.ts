@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createPublicKey, randomUUID, verify as cryptoVerify, X509Certificate } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
+import type { IncomingMessage } from 'node:http'
 import { syncRequestHeaders } from './sync-http-request'
 import { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
@@ -90,6 +92,30 @@ const createOwner = (deviceId: string, spaceId: string, databasePath: string) =>
 
 type PairingDevice = ReturnType<typeof createOwner>
 type Pair = { initiator: PairingDevice; owner: PairingDevice }
+
+/** 观察监听端实际收到请求的套接字，区分真正复用和新连接上的 TLS 会话恢复。 */
+function observeStateConnections(port: number, path: string) {
+  const requests = channel('http.server.request.start')
+  const sockets: IncomingMessage['socket'][] = []
+  const record = (event: unknown) => {
+    const { request } = event as { request: IncomingMessage }
+    if (request.socket.localPort === port && request.url === path) sockets.push(request.socket)
+  }
+  requests.subscribe(record)
+  return { sockets, stop: () => requests.unsubscribe(record) }
+}
+
+/** 按每次响应的原始正文独立验签，包括同一连接上被拒绝的请求。 */
+async function signedLanReply(peer: SyncLanPeerTlsClient, path: string, headers: Headers) {
+  const response = await peer.fetch(path, { headers })
+  const body = await response.text()
+  const nonce = response.headers.get('x-sync-nonce')
+  const timestamp = response.headers.get('x-sync-timestamp')
+  const signature = response.headers.get('x-sync-signature')
+  const material = `SYNC_LAN_RESPONSE\n${response.status}\n${timestamp}\n${nonce}\n${sha256Hex(body)}`
+  expect(verifyWithSpkiKey(peer.identity.publicKeySpkiBase64, Buffer.from(material), signature!)).toBe(true)
+  return { status: response.status, body, nonce, connection: response.headers.get('connection') }
+}
 
 /** 同一份真实字节分别用于本机正式清单、另一空间的网络预约和分块上传。 */
 function articleUpload(text: string) {
@@ -690,6 +716,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       try {
         const res = await tlsPeer.fetch('/healthz')
         expect(res.status).toBe(200)
+        expect(res.headers.get('connection')).toBe('close')
         expect(await res.json()).toEqual({ ok: true, protocol: 'origread-sync-v1' })
         const status = await tlsPeer.fetch('/v1/pairing/status?sessionId=non-existent')
         expect(status.status).toBe(404)
@@ -721,6 +748,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
         body: JSON.stringify({ nonce })
       })
       expect(challengeRes.status).toBe(200)
+      expect(challengeRes.headers.get('connection')).toBe('close')
       const challenge = await challengeRes.json() as {
         deviceId: string
         nonce: string
@@ -743,6 +771,46 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       })
       const material = `CHALLENGE_RESPONSE:${challenge.deviceId}:${challenge.nonce}:${challenge.timestamp}`
       expect(cryptoVerify('sha256', Buffer.from(material, 'utf8'), publicKey, Buffer.from(challenge.signature, 'base64'))).toBe(true)
+    }))
+
+  it('LAN 同步复用 TLS 连接但逐次验签，重放、客户端关闭和停止监听均释放连接', () =>
+    withDevices(async pair => {
+      await pairTwoDevices(pair)
+      const { initiator, owner } = pair
+      const baseUrl = `https://127.0.0.1:${initiator.listener.tlsPort}`
+      const peer = await SyncLanPeerTlsClient.connect(baseUrl, {
+        expectedPublicKeySpkiBase64: initiator.keys.publicKeySpkiBase64('desktop-joining')
+      })
+      const path = '/v1/spaces/space-target/state'
+      const deviceId = 'desktop-owner'
+      const options = { baseUrl, deviceId, syncSpaceId: 'space-target', signer: (s: string) => owner.keys.signBase64(deviceId, s) }
+      const sign = () => syncRequestHeaders(options, { path, init: {} })
+      const { sockets, stop } = observeStateConnections(initiator.listener.tlsPort, path)
+      try {
+        const first = await signedLanReply(peer, path, sign())
+        const headers = sign()
+        const second = await signedLanReply(peer, path, headers)
+        expect(first.status).toBe(200)
+        expect(second.status).toBe(200)
+        expect(second.nonce).not.toBe(first.nonce)
+        const replay = await signedLanReply(peer, path, headers)
+        expect(replay.body).toContain('REPLAY_DETECTED')
+        expect(replay.connection).toBe('close')
+        expect(sockets).toHaveLength(3)
+        expect(new Set(sockets).size).toBe(1)
+
+        const close = sign()
+        close.set('connection', 'close')
+        expect(await signedLanReply(peer, path, close)).toMatchObject({ status: 200, connection: 'close' })
+        expect((await signedLanReply(peer, path, sign())).status).toBe(200)
+        expect(new Set(sockets).size).toBe(3)
+        expect(sockets.at(-1)!.destroyed).toBe(false)
+        await initiator.listener.close()
+        expect(sockets.at(-1)!.destroyed).toBe(true)
+      } finally {
+        stop()
+        peer.close()
+      }
     }))
 
   it('签名绑定原始查询次序，错误签名不占用 nonce，重放与非分页快照均被拒绝', () =>

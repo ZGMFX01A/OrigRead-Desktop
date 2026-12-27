@@ -60,7 +60,6 @@ export function sendLanJson(response: ServerResponse, reply: LanReply, identity:
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload, 'utf8'),
-    connection: 'close',
     [HEADER_TIMESTAMP]: timestamp,
     [HEADER_NONCE]: nonce,
     [HEADER_SIGNATURE]: signature
