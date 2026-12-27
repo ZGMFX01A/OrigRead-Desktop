@@ -75,6 +75,24 @@ test('生产构建的窗口、preload、IPC 和真实数据库正常启动', asy
   await withDesktop(userDataDir, inspectStartup)
 })
 
+// 同步冒烟需要真实 Electron，复用 Playwright 隔离档案，不能交给 Vitest 收集。
+test('sync IPC activates Genesis and persists an endpoint in the real desktop runtime', async ({ userDataDir }) => {
+  await withDesktop(userDataDir, async ({ page }) => {
+    await expect(page.locator('.app-shell')).toBeVisible()
+    await page.evaluate(() => window.origread.activateSyncGenesis())
+    const status = await page.evaluate(() => window.origread.getSyncStatus())
+    expect(status.syncSpaceId).toBeTruthy()
+    expect(status.deviceId).toBeTruthy()
+    expect(status.lifecycleState).toBe('ACTIVE')
+    const endpoint = await page.evaluate(space => window.origread.configureSyncEndpoint({
+      syncSpaceId: space!, kind: 'MANUAL', url: 'http://127.0.0.1:49199', displayName: 'Runtime test', enabled: false
+    }), status.syncSpaceId)
+    expect((await page.evaluate(() => window.origread.getSyncStatus())).endpoints).toContainEqual(endpoint)
+    await page.evaluate(id => window.origread.removeSyncEndpoint(id), endpoint.endpointId)
+    expect((await page.evaluate(() => window.origread.getSyncStatus())).endpoints).toEqual([])
+  })
+})
+
 test('实际关闭重启后账户和默认订阅身份保持且没有重复', async ({ userDataDir }) => {
   const before = await withDesktop(userDataDir, inspectStartup)
   const after = await withDesktop(userDataDir, inspectStartup)

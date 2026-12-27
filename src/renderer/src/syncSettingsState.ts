@@ -1,3 +1,4 @@
+import i18n from 'i18next'
 import type { OrigReadDesktopApi } from '../../shared/contracts'
 import { cloudServerUrl, type SyncDesktopRunResult, type SyncDesktopStatus, type SyncManualResult, type SyncNetworkDiagnostics,
   type SyncPeerCandidate, type SyncRunHistorySummary, type SyncTrustedDeviceSummary } from '../../shared/sync-control'
@@ -23,24 +24,27 @@ export interface SyncSettingsState {
   notices: Partial<Record<Feedback, SyncNotice>>
 }
 
-export interface ServerRequest { space: string; url: string; setup: string }
+export interface ServerRequest { space: string; url: string; setup: string; proxy: string }
 type Publish = (state: SyncSettingsState) => void
 
 /** 同步与维护的结果分开：本轮结束不代表没有积压或待确认的历史。 */
 function runNotice(result: SyncDesktopRunResult): SyncNotice {
-  const counts = `推送 ${result.pushedOperationIds.length}，拉取 ${result.pulledOperationIds.length}，应用 ${result.appliedOperationIds.length}`
+  const counts = i18n.t('syncCounts', {
+    sent: result.pushedOperationIds.length, received: result.pulledOperationIds.length,
+    applied: result.appliedOperationIds.length
+  })
   const details = result.diagnostics.map(item => item.message)
-  if (result.rejectedOperationIds.length) details.push(`拒绝 ${result.rejectedOperationIds.length} 个操作`)
+  if (result.rejectedOperationIds.length) details.push(i18n.t('syncRejectedCount', { total: result.rejectedOperationIds.length }))
   // 已恢复的游标回退和可选附件待补取属于本轮诊断，不能把已落库的成功历史改判为失败。
   if (result.rejectedOperationIds.length || result.diagnostics.some(item => !item.retryable)) {
-    return { type: 'error', message: `同步异常: ${details.join('；')}（${counts}）` }
+    return { type: 'error', message: i18n.t('syncRunError', { counts, details: details.join(i18n.t('syncDetailSeparator')) }) }
   }
-  if (result.status === 'MORE_WORK') details.push('仍有内容待同步')
+  if (result.status === 'MORE_WORK') details.push(i18n.t('syncRemaining'))
   if (result.maintenanceStatus === 'AUTH_STABILITY_PENDING') {
-    details.push('等待 OWNER 确认稳定历史')
+    details.push(i18n.t('syncAwaitOwner'))
   }
-  if (details.length) return { type: 'info', message: `本轮同步完成: ${counts}，${details.join('；')}` }
-  return { type: 'success', message: `同步完成: ${counts}` }
+  if (details.length) return { type: 'info', message: i18n.t('syncRunDone', { counts, details: details.join(i18n.t('syncDetailSeparator')) }) }
+  return { type: 'success', message: i18n.t('syncDone', { counts }) }
 }
 
 /** 设置页只报告当前账户的真实错误，不把刷新异常归到前一个已提交的动作。 */
@@ -74,11 +78,11 @@ export class SyncSettingsController {
       const { accounts, currentAccountId } = await this.api.getAccounts()
       if (this.disposed) return
       const current = accounts.find(account => account.id === currentAccountId)
-      if (!current) throw new Error('当前账户不存在')
+      if (!current) throw new Error(i18n.t('syncMissingAccount'))
       this.update({ account: { id: current.id, local: current.type === 'local' } })
     } catch (error) {
       // 账户读取失败不能当成本地账户继续发出操作。
-      this.notice('account', failure('读取账户失败', error))
+      this.notice('account', failure(i18n.t('syncAccountError'), error))
       return
     }
     await this.refresh(false)
@@ -131,9 +135,9 @@ export class SyncSettingsController {
       this.api.getSyncStatus(), this.api.listSyncTrustedDevices(), this.api.getSyncDiagnostics()
     ])
     if (this.disposed || issued !== this.revision) return
-    const status = unpack(results[0], '读取同步状态失败')
-    const devices = unpack(results[1], '读取设备失败')
-    const diagnostics = unpack(results[2], '网络诊断失败')
+    const status = unpack(results[0], i18n.t('syncStatusError'))
+    const devices = unpack(results[1], i18n.t('syncDevicesError'))
+    const diagnostics = unpack(results[2], i18n.t('syncDiagnosticsError'))
     if (status.value && status.value.localAccountId !== this.state.account.id) return
     this.update({
       status: status.value, devices: devices.value, diagnostics: diagnostics.value,
@@ -158,8 +162,8 @@ export class SyncSettingsController {
     } catch (error) {
       // 不能把读取失败显示为“暂无记录”，也不以成功通知覆盖失败。
       if (this.disposed || issued !== this.historyRevision) return
-      if (this.followingRun()) this.notice('progress', failure('读取同步进度失败', error))
-      else this.update({ history: undefined, notices: { ...this.state.notices, history: failure('读取同步历史失败', error) } })
+      if (this.followingRun()) this.notice('progress', failure(i18n.t('syncProgressError'), error))
+      else this.update({ history: undefined, notices: { ...this.state.notices, history: failure(i18n.t('syncHistoryError'), error) } })
     }
     if (this.followingRun()) this.timer = setTimeout(() => void this.readHistory(), PROGRESS_MS)
   }
@@ -190,24 +194,24 @@ export class SyncSettingsController {
 
   /** 本机基线初始化不要求启用 LAN。 */
   activate(): Promise<void> {
-    return this.perform('genesis', '初始化同步空间失败', async () => { await this.api.activateSyncGenesis() })
+    return this.perform('genesis', i18n.t('syncSetupError'), async () => { await this.api.activateSyncGenesis() })
   }
 
   /** 主进程状态区分监听意图和实际端口；挂起时不提示已开始广播。 */
   toggleLan(enabled: boolean): Promise<void> {
-    return this.perform('lan', '切换局域网同步失败', async () => { await this.api.toggleLanSync(enabled) })
+    return this.perform('lan', i18n.t('syncToggleError'), async () => { await this.api.toggleLanSync(enabled) })
   }
 
   /** 发现可同时返回可用候选和失败诊断；端点可能刚刚由主进程创建。 */
   async scan(): Promise<void> {
-    await this.perform('scan', '扫描失败', async () => {
+    await this.perform('scan', i18n.t('syncScanError'), async () => {
       const issued = this.lanRevision
       this.update({ peers: [] })
       const { peers, diagnostic } = await this.api.discoverSyncPeers(DISCOVERY_MS)
       if (issued !== this.lanRevision) return
       this.update({ peers })
       if (diagnostic) return { type: 'error', message: diagnostic.message }
-      if (!peers.length) return { type: 'info', message: '未在局域网内发现其他 OrigRead 节点' }
+      if (!peers.length) return { type: 'info', message: i18n.t('syncNoNodes') }
     })
     if (this.rescanAfterPairing && !this.disposed) {
       this.rescanAfterPairing = false
@@ -217,21 +221,21 @@ export class SyncSettingsController {
 
   /** 由主进程按当前授权账本撤销成员，不删除本机数据。 */
   revoke(deviceId: string): Promise<void> {
-    return this.perform('revoke', '撤销操作失败', async () => {
+    return this.perform('revoke', i18n.t('syncRevokeError'), async () => {
       await this.api.revokeSyncTrustedDevice(deviceId)
-      return { type: 'success', message: '已撤销该设备权限' }
+      return { type: 'success', message: i18n.t('syncRevokeDone') }
     })
   }
 
   /** 移除本机端点，不删除服务器空间。 */
   remove(id: string): Promise<void> {
-    return this.perform('remove', '移除云端连接失败', () => this.api.removeSyncEndpoint(id))
+    return this.perform('remove', i18n.t('syncRemoveError'), () => this.api.removeSyncEndpoint(id))
   }
 
   /** 连接、手动探测和直接同步共享进度与最终刷新。 */
   private async track(start: () => Promise<SyncManualResult>): Promise<SyncNotice | undefined> {
     this.notice('progress')
-    this.notice('transfer', { type: 'info', message: '正在同步…' })
+    this.notice('transfer', { type: 'info', message: i18n.t('syncTransferring') })
     this.tracking = true
     const work = start()
     void this.readHistory()
@@ -246,12 +250,12 @@ export class SyncSettingsController {
 
   /** 已配置端点由主进程核验归属与身份。 */
   sync(id: string): Promise<void> {
-    return this.perform('transfer', '同步异常', () => this.track(() => this.api.syncNow(id)))
+    return this.perform('transfer', i18n.t('syncTransferError'), () => this.track(() => this.api.syncNow(id)))
   }
 
   /** 仅收到实际同步回执后清空地址，配对完成仍需用原地址发起首次同步。 */
   manual(address: string, connected: () => void): Promise<void> {
-    return this.perform('transfer', '手动连接失败', async () => {
+    return this.perform('transfer', i18n.t('syncManualError'), async () => {
       const result = await this.track(() => this.api.connectManualSyncPeer(address.trim()))
       if (!this.disposed && result && result.type !== 'error') connected()
       return result
@@ -260,12 +264,12 @@ export class SyncSettingsController {
 
   /** 初始化令牌只在此请求中提交；页面已离开时不得发起第二次 IPC。 */
   connect(input: ServerRequest, saved: () => void): Promise<void> {
-    return this.perform('transfer', '同步异常', async () => {
-      this.notice('transfer', { type: 'info', message: '正在连接…' })
+    return this.perform('transfer', i18n.t('syncTransferError'), async () => {
+      this.notice('transfer', { type: 'info', message: i18n.t('syncConnectingServer') })
       const url = cloudServerUrl(input.url)
       const endpoint = await this.api.configureSyncEndpoint({
         syncSpaceId: input.space, kind: 'SERVER', displayName: new URL(url).host, url,
-        setupToken: input.setup.trim() || undefined
+        setupToken: input.setup.trim() || undefined, accessToken: input.proxy.trim() || undefined
       })
       if (this.disposed) return
       saved()

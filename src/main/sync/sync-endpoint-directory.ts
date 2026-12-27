@@ -71,8 +71,10 @@ export class SyncEndpointDirectory {
 
   /** 建库证明只能使用当前设备创建的空间根，不可用已配对成员代替。 */
   private provisioningRoot(space: string): SyncAuthProtocolObject {
-    const root = this.access.runtime.listAuthObjects(space)[0]
-    if (!root || root.authorDeviceId !== this.access.runtime.findDeviceIdentity()?.deviceId) {
+    const history = this.access.runtime.listAuthObjects(space)
+    const root = history[0]
+    const local = this.access.runtime.findDeviceIdentity()?.deviceId
+    if (root?.objectType !== 'SPACE_ROOT' || root.authorDeviceId !== local || history.at(-1)?.ownerDeviceId !== local) {
       throw new Error('请在创建该同步空间的设备上初始化服务器')
     }
     return root

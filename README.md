@@ -94,6 +94,15 @@ OrigRead supports OpenAI-compatible cloud providers, self-hosted services, and l
 
 Configure these as they become useful. Everyday subscriptions, extraction, and reading work without AI. See the [AI, search, and tools guide](AI_MCP_SKILLS.md) for advanced setup.
 
+### Sync across devices with OrigRead Sync
+
+Star an article on your phone and find it on your computer. With a Local account, subscriptions, groups, read and starred status, settings, and AI chat history sync both ways between Android (OrigRead / OrigRead X) and desktop, or between computers.
+
+- **Direct LAN sync:** Compare the security codes on both devices and confirm pairing. Transfers use TLS, and large libraries sync in snapshot pages without a server.
+- **Self-hosted sync:** Follow the [deployment guide](docs/sync-server.md) to pull the prebuilt Docker image from GHCR (`linux/amd64` and `linux/arm64`) with `deploy/sync/compose.yaml` once the **Sync Server Image** workflow publishes it. You can also build locally from source. Use HTTP on a trusted LAN or HTTPS via a subpath on an existing Nginx server or a dedicated domain. Either a phone or a computer can be the space owner (OWNER) and use the setup token to initialize an empty server. Other paired devices connect to the same address without the token.
+
+Protocol v1 uses device signatures, timestamps, and nonces to prevent impersonation and replay. Synced data is **not end-to-end encrypted** and the server can read it. A v1 cloud snapshot must fit in a single **64 MiB** request. For larger snapshots, use paged LAN sync. See the [pairing and setup instructions](USER_GUIDE.md#sync-a-local-account-across-devices).
+
 ## Download and get started
 
 Choose a package for your system from [GitHub Releases](https://github.com/ZGMFX01A/OrigRead-Desktop/releases/latest):

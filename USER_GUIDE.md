@@ -320,6 +320,14 @@ Add your existing service under **Settings → Accounts** and synchronize. Sync 
 
 Subscription management and state synchronization depend on the remote protocol. Fever lacks complete subscription management. Use Local for OrigRead's Website, JSON/API, and RSSHub extensions.
 
+### Sync a local account across devices
+
+Open **Settings → Multi-Device Sync**, create a local space and enable LAN sync. Start pairing from the joining device toward the OWNER and compare the codes on both screens. To keep the phone's space, initiate pairing on the desktop; to keep the desktop's space, initiate on the phone.
+
+For off-LAN sync, follow the [self-hosting guide](docs/sync-server.md). The OWNER connects first. Enter the server address and use the setup token only when initializing an empty server. Connect and sync on desktop, or save and sync now on Android. After the OWNER has synced membership, paired devices can use the same address with setup left blank.
+
+Expand the optional proxy token field only if the reverse proxy requires Bearer authentication. Use HTTPS on public networks. A v1 cloud snapshot is limited to 64 MiB; larger libraries can sync over paged LAN transfers. Removing a connection does not revoke access. Only the OWNER can revoke a device.
+
 ---
 
 ## Manage groups and hierarchy

@@ -16,6 +16,7 @@ import { DesktopSyncBusinessApplier } from './desktop-sync-business-applier'
 import { DesktopAiHistoryApplier } from './desktop-ai-history-applier'
 import { SyncIdentityRepository } from './sync-identity-repository'
 import { SyncSnapshotBodies } from './sync-snapshot-bodies'
+import { stageInstalledSnapshot } from './sync-snapshot-install-journal'
 import { DesktopSyncBlobStateService } from './sync-blob-state'
 
 /** 验签、撤销和重放共用真实的根授权与成员证明；仅有配对身份的用例跳过入账。 */
@@ -225,6 +226,35 @@ describe('旧入组日志', () => {
 })
 
 describe('R10 durable receive boundary', () => {
+  it.each([
+    { lifecycle: 'STAGING', installedLane: 'ARTICLE_STATE', projected: 2 },
+    { lifecycle: 'ACTIVE', installedLane: 'ARTICLE_STATE', projected: 0 },
+    { lifecycle: 'STAGING', installedLane: 'LIBRARY', projected: 0 }
+  ])('$lifecycle 安装 $installedLane 后仅补投影已安装域的快照范围内待决行', ({ lifecycle, installedLane, projected }) => {
+    const f = fixture()
+    try {
+      const binding = { localAccountId: 1, syncSpaceId: 'space', lifecycleState: 'ACTIVE' as const,
+        genesisSessionId: null, createdAt: 1, updatedAt: 1 }
+      const rows = [1, 2, 3].map(sequence => f.operation({ sequence }))
+      const ids = rows.map(row => row.operationId)
+      expect(f.coordinator.ingest(rows, f.options).acceptedOperationIds).toEqual(ids)
+      // 旧游标已到 3，新快照只覆盖 1、2，第三行不能凭旧游标获得补投影资格。
+      f.state.rebaseSnapshotCoverage('space', { ARTICLE_STATE: { actor: 3 } })
+      expect(f.state.processedPrefix('space', 'ARTICLE_STATE', 'actor')).toBe(3)
+      f.state.rebaseSnapshotCoverage('space', { ARTICLE_STATE: { actor: 2 } })
+      stageInstalledSnapshot(f.runtime, binding, {
+        syncSpaceId: 'space', snapshotBundleId: 'snapshot', rootHash: 'root', installedLanes: [installedLane], now: 1
+      })
+      if (lifecycle === 'ACTIVE') f.runtime.upsertBinding(binding)
+
+      expect(f.coordinator.applyPending('space')).toMatchObject({
+        appliedOperationIds: ids.slice(0, projected), deferredOperationIds: ids.slice(projected), failedOperationIds: []
+      })
+      expect(f.applied).toEqual(ids.slice(0, projected))
+      for (const id of ids.slice(projected)) expect(f.state.findInboxState(id)).toBe('PENDING')
+    } finally { f.db.close() }
+  })
+
   it('treats an echoed locally-known operation as already applied without invoking business apply', () => {
     const f = fixture()
     try {

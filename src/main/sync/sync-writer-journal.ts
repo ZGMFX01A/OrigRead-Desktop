@@ -17,6 +17,9 @@ export interface SyncLaneWriterStateRecord {
 
 /** 写者序号、变更和切点归属必须共用业务写入或冻结事务；此处不另行提交记录。 */
 export class SyncWriterJournal {
+  /** 批次写入只发唤醒信号，网络任务在当前事务结束后再读取已提交数据。 */
+  onLocalWrite?: (space: string) => void
+
   constructor(private readonly connection: () => DatabaseSync) {}
 
   private get database(): DatabaseSync { return this.connection() }
@@ -40,6 +43,7 @@ export class SyncWriterJournal {
       ON CONFLICT(sync_space_id,actor_incarnation_id,replication_lane_id) DO UPDATE SET
         last_sequence=excluded.last_sequence,updated_at=excluded.updated_at
     `).run(value.syncSpaceId, value.actorIncarnationId, value.replicationLaneId, value.lastSequence, value.updatedAt)
+    this.onLocalWrite?.(value.syncSpaceId)
   }
 
   /** 与业务写入共用事务，保留变更时冻结的上下文。 */

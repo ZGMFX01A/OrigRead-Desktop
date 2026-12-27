@@ -1,3 +1,5 @@
+import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import { Network, RotateCcw } from 'lucide-react'
 import type { SyncNetworkDiagnostics, SyncRunHistorySummary } from '../../shared/sync-control'
 
@@ -7,19 +9,25 @@ const MIB = KIB * KIB
 
 /** 协议阶段与运行结果相互独立，失败时保留最后到达的阶段。 */
 const STAGE: Record<string, string> = {
-  CONNECTING: '连接中', NEGOTIATING: '协商中', AUTHORIZING: '核对授权', PREPARING: '准备中',
-  SYNCING_OPERATIONS: '同步操作', SYNCING_BLOBS: '同步附件', SYNCING_SNAPSHOT: '同步快照',
-  FINALIZING: '正在收尾', COMPLETED: '已完成', MORE_WORK: '本轮已完成，仍有内容待同步',
-  AUTH_STABILITY_PENDING: '等待 OWNER 确认稳定历史'
+  CONNECTING: 'syncConnecting', NEGOTIATING: 'syncNegotiating', AUTHORIZING: 'syncAuthorizing', PREPARING: 'syncPreparing',
+  SYNCING_OPERATIONS: 'syncOperations', SYNCING_BLOBS: 'syncBlobs', SYNCING_SNAPSHOT: 'syncSnapshot',
+  FINALIZING: 'syncFinalizing', COMPLETED: 'syncCompleted', MORE_WORK: 'syncMoreWork',
+  AUTH_STABILITY_PENDING: 'syncAwaitOwner'
+}
+
+/** 未识别的协议阶段保留原始标识，便于排查版本差异。 */
+function stageName(stage: string, t: TFunction): string {
+  const key = STAGE[stage]
+  return key ? t(key) : stage
 }
 
 /** 操作阶段不能把仍有积压或待确认的历史显示为全部完成。 */
-function runStatus(run: SyncRunHistorySummary): string {
-  if (run.status === 'FAILED') return '失败'
-  if (run.status === 'RUNNING') return '进行中'
-  if (run.stage === 'MORE_WORK') return '待继续'
-  if (run.stage === 'AUTH_STABILITY_PENDING') return '等待确认'
-  return '成功'
+function runStatus(run: SyncRunHistorySummary, t: TFunction): string {
+  if (run.status === 'FAILED') return t('syncRunFailed')
+  if (run.status === 'RUNNING') return t('syncRunActive')
+  if (run.stage === 'MORE_WORK') return t('syncPending')
+  if (run.stage === 'AUTH_STABILITY_PENDING') return t('syncAwaitConfirmation')
+  return t('syncSuccess')
 }
 
 /** 小于一 KiB 时保留准确字节数。 */
@@ -31,16 +39,22 @@ function formatBytes(value: number): string {
 
 /** 不用客户端计时或猜测的比例代替主进程记录的进度。 */
 export function SyncHistory({ history }: { history: SyncRunHistorySummary[] }): React.JSX.Element {
+  const { t } = useTranslation()
   return <section className="settings-section">
-    <h3><RotateCcw size={18} />同步运行历史</h3>
-    {!history.length && <div className="sync-empty">暂无同步运行记录</div>}
+    <h3><RotateCcw size={18} />{t('syncHistoryTitle')}</h3>
+    {!history.length && <div className="sync-empty">{t('syncNoHistory')}</div>}
     {history.map(run => <div key={run.runId} className="sync-card">
       <div className="sync-row">
-        <strong className="sync-grow">{run.transport ?? 'SYNC'} · {runStatus(run)}</strong>
+        <strong className="sync-grow">{run.transport ?? 'SYNC'} · {runStatus(run, t)}</strong>
         <span className="sync-meta">{new Date(run.startedAt).toLocaleString()}</span>
       </div>
-      <div className="sync-meta">阶段 {STAGE[run.stage] ?? run.stage} · 重试 {run.retryAttempt}</div>
-      <div>操作 ↑{run.pushedOperations} ↓{run.pulledOperations} · 应用 {run.appliedOperations} · 拒绝 {run.rejectedOperations}</div>
+      <div className="sync-meta">
+        {t('syncStageDetails', { stage: stageName(run.stage, t), retries: run.retryAttempt })}
+      </div>
+      <div>{t('syncOperationDetails', {
+        sent: run.pushedOperations, received: run.pulledOperations,
+        applied: run.appliedOperations, rejected: run.rejectedOperations
+      })}</div>
       <div>Blob ↑{formatBytes(run.blobBytesSent)} ↓{formatBytes(run.blobBytesReceived)}</div>
       {run.errorMessage && <div className="sync-error">{run.errorCode ?? 'SYNC_FAILED'}: {run.errorMessage}</div>}
     </div>)}
@@ -51,14 +65,15 @@ export function SyncHistory({ history }: { history: SyncRunHistorySummary[] }): 
 export function SyncDiagnostics({ diagnostics, listening }: {
   diagnostics: SyncNetworkDiagnostics; listening?: boolean
 }): React.JSX.Element {
-  const multicast = diagnostics.multicastBindOk ? '正常 (5353/UDP)' : '异常或受阻'
+  const { t } = useTranslation()
+  const multicast = diagnostics.multicastBindOk ? t('syncMulticastOk') : t('syncMulticastBlocked')
   return <section className="settings-section">
-    <h3><Network size={18} />局域网环境诊断</h3>
+    <h3><Network size={18} />{t('syncDiagnosticsTitle')}</h3>
     <div className="sync-card">
       <dl>
-        <dt>局域网可用地址:</dt><dd>{diagnostics.hasUsableLanAddress ? '有可用活跃 IP' : '未检测到局域网 IP'}</dd>
-        <dt>组播端口绑定:</dt><dd>{listening === false ? '未启用广播' : multicast}</dd>
-        <dt>网络网卡接口:</dt><dd>{diagnostics.interfaces.map(item => `${item.name} (${item.address})`).join(', ') || '无'}</dd>
+        <dt>{t('syncLanAddress')}</dt><dd>{diagnostics.hasUsableLanAddress ? t('syncIpAvailable') : t('syncIpMissing')}</dd>
+        <dt>{t('syncMulticastPort')}</dt><dd>{listening === false ? t('syncBroadcastOff') : multicast}</dd>
+        <dt>{t('syncInterfaces')}</dt><dd>{diagnostics.interfaces.map(item => `${item.name} (${item.address})`).join(', ') || t('syncNone')}</dd>
       </dl>
       {diagnostics.warnings.length > 0 && <ul>
         {diagnostics.warnings.map(warning => <li key={warning}>{warning}</li>)}

@@ -322,3 +322,10 @@ const api: OrigReadDesktopApi = Object.freeze({
 })
 
 contextBridge.exposeInMainWorld('origread', api)
+
+// preload 使用 Node 类型库，只声明本窗口接收联网事件所需的接口。
+declare const window: EventTarget
+// 无需打开同步设置页即可恢复云轮询；只转发浏览器的联网事件，不传入端点或凭据。
+window.addEventListener('online', () => {
+  void ipcRenderer.invoke(IPC_CHANNELS.syncNetworkRestored).catch(error => console.error('Sync network notification failed:', error))
+})

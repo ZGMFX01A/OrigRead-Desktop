@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next'
 import { Info, ShieldAlert, ShieldCheck, Wifi, WifiOff, X } from 'lucide-react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
@@ -56,18 +57,20 @@ function AccountSyncSettings({ onStatusChange }: SyncSettingsPanelProps): React.
 function AccountControls({ state, status, controller, pairing }: {
   state: SyncSettingsState; status: SyncDesktopStatus; controller: SyncSettingsController; pairing: ReturnType<typeof useSyncPairing>
 }): React.JSX.Element {
+  const { t } = useTranslation()
   if (!state.account?.local) return <section className="settings-section">
-    <h3>局域网监听</h3>
+    <h3>{t('syncListener')}</h3>
     <div className="sync-row">
       <Listener status={status} />
       {(status.isLanRequested || status.isLanEnabled) &&
         <button type="button" className="button button-secondary" disabled={state.busy.lan}
-          onClick={() => void controller.toggleLan(false)}>关闭局域网同步</button>}
+          onClick={() => void controller.toggleLan(false)}>{t('syncDisableLan')}</button>}
     </div>
   </section>
   return <>
     <Identity status={status} busy={state.busy} controller={controller} />
     {status.syncSpaceId && <SyncServerSettings key={status.syncSpaceId} space={status.syncSpaceId}
+      isOwner={status.isOwner}
       endpoints={status.endpoints} controller={controller} busy={state.busy} />}
     <SyncLanSettings state={state} status={status} controller={controller} pairing={pairing} />
   </>
@@ -75,9 +78,10 @@ function AccountControls({ state, status, controller, pairing }: {
 
 /** 未确定账户身份前不显示可操作的同步入口。 */
 function AccountStatus({ state }: { state: SyncSettingsState }): React.JSX.Element | null {
+  const { t } = useTranslation()
   const { status, account, notices } = state
-  if (!status && !notices.account && !notices.status) return <p role="status">正在读取同步设置…</p>
-  if (account && !account.local) return <p>多端同步仅支持本地账户，请切换至本地账户。</p>
+  if (!status && !notices.account && !notices.status) return <p role="status">{t('syncLoadingSettings')}</p>
+  if (account && !account.local) return <p>{t('syncLocalOnly')}</p>
   return null
 }
 
@@ -96,19 +100,21 @@ function Feedback({ notices, controller }: {
 
 /** 错误消息使用告警语义，进度与结果不会抢占读屏。 */
 function Notice({ value, dismiss }: { value: SyncNotice; dismiss?(): void }): React.JSX.Element {
+  const { t } = useTranslation()
   const error = value.type === 'error'
   return <div className={`sync-notice sync-notice-${value.type}`} role={error ? 'alert' : 'status'}>
     {error ? <ShieldAlert size={16} /> : <Info size={16} />}
     <span>{value.message}</span>
-    {dismiss && <button type="button" aria-label="关闭提示" onClick={dismiss}><X size={14} /></button>}
+    {dismiss && <button type="button" aria-label={t('syncDismiss')} onClick={dismiss}><X size={14} /></button>}
   </div>
 }
 
 /** 区分用户请求开启和监听服务实际已就绪。 */
 function Listener({ status }: { status: SyncDesktopStatus }): React.JSX.Element {
-  if (status.isLanEnabled) return <span className="sync-row"><Wifi size={14} />运行中 (端口: {status.lanPort})</span>
-  if (!status.isLanRequested) return <span className="sync-row"><WifiOff size={14} />已停止</span>
-  return <span className="sync-row"><WifiOff size={14} />已开启，暂时挂起 {status.lanSuspendedReason}</span>
+  const { t } = useTranslation()
+  if (status.isLanEnabled) return <span className="sync-row"><Wifi size={14} />{t('syncListening', { port: status.lanPort })}</span>
+  if (!status.isLanRequested) return <span className="sync-row"><WifiOff size={14} />{t('syncStopped')}</span>
+  return <span className="sync-row"><WifiOff size={14} />{t('syncSuspended')} {status.lanSuspendedReason}</span>
 }
 
 interface IdentityProps {
@@ -119,15 +125,16 @@ interface IdentityProps {
 
 /** 本地账户可独立初始化；关闭已请求的监听不要求再次创建空间。 */
 function Identity(props: IdentityProps): React.JSX.Element {
+  const { t } = useTranslation()
   const { status } = props
   return <section className="settings-section">
-    <h3><ShieldCheck size={18} />本机同步身份</h3>
+    <h3><ShieldCheck size={18} />{t('syncIdentity')}</h3>
     <div className="sync-card">
       <dl>
-        <dt>设备 ID:</dt><dd><code>{status.deviceId ?? '未初始化'}</code></dd>
-        <dt>同步空间 ID:</dt><dd><code>{status.syncSpaceId ?? '未创建'}</code></dd>
-        <dt>生命周期:</dt><dd>{status.lifecycleState ?? 'IDLE'}</dd>
-        <dt>局域网监听:</dt><dd><Listener status={status} /></dd>
+        <dt>{t('syncDeviceId')}</dt><dd><code>{status.deviceId ?? t('syncUninitialized')}</code></dd>
+        <dt>{t('syncSpaceId')}</dt><dd><code>{status.syncSpaceId ?? t('syncNotCreated')}</code></dd>
+        <dt>{t('syncLifecycle')}</dt><dd>{status.lifecycleState ?? 'IDLE'}</dd>
+        <dt>{t('syncListenerLabel')}</dt><dd><Listener status={status} /></dd>
       </dl>
       <IdentityActions {...props} />
     </div>
@@ -136,17 +143,18 @@ function Identity(props: IdentityProps): React.JSX.Element {
 
 /** 初始化中断可继续；监听意图已开启时仍允许关闭。 */
 function IdentityActions({ status, controller, busy }: IdentityProps): React.JSX.Element {
+  const { t } = useTranslation()
   const needsGenesis = !status.syncSpaceId || status.lifecycleState === 'GENESIS_CAPTURING' ||
     status.lifecycleState === 'PREPARING'
   const unavailable = !status.isLanRequested && (!status.deviceId || !status.syncSpaceId)
   return <div className="sync-row sync-actions">
     {needsGenesis && <button type="button" className="button button-primary" disabled={busy.genesis}
       onClick={() => void controller.activate()}>
-      {busy.genesis ? '正在创建快照…' : status.syncSpaceId ? '继续初始化' : '创建同步空间'}
+      {busy.genesis ? t('syncCreatingSnapshot') : status.syncSpaceId ? t('syncResumeSetup') : t('syncCreateSpace')}
     </button>}
     <button type="button" className="button button-secondary" disabled={busy.lan || unavailable}
       onClick={() => void controller.toggleLan(!status.isLanRequested)}>
-      {status.isLanRequested ? '关闭局域网同步' : '开启局域网同步'}
+      {status.isLanRequested ? t('syncDisableLan') : t('syncEnableLan')}
     </button>
   </div>
 }

@@ -1,15 +1,37 @@
 import { appendFileSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { MemorySecretStore } from '../../security/secret-store'
 import { DesktopSyncDeviceSigningKeyStore } from '../sync-device-signing-key-store'
 import { canonicalJson, operationId, operationSigningDigest, operationSigningMaterial, sha256Hex } from '../sync-operation-canonicalizer'
 import { SyncServerStore } from './sync-server-store'
+import { migrateServer } from './server-schema'
 import { toSyncOperationEnvelope } from '../../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../../shared/sync-runtime'
 
 describe('Durable Sync Peer', () => {
+  it('旧版 v1 库原地替换操作前缀索引，覆盖序列和状态', () => {
+    const db = new DatabaseSync(':memory:')
+    try {
+      db.exec(`
+        PRAGMA user_version=1;
+        CREATE TABLE sync_server_operations (
+          sync_space_id TEXT, replication_lane_id TEXT, actor_incarnation_id TEXT, sequence INTEGER, state TEXT
+        );
+        CREATE INDEX sync_server_operations_space_lane_actor_idx
+          ON sync_server_operations(sync_space_id,replication_lane_id,actor_incarnation_id,sequence);
+      `)
+      migrateServer(db)
+      const indexes = db.prepare("PRAGMA index_list('sync_server_operations')").all().map(row => row.name)
+      expect(indexes).toContain('sync_server_operations_prefix_idx')
+      expect(indexes).not.toContain('sync_server_operations_space_lane_actor_idx')
+      expect(db.prepare("PRAGMA index_info('sync_server_operations_prefix_idx')").all().map(row => row.name))
+        .toEqual(['sync_space_id', 'replication_lane_id', 'actor_incarnation_id', 'sequence', 'state'])
+    } finally { db.close() }
+  })
+
   it('stores signed envelopes opaquely, deduplicates them, and serves continuous ranges', () => {
     const server = new SyncServerStore({ databasePath: ':memory:' })
     const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())

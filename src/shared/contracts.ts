@@ -375,6 +375,8 @@ export const IPC_CHANNELS = {
   syncRuntimeStateChanged: 'sync:runtime-state-changed',
   /** LAN 的业务刷新独立于 RSS 定时刷新状态。 */
   syncLibraryChanged: 'sync:library-changed',
+  /** 主窗口报告已恢复联网，让云端点结束故障退避。 */
+  syncNetworkRestored: 'sync:network-restored',
   getSyncStatus: 'sync:get-status',
   getSyncRunHistory: 'sync:get-run-history',
   activateSyncGenesis: 'sync:activate-genesis',

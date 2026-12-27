@@ -4,6 +4,8 @@ import type { SyncPagedSnapshotManifest, SyncSnapshotBytePage, SyncSnapshotPageS
 /** Wire contract shared by LAN peers, the Durable Sync Peer and both client platforms. */
 export const SYNC_PROTOCOL_VERSION = 1 as const
 export const SYNC_PROTOCOL_ID = 'origread-sync-v1'
+/** v1 单包快照的 UTF-8 正文上限，客户端预检与服务端读取共用。 */
+export const MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
 /** LAN 兼容号独立于应用展示版本及历史日志版本，不兼容的双端协议变更共同递增。 */
 export const SYNC_COMPATIBILITY_VERSION = 3 as const
 

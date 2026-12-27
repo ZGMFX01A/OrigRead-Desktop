@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { URL } from 'node:url'
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto'
 import { BlobCancelled, type BlobAccess } from './server-blob-integrity'
-import type { SyncBlobChunk, SyncAuthProtocolObject } from '../../../shared/sync-protocol'
+import { MAX_SNAPSHOT_BODY_BYTES, type SyncBlobChunk, type SyncAuthProtocolObject } from '../../../shared/sync-protocol'
 import { SyncServerError, SyncServerStore, SYNC_SERVER_CAPABILITIES, type SyncServerStoreOptions } from './sync-server-store'
 import { parseJson, ServerJsonRoutes } from './server-json-routes'
 import { isStorageFailure } from './server-error'
@@ -20,7 +20,6 @@ import {
 
 /** v1 请求正文预算，快照及初始化分别受限，附件按协商块大小传输。 */
 const MAX_DEFAULT_BODY_BYTES = 16 * 1024 * 1024
-const MAX_SNAPSHOT_BODY_BYTES = 64 * 1024 * 1024
 const MAX_BLOB_CHUNK_BODY_BYTES = SYNC_SERVER_CAPABILITIES.maxBlobChunkBytes
 const MAX_ADMIN_BODY_BYTES = 1024 * 1024
 

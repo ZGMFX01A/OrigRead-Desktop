@@ -29,8 +29,9 @@ import type { DesktopSyncLocalBlobStore } from './sync-local-blob-store'
 import type { DesktopSnapshotInstallService } from './desktop-snapshot-install-service'
 import { DesktopSyncRunHistory, type SyncRunHistoryRecord } from './sync-run-history'
 import { SyncLanReconnectScheduler } from './sync-lan-reconnect'
+import { SyncCloudSchedule } from './sync-cloud-schedule'
 import { SyncOutboundAttempt } from './sync-outbound-attempt'
-import { SyncOutboundQueue, finishAll, type OutboundTarget } from './sync-outbound-queue'
+import { SyncOutboundQueue, finishAll, type OutboundTarget, type SyncWake } from './sync-outbound-queue'
 import { SyncApplicationLifetime } from './sync-application-lifetime'
 import { SyncEndpointDirectory } from './sync-endpoint-directory'
 import { SyncLanPeers } from './sync-lan-peers'
@@ -75,6 +76,7 @@ export class DesktopSyncService {
   private shutdown?: Promise<void>
   private businessDataChangedListener?: (localAccountId: number) => void
   private readonly maintenanceTimer: ReturnType<typeof setInterval>
+  private readonly cloud = new SyncCloudSchedule(space => this.checkSchedule('change', space))
 
   /** 所有入口共用同一端点目录、授权账本和队列，装配完成后才启动维护时钟。 */
   constructor(private readonly deps: DesktopSyncDependencies) {
@@ -91,7 +93,10 @@ export class DesktopSyncService {
       open: options => new SyncHttpEndpointSession(options),
       notify: id => this.businessDataChangedListener?.(id)
     })
-    this.outbound = new SyncOutboundQueue(job => attempt.execute(job))
+    this.outbound = new SyncOutboundQueue(job => {
+      const task = attempt.execute(job)
+      return job.target.lan ? task : this.cloud.track(job.target.endpointId, task)
+    })
     this.authLedgerInstance = new DesktopAuthLedgerService(runtime, state, apply)
     this.pairingCoordinatorInstance = this.createPairing()
     // 自动与手动查询共用同一个在途登记表，停机时由 LAN 运行时等待 UDP 释放。
@@ -104,7 +109,12 @@ export class DesktopSyncService {
       run: (id, signal, check) => this.run(id, signal, check)
     })
     this.lan = this.createLanRuntime(discovery)
-    this.maintenanceTimer = setInterval(() => this.pollMaintenance(), MAINTENANCE_POLL_MS)
+    runtime.outbox.onLocalWrite = space => this.cloud.changed(space)
+    // 配对会写入成员授权，即使没有文章变更也要让新设备尽早能访问云端。
+    this.pairingCoordinatorInstance.onSessionUpdated(session => {
+      if (session.status === 'CONFIRMED') this.cloud.changed(session.syncSpaceId)
+    })
+    this.maintenanceTimer = setInterval(() => this.checkSchedule('timer'), MAINTENANCE_POLL_MS)
     this.maintenanceTimer.unref?.()
   }
 
@@ -167,12 +177,18 @@ export class DesktopSyncService {
     const binding = this.deps.runtime.findBinding(localAccountId)
     const device = this.deps.runtime.findDeviceIdentity()
     const endpoints = binding ? this.endpoints.list(binding.syncSpaceId) : []
+    // 与 provisioningRoot 一致：当前 OWNER 必须也是空间根的签发设备。
+    const history = binding && device ? this.deps.runtime.listAuthObjects(binding.syncSpaceId) : []
+    const root = history[0]
+    const isOwner = root?.objectType === 'SPACE_ROOT' && root.authorDeviceId === device?.deviceId &&
+      history.at(-1)?.ownerDeviceId === device?.deviceId
     return {
       localAccountId,
       syncSpaceId: binding?.syncSpaceId ?? null,
       lifecycleState: binding?.lifecycleState ?? null,
       snapshotInstalling: binding ? this.deps.snapshotInstaller?.snapshotJobs?.isInstalling(binding.syncSpaceId) ?? false : false,
       deviceId: device?.deviceId ?? null,
+      isOwner,
       coverage: binding ? this.deps.state.getCoverage(binding.syncSpaceId) : null,
       endpoints,
       lastDiagnostics: endpoints.flatMap(endpoint => endpoint.lastError ? [endpoint.lastError] : []),
@@ -196,38 +212,43 @@ export class DesktopSyncService {
     if (failures.length) throw new AggregateError(failures, 'LAN peer synchronization failed')
   }
 
-  /** 共用时钟但独立执行，离线基线缺件时仍需云同步补回内容。 */
-  private pollMaintenance(): void {
-    let binding
+  /** 本地维护沿用分钟时钟，不受云轮询退避或写入事件影响。 */
+  private maintainLocal(space: string): void {
     try {
-      binding = this.deps.runtime.findBinding(this.deps.localAccountId())
-    } catch (error) {
-      // 读不到当前绑定时，两项任务都没有合法的目标空间。
-      console.error('Sync maintenance binding lookup failed:', error)
-      return
-    }
-    if (!binding) return
-    try {
-      this.deps.sessions.maintainLocal(binding.syncSpaceId)
+      this.deps.sessions.maintainLocal(space)
     } catch (error) {
       // 压缩失败保留原始异常和空间信息，不取消本轮独立的云端机会。
-      console.error('Local Sync maintenance failed:', binding.syncSpaceId, error)
+      console.error('Local Sync maintenance failed:', space, error)
     }
-    if (binding.lifecycleState !== 'ACTIVE') return
+  }
+
+  /** 网络恢复不依赖 LAN 开关，也不等待下一轮维护。 */
+  networkRestored(): void {
+    this.cloud.reset()
+    this.checkSchedule('online')
+  }
+
+  /** 延时写入事件可能跨越账户切换，不能唤醒其他账户的云端点。 */
+  private checkSchedule(reason: SyncWake, changedSpace?: string): void {
+    if (this.shutdown) return
     try {
-      this.refreshCloud(binding.syncSpaceId)
+      const binding = this.deps.runtime.findBinding(this.deps.localAccountId())
+      if (!binding || (reason === 'change' && changedSpace !== binding.syncSpaceId)) return
+      if (reason === 'timer') this.maintainLocal(binding.syncSpaceId)
+      if (binding.lifecycleState === 'ACTIVE') this.refreshCloud(binding.syncSpaceId, reason)
     } catch (error) {
       // 端点枚举或准入失败与已启动的异步网络任务分开诊断。
-      console.error('Cloud synchronization scheduling failed:', binding.syncSpaceId, error)
+      console.error('Cloud synchronization scheduling failed:', error)
     }
   }
 
   /** 复用维护时钟触发空闲云端点，不重复启动手动会话或盲重试需要用户处理的授权错误。 */
-  private refreshCloud(space: string): void {
+  private refreshCloud(space: string, reason: SyncWake): void {
     for (const endpoint of this.deps.state.listEndpoints(space)) {
       if (endpoint.kind !== 'SERVER' || !endpoint.enabled) continue
+      if (!this.cloud.due(endpoint.endpointId, reason === 'change')) continue
       if (endpoint.lastError && /Sync endpoint (401|403)|AUTH_REVOKED|SNAPSHOT_INCOMPATIBLE/.test(endpoint.lastError)) continue
-      void this.outbound.automatic(this.target(endpoint)).catch(error => {
+      void this.outbound.automatic(this.target(endpoint), undefined, reason).catch(error => {
         // 后台调用没有交互式错误接收者，保留网络和持久化失败的完整原因。
         console.error('Cloud synchronization failed:', error)
       })
@@ -247,8 +268,9 @@ export class DesktopSyncService {
     return this.endpoints.configureEndpoint(input)
   }
 
-  removeEndpoint(endpointId: string): Promise<void> {
-    return this.endpoints.removeEndpoint(endpointId)
+  async removeEndpoint(endpointId: string): Promise<void> {
+    await this.endpoints.removeEndpoint(endpointId)
+    this.cloud.reset(endpointId)
   }
 
   /** 注册长期公钥，返回与设备信息页相同的指纹。 */
@@ -269,7 +291,11 @@ export class DesktopSyncService {
     signal?.throwIfAborted()
     const endpoint = this.deps.state.findEndpoint(endpointId)
     if (!endpoint?.enabled) throw new Error(`Sync endpoint ${endpointId} is not enabled`)
-    return this.outbound.manual(this.target(endpoint), signal, beforeStart)
+    const target = this.target(endpoint)
+    return this.outbound.manual(target, signal, () => {
+      beforeStart?.()
+      if (!target.lan) this.cloud.reset(endpointId)
+    })
   }
 
   /** 在排队前固定发起账户和目标空间，执行时再核验绑定。 */
@@ -387,6 +413,7 @@ export class DesktopSyncService {
     const binding = this.deps.runtime.findBinding(localAccountId)
     if (!binding) throw new Error('Sync Space or device identity is not initialized')
     const revokeObject = this.authLedgerInstance.revokeMember(binding.syncSpaceId, deviceId, this.deps.signer)
+    this.cloud.changed(binding.syncSpaceId)
 
     // 授权已持久化即中止传输，不因本地展示状态写入失败而继续发送。
     const endpointId = lanEndpointId(this.deps.state, binding.syncSpaceId, deviceId)
@@ -418,6 +445,8 @@ export class DesktopSyncService {
   private async shutdownAll(): Promise<void> {
     const pending = this.lifetime.close()
     clearInterval(this.maintenanceTimer)
+    this.deps.runtime.outbox.onLocalWrite = undefined
+    this.cloud.close()
     const lan = this.lan.close()
     await finishAll([pending, this.outbound.close(), lan], 'Sync shutdown failed')
   }

@@ -1,13 +1,18 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { parseHTML } from 'linkedom'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SyncPairingReset } from '../../shared/sync-control'
 import type { PublicPairingStatusDto } from '../../shared/sync-pairing-status'
+import i18n from './i18n'
 import { SyncSettingsPanel } from './SyncSettingsPanel'
 
 /** 使用真实 React 页面，仅控制 Electron 消息的到达顺序。 */
 let root: Root | undefined
+
+beforeEach(async () => {
+  await i18n.changeLanguage('zh')
+})
 
 afterEach(async () => {
   await act(() => root?.unmount())
@@ -28,7 +33,7 @@ function deferred<T>() {
 function status() {
   const server = { kind: 'SERVER', syncSpaceId: 'space', enabled: true, endpointId: 'cloud', url: 'https://host/root' }
   return { localAccountId: 1, deviceId: 'desktop', syncSpaceId: 'space', lifecycleState: 'ACTIVE',
-    isLanRequested: true, isLanEnabled: true, lanPort: 8787, endpoints: [server] }
+    isOwner: true, isLanRequested: true, isLanEnabled: true, lanPort: 8787, endpoints: [server] }
 }
 
 /** 主进程短回执只需暴露页面消费的计数。 */
@@ -156,19 +161,45 @@ it.each(['http://nas/root/%E6%B5%8B', 'https://nas/proxy', 'nas/proxy'])('保留
   const syncNow = vi.fn()
   const { reset } = await mount({ configureSyncEndpoint, syncNow })
   await act(() => {
-    fill('同步服务器地址', url)
+    fill('同步服务器地址', 'https://nas')
     fill('服务器初始化令牌', 'one-time-input')
+    fill('代理令牌', 'proxy-only')
   })
+  await act(() => fill('同步服务器地址', url))
+  expect(document.querySelector<HTMLInputElement>('[aria-label="服务器初始化令牌"]')!.value).toBe('one-time-input')
+  expect(document.querySelector<HTMLInputElement>('[aria-label="代理令牌"]')!.value).toBe('proxy-only')
   await act(async () => button('连接并同步').click())
   expect(configureSyncEndpoint).toHaveBeenCalledWith(expect.objectContaining({
-    url: url.includes('://') ? url : 'https://' + url, setupToken: 'one-time-input'
+    url: url.includes('://') ? url : 'https://' + url, setupToken: 'one-time-input', accessToken: 'proxy-only'
   }))
   expect(document.querySelector<HTMLInputElement>('[aria-label="服务器初始化令牌"]')!.value).toBe('')
+  expect(document.querySelector<HTMLInputElement>('[aria-label="代理令牌"]')!.value).toBe('')
   await act(async () => {
     reset('ACCOUNT')
     configured.resolve({ endpointId: 'old' })
   })
   expect(syncNow).not.toHaveBeenCalled()
+})
+
+it('设备列表为空时仍按本机 OWNER 状态切换初始化入口，保留地址和代理令牌', async () => {
+  const getSyncStatus = vi.fn().mockResolvedValueOnce(status()).mockResolvedValue({ ...status(), isOwner: false })
+  const configureSyncEndpoint = vi.fn(async () => ({ endpointId: 'cloud' }))
+  await mount({ getSyncStatus, configureSyncEndpoint, syncNow: async () => result() })
+  expect(document.querySelector('[aria-label="服务器初始化令牌"]')).not.toBeNull()
+  expect(document.body.textContent).toContain('仅空间创建者首次连接空服务器时需要初始化令牌')
+  await act(() => {
+    fill('同步服务器地址', 'nas')
+    fill('服务器初始化令牌', 'one-time-input')
+    fill('代理令牌', 'proxy-only')
+  })
+  await act(async () => button('立即同步').click())
+  expect(document.querySelector('[aria-label="服务器初始化令牌"]')).toBeNull()
+  expect(document.body.textContent).toContain('请填写空间创建者已初始化的服务器地址')
+  expect(document.body.textContent).not.toContain('首次初始化只发送初始化凭据')
+  await act(async () => button('连接并同步').click())
+  expect(configureSyncEndpoint).toHaveBeenCalledWith(expect.objectContaining({
+    url: 'https://nas', setupToken: undefined, accessToken: 'proxy-only'
+  }))
 })
 
 it('关 LAN 时先到达的会话失效事件不得清掉开关错误和云地址', async () => {
@@ -365,4 +396,14 @@ it('五类历史清楚区分运行、失败、成功、积压和等待稳定', a
   for (const text of ['进行中', '同步快照', '附件写入失败', '2.0 KiB', '成功', '仍有内容待同步', '等待 OWNER 确认稳定历史']) {
     expect(document.body.textContent).toContain(text)
   }
+})
+
+it('英文同步面板的入口、辅助标签和输入提示均不含中文', async () => {
+  await i18n.changeLanguage('en')
+  await mount()
+  expect(button('Connect and sync')).toBeDefined()
+  expect(button('Scan for nearby devices')).toBeDefined()
+  const panel = document.querySelector('.sync-settings-pane')!
+  expect(panel.textContent).toContain('Sync history')
+  expect(panel.innerHTML).not.toMatch(/\p{Script=Han}/u)
 })

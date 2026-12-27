@@ -2212,6 +2212,11 @@ function registerIpcHandlers(): void {
     assertTrustedSender(event)
     await shell.openExternal(validateExternalHttpUrl(url))
   })
+  // 主窗口恢复联网时通知云调度；不恢复用户手动关闭的 LAN。
+  ipcMain.handle(IPC_CHANNELS.syncNetworkRestored, event => {
+    assertTrustedSender(event)
+    desktopSyncService?.networkRestored()
+  })
   ipcMain.handle(IPC_CHANNELS.getSyncStatus, (event) => {
     assertTrustedSender(event)
     if (!desktopSyncService) throw new Error('Sync service is not ready')

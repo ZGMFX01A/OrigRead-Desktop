@@ -29,7 +29,7 @@ export type { SyncHttpEndpointOptions } from './sync-http-request'
 import { SyncLanPeerTlsClient } from './sync-lan-tls'
 import { SyncEndpointUrl, syncPathSegment } from './sync-endpoint-url'
 import { responseWithDeadline } from './sync-response-deadline'
-import { SYNC_COMPATIBILITY_VERSION } from '../../shared/sync-protocol'
+import { MAX_SNAPSHOT_BODY_BYTES, SYNC_COMPATIBILITY_VERSION } from '../../shared/sync-protocol'
 import { requireSyncCompatibility } from './sync-compatibility'
 import type { SyncPagedSnapshotManifest, SyncSnapshotBytePage, SyncSnapshotPageStatus } from '../../shared/sync-paged-snapshot'
 
@@ -135,7 +135,13 @@ export class SyncHttpEndpointSession implements SyncEndpointSession {
   }
 
   async pushSnapshot(snapshot: SyncSnapshotBundleWire): Promise<void> {
-    await this.request(`/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(snapshot.snapshotBundleId)}`, { method: 'PUT', body: JSON.stringify(snapshot) })
+    // 先检查序列化后的字节数，避免代理在应用返回诊断之前截断大包。
+    const body = JSON.stringify(snapshot)
+    if (Buffer.byteLength(body) > MAX_SNAPSHOT_BODY_BYTES) {
+      throw new Error('快照超过 v1 单包上限 64 MiB，无法上传。请先通过局域网同步大库。')
+    }
+    await this.request(`/v1/spaces/${syncPathSegment(this.options.syncSpaceId)}/snapshots/${syncPathSegment(snapshot.snapshotBundleId)}`,
+      { method: 'PUT', body })
   }
 
   async getLatestSnapshotStreamManifest(

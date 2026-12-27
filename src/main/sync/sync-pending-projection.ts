@@ -1,6 +1,7 @@
 import type { SyncBlobUploadReservation, SyncCoverage } from '../../shared/sync-protocol'
 import type { SyncOperationRecord } from '../../shared/sync-runtime'
 import { actorIsolated } from './sync-actor-integrity'
+import { readSnapshotInstallReady } from './sync-snapshot-install-journal'
 import { dependenciesSatisfied } from './sync-apply-dependencies'
 import { authorizeOperation, checkpointFor } from './sync-operation-authorization'
 import { recoverLegacyJoin, type MissingParent } from './sync-legacy-join'
@@ -79,7 +80,7 @@ export function projectPending(context: ApplyContext, inbox: SyncInboxRecord, no
         confirmLocalOperation(context, operation, now)
         return 'APPLIED'
       }
-      if (inbox.sequence !== processed + 1 || !ready(runtime, operation)) return 'DEFERRED'
+      if (!canProjectSequence(context, inbox, processed) || !ready(runtime, operation)) return 'DEFERRED'
       projecting = true
       return projectRemote(context, operation, now)
     })
@@ -88,6 +89,16 @@ export function projectPending(context: ApplyContext, inbox: SyncInboxRecord, no
     if (!projecting) throw error
     return afterRollback(context, inbox, { error, now })
   }
+}
+
+/** 首次云拉取可能先收日志、后安装创世基线。安装使游标前移，但先前待决的原件仍要逐条鉴权、投影。 */
+function canProjectSequence({ runtime, state }: ApplyContext, row: SyncInboxRecord, processed: number): boolean {
+  if (row.sequence === processed + 1) return true
+  if (row.sequence > processed || runtime.findBindingBySpace(row.syncSpaceId)?.lifecycleState !== 'STAGING') return false
+  const installed = readSnapshotInstallReady(runtime.databaseHandle(), row.syncSpaceId)
+  if (!installed?.installedLanes.includes(row.replicationLaneId)) return false
+  const snapshot = state.getCoverageByKind(row.syncSpaceId, 'snapshot')
+  return row.sequence <= (snapshot[row.replicationLaneId]?.[row.actorIncarnationId] ?? 0)
 }
 
 /** 首次投影已完整回滚；只有实际缺少父行时才检查旧版入组的反序段。 */

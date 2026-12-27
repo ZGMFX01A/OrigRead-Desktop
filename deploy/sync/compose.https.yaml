@@ -9,6 +9,7 @@ services:
     user: "101:101"
     entrypoint: ["nginx", "-g", "daemon off;"]
     read_only: true
+    restart: unless-stopped
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     tmpfs: [/tmp]

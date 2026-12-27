@@ -20,6 +20,8 @@
 .sync-card { background: var(--surface); border-radius: 10px; padding: 14px 16px; border: 1px solid var(--border); }
 .sync-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sync-grow { flex: 1; min-width: 0; }
+.sync-proxy summary { cursor: pointer; color: var(--muted); }
+.sync-proxy[open] summary { margin-bottom: 8px; }
 .sync-actions { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .sync-empty { text-align: center; padding: 20px; color: var(--muted); background: var(--surface-muted); border-radius: 8px; }
 .sync-notices { position: sticky; top: 0; z-index: 1; max-height: 36vh; overflow: auto; }

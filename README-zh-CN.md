@@ -85,6 +85,15 @@ AI 面板可以放在正文左侧或右侧，拖动边缘就能调整宽度。�
 
 这些都可以按需配置。日常订阅、全文提取和阅读无需 AI，先读起来，遇到需要它的时候再用就好。进阶设置见 [AI、搜索与工具指南](AI_MCP_SKILLS-zh-CN.md)。
 
+### 多端同步（OrigRead Sync）
+
+在手机上收藏的文章，回到电脑上也能找到。使用本地账户（Local），可在 Android（OrigRead / OrigRead X）与桌面端之间，或在多台电脑之间，双向同步订阅、分组、文章的已读与收藏状态、配置和 AI 对话历史。
+
+- **局域网直连**：在两台设备上核对安全码，确认配对后通过 TLS 传输。大库支持分页快照，无需架设服务器。
+- **自建同步服务器**：按[部署指南](docs/sync-server.md)使用 `deploy/sync/compose.yaml`，优先从 GHCR 拉取 Docker 双架构镜像（`linux/amd64`、`linux/arm64`），也可从源码本地构建。镜像在 **Sync Server Image** 工作流成功发布后可用。可以在可信局域网内使用 HTTP，也可以通过已有 Nginx 的 HTTPS 子路径或独立 HTTPS 域名访问。手机或电脑都能作为空间创建者（OWNER），首次用初始化令牌在空服务器上建立空间。其他设备配对后连接同一地址，无需填写该令牌。
+
+v1 通过设备签名、时间戳和随机数防止冒名和请求重放。同步内容**未做端到端加密**，服务器可读取。云端单包快照上限为 **64 MiB**，超出时可用局域网分页同步。具体步骤见[多端同步操作手册](USER_GUIDE-zh-CN.md#用本地账户做多端同步)。
+
 ## 下载与开始使用
 
 从 [GitHub Releases](https://github.com/ZGMFX01A/OrigRead-Desktop/releases/latest) 选择与你的系统匹配的安装包：

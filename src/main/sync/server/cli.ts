@@ -37,13 +37,10 @@ function maintain(action: string, target: Volume): void {
   }
 }
 
-/** 生产卷不会因挂载遗漏而自动初始化。旧开发入口仍接受显式 DB 和附件路径。 */
+/** 所有命令共用实例标记和独占卷锁，挂载遗漏时禁止自动建库。 */
 async function run(): Promise<void> {
   const action = process.argv[2] ?? 'serve'
   const root = process.env.SYNC_SERVER_ROOT
-  if (!root && action === 'serve' && process.env.SYNC_SERVER_DB) {
-    return serve({ databasePath: process.env.SYNC_SERVER_DB, blobDirectory: process.env.SYNC_SERVER_BLOBS }, () => {})
-  }
   if (!root) throw new Error('SYNC_SERVER_ROOT must name a mounted data directory')
   const target = volume(resolve(root), process.env.SYNC_SERVER_INSTANCE ?? '')
   const lock = lockVolume(target)

@@ -19,6 +19,8 @@ export interface OutboundAttempt {
 }
 
 type RunResult = SyncDesktopRunResult & Pick<SyncSessionRunResult, 'status'>
+/** 轮询只取空闲机会，写入和恢复联网分别有不同的续跑条件。 */
+export type SyncWake = 'timer' | 'online' | 'change'
 type WaitingRun = {
   target: OutboundTarget
   signal?: AbortSignal
@@ -35,6 +37,7 @@ interface Lane {
   running?: Promise<void>
   pause?: () => Promise<void>
   timer?: ReturnType<typeof setTimeout>
+  changedDuringRun?: boolean
 }
 
 /** 同一端点只允许一个实际执行者；停止时既等业务终态，也等传输释放。 */
@@ -63,9 +66,14 @@ export class SyncOutboundQueue {
     })
   }
 
-  /** 自动扫描只争取空闲机会，不积压在手动任务或已有续跑之后。 */
-  async automatic(target: OutboundTarget, signal?: AbortSignal): Promise<void> {
-    if (this.lanes.has(target.endpointId)) return
+  /** 普通轮询跳过忙端点。写入晚于本轮切点时，合并成一次成功后续跑，不排队重试故障端点。 */
+  async automatic(target: OutboundTarget, signal?: AbortSignal, wake: SyncWake = 'timer'): Promise<void> {
+    const lane = this.lanes.get(target.endpointId)
+    if (lane) {
+      if (wake === 'change' && lane.running) lane.changedDuringRun = true
+      // 旧连接可能在 online 事件之后才报错。保留一次新连接机会，已有等待者或续跑时复用它。
+      if (wake !== 'online' || lane.waiting.length || lane.timer) return
+    }
     await this.manual(target, signal)
   }
 
@@ -86,6 +94,7 @@ export class SyncOutboundQueue {
     request.signal?.removeEventListener('abort', request.cancel)
     clearTimeout(lane.timer)
     lane.timer = undefined
+    lane.changedDuringRun = false
     lane.running = Promise.resolve().then(() => this.perform(lane, request))
   }
 
@@ -100,7 +109,7 @@ export class SyncOutboundQueue {
       request.beforeStart?.()
       const result = await this.execute({ target, signal, onPause: pause => { lane.pause = pause } })
       signal.throwIfAborted()
-      if (result.status === 'MORE_WORK') this.schedule(lane, request)
+      if (result.status === 'MORE_WORK' || lane.changedDuringRun) this.schedule(lane, request)
       request.resolve(result)
     } catch (error) {
       // 运行错误完整交还发起者；停止期间的复合清理错误还须交给退出调用者。

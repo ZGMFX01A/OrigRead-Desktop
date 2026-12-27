@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next'
 import { Laptop, Link2, Radio, RefreshCw, Shield, ShieldCheck, Smartphone, Tablet } from 'lucide-react'
 import { useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -23,20 +24,21 @@ function verifiedDevice(peer: SyncPeerCandidate, { status, state }: LanProps) {
 
 /** 手动探测可直接连接已配对地址；只有新握手要求本机监听已就绪。 */
 export function SyncLanSettings(props: LanProps): React.JSX.Element {
+  const { t } = useTranslation()
   const { state, status, controller } = props
   const scanning = !!state.busy.scan
   const canProbe = !!status.syncSpaceId && !!status.deviceId && status.lifecycleState !== 'PAUSED'
   return <>
     <section className="settings-section">
       <div className="sync-row">
-        <h3 className="sync-grow"><Radio size={18} />附近局域网设备</h3>
+        <h3 className="sync-grow"><Radio size={18} />{t('syncNearby')}</h3>
         <button type="button" className="button button-primary" disabled={scanning} onClick={() => void controller.scan()}>
           <RefreshCw size={13} className={scanning ? 'spin' : ''} />
-          {scanning ? '扫描中...' : '扫描附近设备'}
+          {scanning ? t('syncScanning') : t('syncScan')}
         </button>
       </div>
       {state.peers.length === 0 && <div className="sync-empty">
-        {scanning ? '正在通过 mDNS/DNS-SD 搜索附近设备...' : '暂未发现附近局域网节点，请确认两端处于同一局域网并已开启局域网同步'}
+        {scanning ? t('syncDiscovering') : t('syncNoPeers')}
       </div>}
       {state.peers.map(peer => <Peer key={peer.endpointId} peer={peer} context={props}
         canPair={canProbe && !!status.isLanEnabled} />)}
@@ -48,6 +50,7 @@ export function SyncLanSettings(props: LanProps): React.JSX.Element {
 
 /** 可信端点停用时明确说明，不按 ID 片段猜测，也不误发起配对。 */
 function Peer({ peer, context, canPair }: { peer: SyncPeerCandidate; context: LanProps; canPair: boolean }): React.JSX.Element {
+  const { t } = useTranslation()
   const { status, state, controller, pairing } = context
   const trusted = verifiedDevice(peer, context)
   const endpoint = status.endpoints.find(item => item.syncSpaceId === status.syncSpaceId &&
@@ -57,11 +60,11 @@ function Peer({ peer, context, canPair }: { peer: SyncPeerCandidate; context: La
     {trusted ?
       <button type="button" className="button button-secondary" disabled={!endpoint?.enabled || !!state.busy.transfer}
         onClick={() => endpoint && void controller.sync(endpoint.endpointId)}>
-        {endpoint?.enabled ? '立即同步' : '端点不可用'}
+        {endpoint?.enabled ? t('syncEndpointNow') : t('syncUnavailable')}
       </button> :
       <button type="button" className="button button-primary" disabled={!canPair || !!pairing.busy}
-        title={canPair ? undefined : '请先初始化本机并开启局域网同步'} onClick={() => void pairing.initiate(peer)}>
-        发起配对
+        title={canPair ? undefined : t('syncPairPrerequisite')} onClick={() => void pairing.initiate(peer)}>
+        {t('syncPair')}
       </button>}
   </div>
 }
@@ -70,25 +73,27 @@ function Peer({ peer, context, canPair }: { peer: SyncPeerCandidate; context: La
 function PeerIdentity({ peer, trusted }: {
   peer: SyncPeerCandidate; trusted?: SyncTrustedDeviceSummary
 }): React.JSX.Element {
+  const { t } = useTranslation()
   return <div className="sync-grow">
-    <strong>{trusted?.displayName ?? peer.displayName}</strong> {trusted && <span>已信任</span>}
-    <div className="sync-meta">地址: {peer.host}:{peer.port}
-      {trusted ? ` · 设备 ID: ${trusted.deviceId}` : ` · 发现 ID: ${peer.deviceId}`}
+    <strong>{trusted?.displayName ?? peer.displayName}</strong> {trusted && <span>{t('syncTrusted')}</span>}
+    <div className="sync-meta">{t('syncAddress')} {peer.host}:{peer.port}
+      {trusted ? <> · {t('syncDeviceId')} {trusted.deviceId}</> : <> · {t('syncDiscoveryId')} {peer.deviceId}</>}
     </div>
   </div>
 }
 
 /** 仅保存输入中的地址，成功连接后清空。 */
 function ManualConnection({ controller, disabled }: { controller: SyncSettingsController; disabled: boolean }): React.JSX.Element {
+  const { t } = useTranslation()
   const [address, setAddress] = useState('')
   return <section className="settings-section">
-    <h3><Link2 size={18} />手动连接对端 (IP / 域名)</h3>
+    <h3><Link2 size={18} />{t('syncManualTitle')}</h3>
     <div className="sync-row">
-      <input type="text" className="input sync-grow" aria-label="手动连接地址" disabled={disabled}
-        placeholder="输入目标主机 (如 192.168.1.15:8787 或 http://192.168.1.15:8787)"
+      <input type="text" className="input sync-grow" aria-label={t('syncManualAddress')} disabled={disabled}
+        placeholder={t('syncManualHint')}
         value={address} onChange={event => setAddress(event.target.value)} />
       <button type="button" className="button button-secondary" disabled={disabled || !address.trim()}
-        onClick={() => void controller.manual(address, () => setAddress(''))}>连接</button>
+        onClick={() => void controller.manual(address, () => setAddress(''))}>{t('syncConnect')}</button>
     </div>
   </section>
 }
@@ -104,43 +109,45 @@ function PlatformIcon({ platform }: { platform: string }): React.JSX.Element {
 function TrustedDevices({ devices, controller, revoking }: {
   devices: SyncTrustedDeviceSummary[]; controller: SyncSettingsController; revoking: boolean
 }): React.JSX.Element {
+  const { t } = useTranslation()
   const count = devices.filter(device => device.trustState === 'TRUSTED').length
-  const labels = { TRUSTED: '已信任', PROVISIONAL: '待确认', REVOKED: '已撤销' }
+  const labels = { TRUSTED: t('syncTrusted'), PROVISIONAL: t('syncProvisional'), REVOKED: t('syncRevoked') }
   // 只在用户明确确认后提交撤销。
   function confirmRevoke(device: SyncTrustedDeviceSummary): void {
-    if (window.confirm(`确定撤销设备“${device.displayName}”的权限？撤销后该设备将无法同步新增数据。`)) {
+    if (window.confirm(t('syncConfirmRevoke', { name: device.displayName }))) {
       void controller.revoke(device.deviceId)
     }
   }
   return <section className="settings-section">
-    <h3><Shield size={18} />已受信任设备 ({count})</h3>
-    {!devices.length && <div className="sync-empty">尚未配对任何设备。配对后可自动同步变更。</div>}
+    <h3><Shield size={18} />{t('syncTrustedTitle', { total: count })}</h3>
+    {!devices.length && <div className="sync-empty">{t('syncNoDevices')}</div>}
     {devices.map(device => <div key={device.id} className="sync-row sync-card">
       <div className="sync-grow">
         <div className="sync-row">
           <PlatformIcon platform={device.platform} /><strong>{device.displayName}</strong>
           <span>[{device.platform}] {labels[device.trustState]} {device.isOwner && '· OWNER'}</span>
         </div>
-        <div className="sync-meta">指纹: <code>{device.fingerprint}</code></div>
-        <div className="sync-meta">配对时间: {new Date(device.pairedAt).toLocaleString()}</div>
+        <div className="sync-meta">{t('syncFingerprint')} <code>{device.fingerprint}</code></div>
+        <div className="sync-meta">{t('syncPairedAt')} {new Date(device.pairedAt).toLocaleString()}</div>
       </div>
       {device.canRevoke && <button type="button" className="button button-danger" disabled={revoking}
-        onClick={() => confirmRevoke(device)}>撤销权限</button>}
+        onClick={() => confirmRevoke(device)}>{t('syncRevoke')}</button>}
     </div>)}
   </section>
 }
 
 /** 根据握手角色展示双方指纹，验证码始终来自当前公开会话。 */
 function Fingerprints({ session }: { session: PublicPairingStatusDto }): React.JSX.Element {
+  const { t } = useTranslation()
   const initiator = session.role === 'INITIATOR'
   return <>
     <ShieldCheck size={36} />
-    <h3>确认配对安全代码</h3>
-    <p>请核对对方屏幕上的验证码与指纹是否完全一致</p>
+    <h3>{t('syncVerifyCode')}</h3>
+    <p>{t('syncVerifyHint')}</p>
     <code className="sync-sas">{session.sas}</code>
-    <div>对端设备: {session.peerDisplayName} ({session.peerPlatform})</div>
-    <div>对端指纹: <code>{initiator ? session.responderFingerprint : session.initiatorFingerprint}</code></div>
-    <div>本机指纹: <code>{initiator ? session.initiatorFingerprint : session.responderFingerprint}</code></div>
+    <div>{t('syncPeer')} {session.peerDisplayName} ({session.peerPlatform})</div>
+    <div>{t('syncPeerFingerprint')} <code>{initiator ? session.responderFingerprint : session.initiatorFingerprint}</code></div>
+    <div>{t('syncLocalFingerprint')} <code>{initiator ? session.initiatorFingerprint : session.responderFingerprint}</code></div>
   </>
 }
 
@@ -148,23 +155,24 @@ function Fingerprints({ session }: { session: PublicPairingStatusDto }): React.J
 export function SyncPairingDialog({ session, pairing }: {
   session: PublicPairingStatusDto; pairing: SyncPairing
 }): React.JSX.Element {
+  const { t } = useTranslation()
   const waiting = session.status === 'WAITING_PEER'
   const error = session.failureMessage
   // 设置页切换动画会改变 fixed 的定位父级；验证码必须始终位于可视区域。
   return createPortal(<div className="sync-settings-pane sync-pairing-backdrop">
-    <div className="sync-pairing-dialog" role="dialog" aria-modal="true" aria-label="设备配对">
+    <div className="sync-pairing-dialog" role="dialog" aria-modal="true" aria-label={t('syncPairing')}>
       {waiting ? <>
-        <h3>等待对方完成配对确认</h3>
-        <div>对端设备: {session.peerDisplayName} ({session.peerPlatform})</div>
-        <div>设备 ID: <code>{session.peerDeviceId}</code></div>
-        {!error && <p>正在等待对端完成授权并返回签名回执。</p>}
+        <h3>{t('syncWaitPeer')}</h3>
+        <div>{t('syncPeer')} {session.peerDisplayName} ({session.peerPlatform})</div>
+        <div>{t('syncDeviceId')} <code>{session.peerDeviceId}</code></div>
+        {!error && <p>{t('syncWaitReceipt')}</p>}
       </> : <Fingerprints session={session} />}
       {error && <p role="alert">{error}</p>}
       <div className="sync-row">
         <button type="button" className="button button-secondary sync-grow" disabled={pairing.busy === 'cancel'}
-          onClick={pairing.cancel}>{waiting ? '取消' : '不一致 / 取消'}</button>
+          onClick={pairing.cancel}>{waiting ? t('syncCancel') : t('syncMismatch')}</button>
         <button type="button" className="button button-primary sync-grow" disabled={!!pairing.busy}
-          onClick={pairing.confirm}>{waiting ? '重试确认' : '确认一致'}</button>
+          onClick={pairing.confirm}>{waiting ? t('syncRetryConfirm') : t('syncMatch')}</button>
       </div>
     </div>
   </div>, document.body)

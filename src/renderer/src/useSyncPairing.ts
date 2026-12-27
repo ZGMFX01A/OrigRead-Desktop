@@ -1,3 +1,4 @@
+import i18n from 'i18next'
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { OrigReadDesktopApi } from '../../shared/contracts'
 import type { SyncDiscoveredPeer } from '../../shared/sync-protocol'
@@ -7,14 +8,14 @@ import type { SyncNotice, SyncSettingsController } from './syncSettingsState'
 /** 主进程可能已完成本地授权，但回执或通知失败不能表现为已完成。 */
 function pairingNotice(session: Session): SyncNotice | null {
   if (session.status === 'CANCELLED' && session.cancellationOrigin === 'PEER') {
-    return { type: 'info', message: session.failureMessage ?? '对端已取消配对' }
+    return { type: 'info', message: session.failureMessage ?? i18n.t('syncPeerCancelled') }
   }
   if (session.failureMessage) return { type: 'error', message: session.failureMessage }
   switch (session.status) {
-    case 'CONFIRMED': return { type: 'success', message: '设备信任已保存，双方可开始同步' }
-    case 'CANCELLED': return { type: 'info', message: '已取消配对' }
-    case 'REJECTED': return { type: 'error', message: '对方已拒绝配对' }
-    case 'EXPIRED': return { type: 'error', message: '配对请求已过期' }
+    case 'CONFIRMED': return { type: 'success', message: i18n.t('syncPairSuccess') }
+    case 'CANCELLED': return { type: 'info', message: i18n.t('syncPairCancelled') }
+    case 'REJECTED': return { type: 'error', message: i18n.t('syncPairRejected') }
+    case 'EXPIRED': return { type: 'error', message: i18n.t('syncPairExpired') }
     default: return null
   }
 }
@@ -62,7 +63,7 @@ class PairingQueue {
       // 列表失败只报告给当前账户，不关闭已经从事件恢复的验证码。
       if (this.restoring !== updates) return
       this.restoring = undefined
-      this.notice = { type: 'error', message: `读取配对会话失败: ${String(error)}` }
+      this.notice = { type: 'error', message: i18n.t('syncSessionsError', { error: String(error) }) }
       this.display()
     })
     return () => {
@@ -138,8 +139,8 @@ class PairingQueue {
 
   /** 发起失败没有会话，确认或取消失败则保留当前验证码供重试。 */
   private reportError(id: string | undefined, kind: PairAction, error: unknown): void {
-    const labels = { initiate: '发起配对', confirm: '确认配对', cancel: '取消配对' }
-    const message = `${labels[kind]}失败: ${String(error)}`
+    const labels = { initiate: 'syncPairError', confirm: 'syncConfirmError', cancel: 'syncCancelError' }
+    const message = i18n.t(labels[kind], { error: String(error) })
     const session = id && this.sessions.get(id)
     if (!session) this.notice = { type: 'error', message }
     else if (!session.failureMessage) this.sessions.set(session.sessionId, { ...session, failureMessage: message })

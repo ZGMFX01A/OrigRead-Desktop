@@ -34,6 +34,8 @@ export interface SyncDesktopStatus {
   syncSpaceId: string | null
   lifecycleState: string | null
   deviceId: string | null
+  /** 本机创建了空间根且仍为当前 OWNER，可初始化云服务器。 */
+  isOwner: boolean
   coverage: SyncCoverageVector | null
   endpoints: SyncEndpointConfig[]
   lastDiagnostics: string[]

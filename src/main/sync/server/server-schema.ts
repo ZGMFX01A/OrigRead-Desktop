@@ -11,6 +11,12 @@ export function migrateServer(database: DatabaseSync): void {
     const version = Number(database.prepare('PRAGMA user_version').get()!.user_version)
     if (version > SERVER_SCHEMA) throw new Error('Sync Server database requires a newer release')
     if (version === 0) initialize(database)
+    // 旧 schema 1 也需要更新索引。按空间顺序读取前缀时不再回表加载正文。
+    database.exec(`
+      CREATE INDEX IF NOT EXISTS sync_server_operations_prefix_idx
+        ON sync_server_operations(sync_space_id,replication_lane_id,actor_incarnation_id,sequence,state);
+      DROP INDEX IF EXISTS sync_server_operations_space_lane_actor_idx;
+    `)
   })
 }
 
@@ -47,8 +53,6 @@ function initializeReplication(database: DatabaseSync): void {
         operation_json TEXT NOT NULL, created_at INTEGER NOT NULL,
         UNIQUE(actor_incarnation_id,replication_lane_id,sequence)
       ) STRICT;
-      CREATE INDEX IF NOT EXISTS sync_server_operations_space_lane_actor_idx
-        ON sync_server_operations(sync_space_id,replication_lane_id,actor_incarnation_id,sequence);
       CREATE TABLE IF NOT EXISTS sync_server_snapshots (
         snapshot_bundle_id TEXT PRIMARY KEY, sync_space_id TEXT NOT NULL, snapshot_class TEXT NOT NULL,
         captured_at INTEGER NOT NULL, root_hash TEXT NOT NULL, snapshot_json TEXT NOT NULL, created_at INTEGER NOT NULL
