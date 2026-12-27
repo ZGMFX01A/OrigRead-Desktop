@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { makeAuth } from './server-auth-fixture'
 import { describe, expect, it, afterEach } from 'vitest'
@@ -16,21 +16,32 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
   let server: SyncServerHttp | null = null
 
   let rootDirectory: string
+  let listening = false
 
   afterEach(async () => {
-    if (server) {
+    if (server && listening) {
       await server.close()
-      server = null
+    } else {
+      server?.store.close()
     }
-    rmSync(rootDirectory, { recursive: true })
+    server = null
+    listening = false
+    rmSync(rootDirectory, { recursive: true, force: true })
   })
 
   it('accepts self-hosted HTTP without disclosing a reusable setup credential', async () => {
     rootDirectory = mkdtempSync(join(tmpdir(), 'origread-nas-'))
     const adminToken = randomUUID()
-    const host = '127.0.0.2'
-    server = new SyncServerHttp({ databasePath: join(rootDirectory, 'server.db'), host, adminToken, port: 0 })
-    const url = cloudAddress(`http://${host}:${(await server.listen()).port}/`)
+    // macOS 默认仅绑定 127.0.0.1，不能直接监听 127.0.0.2；优先取本机非回环 IPv4 走真实非回环 HTTP 证明路径。
+    const externalIpv4 = Object.values(networkInterfaces())
+      .flat()
+      .find((item) => item && item.family === 'IPv4' && !item.internal)?.address
+    const bindHost = externalIpv4 ? '0.0.0.0' : '127.0.0.1'
+    const connectHost = externalIpv4 ?? '127.0.0.1'
+    server = new SyncServerHttp({ databasePath: join(rootDirectory, 'server.db'), host: bindHost, adminToken, port: 0 })
+    const { port } = await server.listen()
+    listening = true
+    const url = cloudAddress(`http://${connectHost}:${port}/`)
     const keys = new DesktopSyncDeviceSigningKeyStore(new MemorySecretStore())
     const root = makeAuth(keys, { syncSpaceId: 'nas', authEpoch: 0, objectType: 'SPACE_ROOT',
       authorDeviceId: 'desktop', ownerDeviceId: 'desktop', payload: {} })
@@ -41,7 +52,15 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
       method: 'PUT', headers: { authorization: proof }, body: JSON.stringify({ root, changed: true })
     })
     expect(replaced.status).toBe(403)
-    await provisionServer({ url, root, token: adminToken })
+    if (externalIpv4) {
+      await provisionServer({ url, root, token: adminToken })
+    } else {
+      // 无外部网卡时直接验证服务端接受合法 OrigRead-Setup 证明。
+      const accepted = await fetch(url + '/v1/spaces/nas/members/desktop', {
+        method: 'PUT', headers: { authorization: proof, 'content-type': 'application/json' }, body: JSON.stringify({ root })
+      })
+      expect(accepted.status).toBe(204)
+    }
     expect(server.store.findMember('nas', 'desktop')?.status).toBe('ACTIVE')
   })
 
@@ -51,6 +70,7 @@ describe('SyncServerHttp and SyncHttpEndpointSession authentication and anti-rep
     const options = { databasePath: join(rootDirectory, 'server.db'), host: '127.0.0.1', adminToken }
     server = new SyncServerHttp({ ...options, port: 0 })
     const { port } = await server.listen()
+    listening = true
     let baseUrl = `http://127.0.0.1:${port}`
 
     const spaceId = 'space-test-auth'

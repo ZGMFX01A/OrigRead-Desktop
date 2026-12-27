@@ -7,6 +7,7 @@ import { ElectronSecretStore } from './secret-store'
 
 vi.mock('electron', () => ({ safeStorage: {
   isEncryptionAvailable: vi.fn(() => true),
+  getSelectedStorageBackend: vi.fn(() => 'gnome_libsecret'),
   encryptString: vi.fn((value: string) => Buffer.from(value)),
   decryptString: vi.fn((value: Buffer) => value.toString())
 } }))
@@ -18,6 +19,7 @@ const dirs: string[] = []
 afterEach(() => {
   vi.restoreAllMocks()
   vi.mocked(safeStorage.isEncryptionAvailable).mockReturnValue(true)
+  vi.mocked(safeStorage.getSelectedStorageBackend).mockReturnValue('gnome_libsecret')
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 function setup() {
