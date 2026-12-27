@@ -41,16 +41,10 @@ export class DesktopOperationBuilder {
         const operation = this.buildOperation(outbox, actor, now)
         this.persistIdempotently(operation)
         for (const ref of operationBlobRefs(operation)) {
-          this.blobs.addReference(
-            operation.syncSpaceId,
-            operation.replicationLaneId,
-            '__operation__',
-            operation.operationId,
-            0,
-            `payload:${ref.referenceKind}`,
-            ref.manifest.hash,
-            now
-          )
+          this.blobs.addReference(operation.syncSpaceId, {
+            replicationLaneId: operation.replicationLaneId, ownerEntityType: '__operation__', ownerEntitySyncId: operation.operationId,
+            ownerEntityGeneration: 0, referenceKind: `payload:${ref.referenceKind}`, hash: ref.manifest.hash
+          }, now)
         }
         this.runtime.outbox.markOutboxBuilt(outbox.outboxId, now)
       }

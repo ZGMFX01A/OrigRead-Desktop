@@ -37,12 +37,13 @@ export function deleteHistoryOperation(stores: HistoryStores, operation: SyncOpe
 export function materializeHistoryDeletion(stores: Storage, target: HistoryTombstone): void {
   const { syncSpaceId, entitySyncId, generation } = target
   const type = target.entityType as SyncEntityType
-  stores.blobs.removeOwnerReferences(syncSpaceId, 'AI_HISTORY', type, entitySyncId, generation)
+  const owner = { replicationLaneId: 'AI_HISTORY', ownerEntityType: type, ownerEntitySyncId: entitySyncId }
+  stores.blobs.removeOwnerReferences(syncSpaceId, { ...owner, ownerEntityGeneration: generation })
   const mapping = stores.identities.findBySyncId(syncSpaceId, type, entitySyncId)
   if (!mapping || mapping.generation > generation) return
   // 中间重建可能从未抵达。删除旧业务行时也要释放该行实际持有的低代正文。
   if (mapping.generation < generation) {
-    stores.blobs.removeOwnerReferences(syncSpaceId, 'AI_HISTORY', type, entitySyncId, mapping.generation)
+    stores.blobs.removeOwnerReferences(syncSpaceId, { ...owner, ownerEntityGeneration: mapping.generation })
   }
   const { localId } = mapping
   if (type === 'conversation_article' || type === 'citation_annotation_ref') {
@@ -112,5 +113,8 @@ function releaseContext(stores: Storage, space: string, context: string): void {
 /** 只解除当前空间映射对应的引用，共用同一摘要的其他持有者仍有效。 */
 function releaseOwner(stores: Storage, space: string, owner: { type: SyncEntityType; id: string }): void {
   const mapping = stores.identities.findByLocalId(space, owner.type, owner.id)
-  if (mapping) stores.blobs.removeOwnerReferences(space, 'AI_HISTORY', owner.type, mapping.syncId, mapping.generation)
+  if (mapping) stores.blobs.removeOwnerReferences(space, {
+    replicationLaneId: 'AI_HISTORY', ownerEntityType: owner.type, ownerEntitySyncId: mapping.syncId,
+    ownerEntityGeneration: mapping.generation
+  })
 }

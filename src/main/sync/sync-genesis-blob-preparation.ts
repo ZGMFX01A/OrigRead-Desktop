@@ -40,7 +40,9 @@ export async function prepareGenesisArticleBlobs(input: Preparation): Promise<vo
       AND owner_entity_generation=? AND reference_kind=?`).get(input.space, row.sync_id!, row.generation!, reference.referenceKind)) continue
     input.state.registerManifest(reference.manifest, 'READY', input.now)
     input.state.markReadyVerified(reference.manifest.hash, reference.manifest.totalBytes, input.now)
-    input.state.replaceOwnerReference(input.space, 'ARTICLE_STATE', 'article', String(row.sync_id), Number(row.generation),
-      reference.referenceKind, reference.manifest.hash, input.now)
+    input.state.replaceOwnerReference(input.space, {
+      replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: String(row.sync_id),
+      ownerEntityGeneration: Number(row.generation), referenceKind: reference.referenceKind, hash: reference.manifest.hash
+    }, input.now)
   }
 }

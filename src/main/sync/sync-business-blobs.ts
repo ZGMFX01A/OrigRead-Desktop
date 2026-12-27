@@ -62,7 +62,7 @@ export class BusinessBlobs {
     const { ownerEntityType: type, ownerEntitySyncId: id, ownerEntityGeneration: generation, referenceKind: kind } = owner
     const { manifest: { hash }, bytes, refill } = input
     const { blobs, files, ai } = this.storage
-    const stale = refill && !blobs.isCurrentReference(space, type, id, generation, kind, hash)
+    const stale = refill && !blobs.isCurrentReference(space, { ...owner, hash })
     if (stale || type === 'article') {
       if (!files) throw new SyncApplyDeferredError('Local Blob store is unavailable')
       files.putVerified(hash, bytes)
@@ -94,7 +94,10 @@ export class BusinessBlobs {
     blobs.registerManifest(ref.manifest, 'BLOB_MISSING')
     if (owned !== hash) this.manifest(logical, owned)
     const manifest = this.manifest(winner, hash)
-    blobs.replaceOwnerReference(op.syncSpaceId, op.replicationLaneId, 'article', op.entitySyncId, op.entityGeneration, BODY, owned)
+    blobs.replaceOwnerReference(op.syncSpaceId, {
+      replicationLaneId: op.replicationLaneId, ownerEntityType: 'article', ownerEntitySyncId: op.entitySyncId,
+      ownerEntityGeneration: op.entityGeneration, referenceKind: BODY, hash: owned
+    })
     if (this.evicted(op.syncSpaceId, winner.entitySyncId, op.entityGeneration)) return
     const bytes = files?.readVerified(hash)
     if (!bytes || bytes.byteLength !== manifest.totalBytes) throw this.missing(target, winner, manifest)

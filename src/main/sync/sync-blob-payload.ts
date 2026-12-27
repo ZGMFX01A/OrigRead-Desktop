@@ -42,13 +42,12 @@ function decodeManifest(manifest: Partial<SyncBlobManifest>): SyncBlobManifest {
   }
 }
 
-export function utf8TextBlobRef(
-  field: string,
-  referenceKind: string,
-  text: string,
-  durability: SyncBlobManifest['durability'],
-  availabilityPolicy = 'LAZY'
-): SyncPayloadBlobRef {
+type TextReference = Pick<SyncPayloadBlobRef, 'field' | 'referenceKind'> &
+  Pick<SyncBlobManifest, 'durability' | 'availabilityPolicy'>
+
+/** 摘要和清单长度都按 UTF-8 字节计算，持久性由持有该字段的业务指定。 */
+export function utf8TextBlobRef(text: string, options: TextReference): SyncPayloadBlobRef {
+  const { field, referenceKind, durability, availabilityPolicy = 'LAZY' } = options
   const bytes = Buffer.from(text, 'utf8')
   return {
     field,
@@ -66,12 +65,11 @@ export function utf8TextBlobRef(
   }
 }
 
+/** 文章正文可重新获取，不承担 AI 历史原件的持久化义务。 */
 export function articleFullContentBlobRef(text: string): SyncPayloadBlobRef {
-  return utf8TextBlobRef(
-    SYNC_ARTICLE_FULL_CONTENT_FIELD,
-    SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
-    text,
-    'REHYDRATABLE',
-    'LAZY'
-  )
+  return utf8TextBlobRef(text, {
+    field: SYNC_ARTICLE_FULL_CONTENT_FIELD,
+    referenceKind: SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND,
+    durability: 'REHYDRATABLE'
+  })
 }

@@ -85,7 +85,9 @@ export class SessionBlobIO {
   /** 分块传输按实际发送量记账，不能将已存在的远端前缀计为本次流量。 */
   private async upload(manifest: SyncBlobManifest, path: string): Promise<void> {
     const { space, session, scope, progress, chunkBytes, now } = this.peer
-    await this.local.transfer!.uploadFile(space, manifest, path, session, scope.policy, chunkBytes, now, progress.sent)
+    await this.local.transfer!.uploadFile({
+      syncSpaceId: space, manifest, session, policyByLane: scope.policy, chunkBytes, now, onChunk: progress.sent
+    }, path)
     await progress.stage('SYNCING_BLOBS')
   }
 
@@ -184,16 +186,16 @@ export class SessionBlobIO {
     const { space, session, scope, progress, chunkBytes, now } = this.peer
     const store = this.local.store!
     const transfer = this.local.transfer!
+    const request = { syncSpaceId: space, manifest, session, policyByLane: scope.policy, chunkBytes, now, onChunk: progress.received }
     if (useFile(item, refill)) {
-      await transfer.fetchToFile(space, manifest, session, scope.policy, store.createStagingPath(manifest.hash), path => {
+      await transfer.fetchToFile(request, store.createStagingPath(manifest.hash), path => {
         this.authorize(item)
         store.installVerifiedFile(manifest.hash, path)
         if (refill) this.materialize(manifest)
-      }, chunkBytes, now, progress.received)
+      })
       return
     }
-    await transfer.fetch(space, manifest, session, scope.policy,
-      bytes => this.persist(item, bytes, refill), chunkBytes, now, progress.received)
+    await transfer.fetch(request, bytes => this.persist(item, bytes, refill))
   }
 
   /** 首次接收留给后续 Apply，已投影的补件则立即物化。 */

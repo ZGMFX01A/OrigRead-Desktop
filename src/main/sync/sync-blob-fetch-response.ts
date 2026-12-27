@@ -16,10 +16,14 @@ function readRange(header: string | undefined, total: number): BlobRange | null 
   if (!header) return { offset: 0, length: total, ranged: false }
   if (!header.startsWith('bytes=')) return null
   const parts = header.slice('bytes='.length).trim().split('-')
-  const start = parts[0] ? Number(parts[0]) : Number.NaN
-  const end = parts[1] ? Number(parts[1]) : total - 1
-  if (parts.length !== 2 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-    start < 0 || start >= total || end < start) return null
+  const [first, last] = parts
+  if (parts.length !== 2 || !first) return null
+  return boundedRange(Number(first), last ? Number(last) : total - 1, total)
+}
+
+/** 结束位置允许超过文件尾，响应长度只计算文件内有效的闭区间。 */
+function boundedRange(start: number, end: number, total: number): BlobRange | null {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= total || end < start) return null
   return { offset: start, length: Math.min(end, total - 1) - start + 1, ranged: true }
 }
 

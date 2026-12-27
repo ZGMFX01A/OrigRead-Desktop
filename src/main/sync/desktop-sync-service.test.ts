@@ -395,7 +395,10 @@ function blobFixture(directory: string) {
   const hash = createHash('sha256').update(bytes).digest('hex')
   blobs.registerManifest({ hash, totalBytes: bytes.length, referenceCount: 0, mediaType: 'text/plain',
     durability: 'REHYDRATABLE' }, 'BLOB_MISSING')
-  blobs.addReference('space', 'ARTICLE_STATE', 'article', 'article-1', 0, 'thumbnail', hash)
+  blobs.addReference('space', {
+    replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: 'article-1',
+    ownerEntityGeneration: 0, referenceKind: 'thumbnail', hash
+  })
   const upload = () => session.pushBlob!({ hash, bytes, offset: 0, totalBytes: bytes.length, isFinal: true })
   return { sessions, store, session, upload, service, database }
 }

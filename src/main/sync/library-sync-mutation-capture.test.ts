@@ -307,8 +307,10 @@ describe('Local mutation identity and rollback boundaries', () => {
       leftGeneration: 0, rightGeneration: 0 })
     const ref = articleFullContentBlobRef('body')
     blobs.registerManifest(ref.manifest)
-    blobs.addReference(SPACE, 'ARTICLE_STATE', 'article', sibling, 0, ref.referenceKind, ref.manifest.hash)
-    blobs.addReference(SPACE, 'ARTICLE_STATE', 'article', sibling, 1, ref.referenceKind, ref.manifest.hash)
+    for (const generation of [0, 1]) blobs.addReference(SPACE, {
+      replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: sibling,
+      ownerEntityGeneration: generation, referenceKind: ref.referenceKind, hash: ref.manifest.hash
+    })
     library.deleteFeed('feed-force')
     const deletes = runtime.outbox.listPendingOutbox(SPACE).filter(row => row.mutationType === 'GLOBAL_DELETE')
     expect(deletes.filter(row => row.entityType === 'article')).toHaveLength(1)

@@ -189,8 +189,9 @@ export function citationAnnotationRefSyncPayload(record: LlmCitationAnnotationRe
   })
 }
 
+/** AI 历史正文需要可验证的持久副本，不能按可再生内容处理。 */
 function durableTextRef(field: string, referenceKind: string, text: string): SyncPayloadBlobRef {
-  return utf8TextBlobRef(field, referenceKind, text, 'SYNC_DURABLE')
+  return utf8TextBlobRef(text, { field, referenceKind, durability: 'SYNC_DURABLE' })
 }
 
 function locatorPayload(locator: LlmEvidenceLocatorV1): Record<string, unknown> {

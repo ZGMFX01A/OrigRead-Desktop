@@ -5,12 +5,6 @@ import { applySnapshotRecords, snapshotInstallOnce } from './sync-snapshot-insta
 
 type BlobOwner = Pick<InstallDependencies, 'database' | 'blobs'>
 
-/** 只恢复引用，字节可用性仍由实际 Blob 存储判断。 */
-function addReference(deps: BlobOwner, scope: InstallScope, ref: SyncBlobReferenceRecord): void {
-  deps.blobs.addReference(scope.syncSpaceId, ref.replicationLaneId, ref.ownerEntityType, ref.ownerEntitySyncId,
-    ref.ownerEntityGeneration, ref.referenceKind, ref.hash, scope.now)
-}
-
 /** 引用清理每个域只执行一次；清单、引用各自持有可恢复的稳定键断点。 */
 export function installPagedBlobs(deps: BlobOwner, input: InstallScope & PagedSource, lane: string): void {
   const { manifest, store, now } = input
@@ -27,7 +21,7 @@ export function installPagedBlobs(deps: BlobOwner, input: InstallScope & PagedSo
   applySnapshotRecords(deps.database, { ...base, name: `blob-references:${lane}` }, {
     records: store.records({ ...filter, kind: 'BLOB_REFERENCE' }),
     write(batch) {
-      for (const item of batch) addReference(deps, input, item.value as unknown as SyncBlobReferenceRecord)
+      for (const item of batch) deps.blobs.addReference(input.syncSpaceId, item.value as unknown as SyncBlobReferenceRecord, now)
     }
   })
 }
@@ -82,5 +76,5 @@ export function installLegacyBlobs(deps: BlobOwner, scope: InstallScope, shard: 
   for (const manifest of [...manifests].sort((a, b) => a.hash.localeCompare(b.hash))) {
     deps.blobs.registerManifest(manifest, 'BLOB_MISSING', now)
   }
-  for (const ref of references) addReference(deps, scope, ref)
+  for (const ref of references) deps.blobs.addReference(syncSpaceId, ref, now)
 }

@@ -3,19 +3,20 @@ import type { DatabaseSync } from 'node:sqlite'
 import type {
   SyncBlobAvailabilityState,
   SyncBlobManifest,
-  SyncBlobPersistedAck
+  SyncBlobPersistedAck,
+  SyncBlobUploadReservation
 } from '../../shared/sync-protocol'
 import { canonicalJson } from './sync-operation-canonicalizer'
 import { SYNC_ARTICLE_FULL_CONTENT_FIELD, SYNC_ARTICLE_FULL_CONTENT_REFERENCE_KIND } from './sync-blob-payload'
 
-export interface SyncBlobReferenceRecord {
-  replicationLaneId: string
-  ownerEntityType: string
-  ownerEntitySyncId: string
-  ownerEntityGeneration: number
-  referenceKind: string
-  hash: string
-}
+/** 与上传预约使用同一条引用身份，空间由调用方单独绑定。 */
+export type SyncBlobReferenceRecord = SyncBlobUploadReservation['references'][number]
+type BlobOwner = Omit<SyncBlobReferenceRecord, 'referenceKind' | 'hash'>
+
+/** 只保存有界的失败摘要，完整异常仍传给会话。 */
+const FAILURE_REASON_LENGTH = 500
+/** 每次补件按最早访问时间选取的默认清单数。 */
+const DEFAULT_RETRY_BATCH = 100
 
 export interface SyncBlobSnapshotIndexes {
   manifestIndexJson: string
@@ -47,26 +48,25 @@ export class DesktopSyncBlobStateService {
   /** 冻结转换只读取当前 cut 的副本，正常业务使用注入的数据库。 */
   private readonly liveDatabase: DatabaseSync
   private get database(): DatabaseSync { return frozenSnapshotDatabase(this.liveDatabase) }
-  isCurrentReference(space: string, type: string, entity: string, generation: number, kind: string, hash: string): boolean {
+  constructor(database: DatabaseSync) {
+    this.liveDatabase = database
+  }
+
+  /** 补件时核对实体代次、用途及实际下载摘要，保持原有跨域引用查询语义。 */
+  isCurrentReference(space: string, ref: SyncBlobReferenceRecord): boolean {
     return Boolean(this.database.prepare(`SELECT 1 FROM sync_blob_reference
       WHERE sync_space_id=? AND owner_entity_type=? AND owner_entity_sync_id=?
         AND owner_entity_generation=? AND reference_kind=? AND hash=?`)
-      .get(space,type,entity,generation,kind,hash))
+      .get(space, ref.ownerEntityType, ref.ownerEntitySyncId, ref.ownerEntityGeneration, ref.referenceKind, ref.hash))
   }
-  constructor(database: DatabaseSync) {
-    this.liveDatabase = database
-}
 
+  /** 同摘要只更新元数据和更高的持久性要求，不覆盖本地下载状态。 */
   registerManifest(
     manifest: SyncBlobManifest,
     initialState: SyncBlobAvailabilityState = 'METADATA_READY',
     now = Date.now()
   ): void {
-    validateManifest(manifest)
-    const existing = this.findManifest(manifest.hash)
-    if (existing && Number(existing.total_bytes) !== manifest.totalBytes) {
-      throw new Error('Blob total size cannot change for the same content hash')
-    }
+    const existing = this.validateManifest(manifest)
     const durability = strongestDurability(existing?.durability, manifest.durability)
     this.database.prepare(`
       INSERT INTO sync_blob_manifest(
@@ -97,7 +97,7 @@ export class DesktopSyncBlobStateService {
   }
 
   markMissing(hash: string, now = Date.now()): void {
-    this.setAvailability(hash, 'BLOB_MISSING', null, null, now)
+    this.setAvailability(hash, 'BLOB_MISSING', { now, failureReason: null })
   }
 
   /** 仅主进程冷启动调用。保留磁盘前缀和已有字节，交给原补件流程重新校验或续传。 */
@@ -107,80 +107,54 @@ export class DesktopSyncBlobStateService {
   }
 
   markFetching(hash: string, now = Date.now()): void {
-    this.setAvailability(hash, 'BLOB_FETCHING', null, null, now)
+    this.setAvailability(hash, 'BLOB_FETCHING', { now, failureReason: null })
   }
 
   markFailed(hash: string, reason: string, now = Date.now()): void {
-    this.setAvailability(hash, 'BLOB_FAILED', reason.slice(0, 500), null, now)
+    this.setAvailability(hash, 'BLOB_FAILED', { now, failureReason: reason.slice(0, FAILURE_REASON_LENGTH) })
   }
 
-  /** Call only after byte length and SHA-256 have been verified against the manifest. */
+  /** 仅在实际字节长度与摘要都已验证后调用。 */
   markReadyVerified(hash: string, totalBytes: number, now = Date.now()): void {
     const manifest = this.requireManifest(hash)
     if (Number(manifest.total_bytes) !== totalBytes) throw new Error('Blob size does not match manifest')
-    this.setAvailability(hash, 'READY', null, now, now)
+    this.setAvailability(hash, 'READY', { now, failureReason: null })
   }
 
-  addReference(
-    syncSpaceId: string,
-    lane: string,
-    ownerEntityType: string,
-    ownerEntitySyncId: string,
-    ownerEntityGeneration: number,
-    referenceKind: string,
-    hash: string,
-    now = Date.now()
-  ): void {
+  /** 日志和业务实体独立持有引用；重复登记后仍以实际记录数为准。 */
+  addReference(syncSpaceId: string, ref: SyncBlobReferenceRecord, now = Date.now()): void {
+    const { replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash } = ref
     this.requireManifest(hash)
     this.database.prepare(`
       INSERT OR IGNORE INTO sync_blob_reference(
         sync_space_id,replication_lane_id,owner_entity_type,owner_entity_sync_id,
         owner_entity_generation,reference_kind,hash,created_at
       ) VALUES(?,?,?,?,?,?,?,?)
-    `).run(syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash, now)
+    `).run(syncSpaceId, replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash, now)
     this.refreshReferenceCount(hash)
   }
 
-  replaceOwnerReference(
-    syncSpaceId: string,
-    lane: string,
-    ownerEntityType: string,
-    ownerEntitySyncId: string,
-    ownerEntityGeneration: number,
-    referenceKind: string,
-    hash: string,
-    now = Date.now()
-  ): void {
+  /** 只替换同域、同一代实体的同一用途，不影响共用摘要的其他持有者。 */
+  replaceOwnerReference(syncSpaceId: string, ref: SyncBlobReferenceRecord, now = Date.now()): void {
+    const { replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind } = ref
     const rows = this.database.prepare(
       'SELECT hash FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=? ' +
       'AND owner_entity_type=? AND owner_entity_sync_id=? AND owner_entity_generation=? AND reference_kind=?'
-    ).all(syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind) as unknown as Array<{ hash: string }>
+    ).all(syncSpaceId, replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind) as unknown as Array<{ hash: string }>
     for (const row of rows) {
-      if (row.hash !== hash) {
-        this.removeReference(
-          syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, row.hash
-        )
-      }
+      if (row.hash !== ref.hash) this.removeReference(syncSpaceId, { ...ref, hash: row.hash })
     }
-    this.addReference(
-      syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash, now
-    )
+    this.addReference(syncSpaceId, ref, now)
   }
 
-  removeReference(
-    syncSpaceId: string,
-    lane: string,
-    ownerEntityType: string,
-    ownerEntitySyncId: string,
-    ownerEntityGeneration: number,
-    referenceKind: string,
-    hash: string
-  ): void {
+  /** 精确解除一条引用，再更新全空间共享的内容计数。 */
+  removeReference(syncSpaceId: string, ref: SyncBlobReferenceRecord): void {
+    const { replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash } = ref
     this.database.prepare(`
       DELETE FROM sync_blob_reference
       WHERE sync_space_id=? AND replication_lane_id=? AND owner_entity_type=? AND owner_entity_sync_id=?
         AND owner_entity_generation=? AND reference_kind=? AND hash=?
-    `).run(syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash)
+    `).run(syncSpaceId, replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration, referenceKind, hash)
     this.refreshReferenceCount(hash)
   }
 
@@ -242,7 +216,7 @@ export class DesktopSyncBlobStateService {
     return rows as unknown as SyncBlobReferenceRecord[]
   }
 
-  listRetryableReferencedBlobs(syncSpaceId: string, limit = 100): SyncBlobRetryCandidate[] {
+  listRetryableReferencedBlobs(syncSpaceId: string, limit = DEFAULT_RETRY_BATCH): SyncBlobRetryCandidate[] {
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('Blob retry limit must be positive')
     const manifests = this.database.prepare(`
       SELECT DISTINCT m.*
@@ -266,78 +240,48 @@ export class DesktopSyncBlobStateService {
       .all(space, hash) as unknown as SyncBlobReferenceRecord[]
   }
 
-  removeOwnerReferences(
-    syncSpaceId: string,
-    lane: string,
-    ownerEntityType: string,
-    ownerEntitySyncId: string,
-    ownerEntityGeneration: number
-  ): void {
+  /** 删除实体时只释放本代次的各用途引用。 */
+  removeOwnerReferences(syncSpaceId: string, owner: BlobOwner): void {
+    const { replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration } = owner
     const rows = this.database.prepare(
       'SELECT reference_kind,hash FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=? ' +
       'AND owner_entity_type=? AND owner_entity_sync_id=? AND owner_entity_generation=? ORDER BY reference_kind,hash'
-    ).all(syncSpaceId, lane, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration) as unknown as Array<{
+    ).all(syncSpaceId, replicationLaneId, ownerEntityType, ownerEntitySyncId, ownerEntityGeneration) as unknown as Array<{
       reference_kind: string
       hash: string
     }>
     for (const row of rows) {
-      this.removeReference(
-        syncSpaceId,
-        lane,
-        ownerEntityType,
-        ownerEntitySyncId,
-        ownerEntityGeneration,
-        row.reference_kind,
-        row.hash
-      )
+      this.removeReference(syncSpaceId, { ...owner, referenceKind: row.reference_kind, hash: row.hash })
     }
   }
 
+  /** 整域清理时同时解除日志引用。 */
   clearLaneReferences(syncSpaceId: string, lane: string): void {
-    const rows = this.database.prepare(
-      'SELECT owner_entity_type,owner_entity_sync_id,owner_entity_generation,reference_kind,hash ' +
-      'FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=?'
-    ).all(syncSpaceId, lane) as unknown as Array<{
-      owner_entity_type: string
-      owner_entity_sync_id: string
-      owner_entity_generation: number
-      reference_kind: string
-      hash: string
-    }>
-    for (const row of rows) {
-      this.removeReference(
-        syncSpaceId,
-        lane,
-        row.owner_entity_type,
-        row.owner_entity_sync_id,
-        Number(row.owner_entity_generation),
-        row.reference_kind,
-        row.hash
-      )
-    }
+    this.clearReferences(syncSpaceId, lane, 'ALL')
   }
 
+  /** 安装业务投影时保留仍由日志持有的附件。 */
   clearMaterializedLaneReferences(syncSpaceId: string, lane: string): void {
-    const rows = this.database.prepare(
-      'SELECT owner_entity_type,owner_entity_sync_id,owner_entity_generation,reference_kind,hash ' +
-      "FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=? AND owner_entity_type<>'__operation__'"
-    ).all(syncSpaceId, lane) as unknown as Array<{
-      owner_entity_type: string
-      owner_entity_sync_id: string
-      owner_entity_generation: number
-      reference_kind: string
-      hash: string
-    }>
+    this.clearReferences(syncSpaceId, lane, 'MATERIALIZED')
+  }
+
+  /** 按清理范围锁定要删除的引用，再逐条维护相应的摘要计数。 */
+  private clearReferences(syncSpaceId: string, lane: string, scope: 'ALL' | 'MATERIALIZED'): void {
+    const query = 'SELECT owner_entity_type,owner_entity_sync_id,owner_entity_generation,reference_kind,hash ' +
+      'FROM sync_blob_reference WHERE sync_space_id=? AND replication_lane_id=?'
+    const rows = this.database.prepare(scope === 'ALL' ? query : query + " AND owner_entity_type<>'__operation__'")
+      .all(syncSpaceId, lane) as unknown as Array<{
+        owner_entity_type: string
+        owner_entity_sync_id: string
+        owner_entity_generation: number
+        reference_kind: string
+        hash: string
+      }>
     for (const row of rows) {
-      this.removeReference(
-        syncSpaceId,
-        lane,
-        row.owner_entity_type,
-        row.owner_entity_sync_id,
-        Number(row.owner_entity_generation),
-        row.reference_kind,
-        row.hash
-      )
+      this.removeReference(syncSpaceId, {
+        replicationLaneId: lane, ownerEntityType: row.owner_entity_type, ownerEntitySyncId: row.owner_entity_sync_id,
+        ownerEntityGeneration: Number(row.owner_entity_generation), referenceKind: row.reference_kind, hash: row.hash
+      })
     }
   }
 
@@ -379,6 +323,18 @@ export class DesktopSyncBlobStateService {
     return row ? asManifest(row) : null
   }
 
+  /** 清单入库前核对内容身份，同一摘要不得改变已经承诺的长度。 */
+  private validateManifest(manifest: SyncBlobManifest): BlobManifestRow | null {
+    if (!/^[a-f0-9]{64}$/.test(manifest.hash)) throw new Error('Blob hash must be lowercase SHA-256 hex')
+    if (!Number.isSafeInteger(manifest.totalBytes) || manifest.totalBytes < 0) throw new Error('Blob size must be a non-negative safe integer')
+    if (manifest.availabilityPolicy != null && !manifest.availabilityPolicy.trim()) throw new Error('Blob availability policy must not be blank')
+    const existing = this.findManifest(manifest.hash)
+    if (existing && Number(existing.total_bytes) !== manifest.totalBytes) {
+      throw new Error('Blob total size cannot change for the same content hash')
+    }
+    return existing
+  }
+
   private findManifest(hash: string): BlobManifestRow | null {
     return (this.database.prepare('SELECT * FROM sync_blob_manifest WHERE hash=? LIMIT 1').get(hash) as BlobManifestRow | undefined) ?? null
   }
@@ -389,14 +345,14 @@ export class DesktopSyncBlobStateService {
     return manifest
   }
 
+  /** 仅 READY 状态记录本次落盘时间；进入缺件、下载中或失败时清除旧的落盘标记。 */
   private setAvailability(
     hash: string,
     state: SyncBlobAvailabilityState,
-    failureReason: string | null,
-    persistedAt: number | null,
-    now: number
+    { now, failureReason }: { now: number; failureReason: string | null }
   ): void {
     this.requireManifest(hash)
+    const persistedAt = state === 'READY' ? now : null
     const result = this.database.prepare(`
       UPDATE sync_blob_manifest
       SET availability_state=?,failure_reason=?,persisted_at=?,last_accessed_at=?
@@ -409,12 +365,6 @@ export class DesktopSyncBlobStateService {
     const row = this.database.prepare('SELECT COUNT(*) AS count FROM sync_blob_reference WHERE hash=?').get(hash) as { count: number }
     this.database.prepare('UPDATE sync_blob_manifest SET reference_count=? WHERE hash=?').run(Number(row.count), hash)
   }
-}
-
-function validateManifest(manifest: SyncBlobManifest): void {
-  if (!/^[a-f0-9]{64}$/.test(manifest.hash)) throw new Error('Blob hash must be lowercase SHA-256 hex')
-  if (!Number.isSafeInteger(manifest.totalBytes) || manifest.totalBytes < 0) throw new Error('Blob size must be a non-negative safe integer')
-  if (manifest.availabilityPolicy != null && !manifest.availabilityPolicy.trim()) throw new Error('Blob availability policy must not be blank')
 }
 
 function strongestDurability(

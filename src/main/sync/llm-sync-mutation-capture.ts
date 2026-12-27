@@ -132,15 +132,10 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
         throw new Error(`Local Blob ${ref.manifest.hash} is missing or does not match its manifest`)
       }
       this.blobs.registerManifest(ref.manifest, 'READY')
-      this.blobs.replaceOwnerReference(
-        mapping.syncSpaceId,
-        'AI_HISTORY',
-        mapping.entityType,
-        mapping.syncId,
-        mapping.generation,
-        ref.referenceKind,
-        ref.manifest.hash
-      )
+      this.blobs.replaceOwnerReference(mapping.syncSpaceId, {
+        replicationLaneId: 'AI_HISTORY', ownerEntityType: mapping.entityType, ownerEntitySyncId: mapping.syncId,
+        ownerEntityGeneration: mapping.generation, referenceKind: ref.referenceKind, hash: ref.manifest.hash
+      })
     }
   }
 
@@ -167,7 +162,10 @@ export class DesktopLlmSyncMutationCapture implements LlmSyncMutationCapture {
     outbox: ReturnType<DesktopSyncOutboxAllocator['allocate']>,
     mapping: SyncIdentityMappingRecord
   ): void {
-    this.blobs.removeOwnerReferences(outbox.syncSpaceId, 'AI_HISTORY', mapping.entityType, mapping.syncId, mapping.generation)
+    this.blobs.removeOwnerReferences(outbox.syncSpaceId, {
+      replicationLaneId: 'AI_HISTORY', ownerEntityType: mapping.entityType, ownerEntitySyncId: mapping.syncId,
+      ownerEntityGeneration: mapping.generation
+    })
     this.state.recordTombstone({
       syncSpaceId: outbox.syncSpaceId, entityType: mapping.entityType, entitySyncId: mapping.syncId,
       generation: mapping.generation,

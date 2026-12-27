@@ -86,7 +86,10 @@ export class DesktopArticleMutations {
     const { hash, totalBytes } = reference.manifest
     blobs.registerManifest(reference.manifest, 'READY')
     blobs.markReadyVerified(hash, totalBytes)
-    blobs.replaceOwnerReference(syncSpaceId, 'ARTICLE_STATE', 'article', syncId, generation, reference.referenceKind, hash)
+    blobs.replaceOwnerReference(syncSpaceId, {
+      replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: syncId,
+      ownerEntityGeneration: generation, referenceKind: reference.referenceKind, hash
+    })
     const field = SYNC_ARTICLE_FULL_CONTENT_FIELD
     const previous = state.fields.find({ syncSpaceId, entityType: 'article', entitySyncId: syncId, fieldId: field })
     if (previous?.entityGeneration === generation && previous.valueJson === JSON.stringify(hash)) return

@@ -80,8 +80,10 @@ export function attachHistoryBodies({ blobs }: HistoryStores, bodies: SyncSnapsh
     const { manifest, referenceKind } = ref
     const bytes = bodies.readForProjection(ref, source === 'PAGED')
     blobs.registerManifest(manifest, bytes ? 'READY' : 'BLOB_MISSING')
-    blobs.replaceOwnerReference(owner.syncSpaceId, owner.replicationLaneId, owner.entityType, owner.entitySyncId,
-      owner.entityGeneration, referenceKind, manifest.hash)
+    blobs.replaceOwnerReference(owner.syncSpaceId, {
+      replicationLaneId: owner.replicationLaneId, ownerEntityType: owner.entityType, ownerEntitySyncId: owner.entitySyncId,
+      ownerEntityGeneration: owner.entityGeneration, referenceKind, hash: manifest.hash
+    })
     if (!bytes || bytes.byteLength !== manifest.totalBytes) {
       blobs.markMissing(manifest.hash)
       if (source !== 'LEGACY' && isHistoryBody(owner.entityType, referenceKind)) continue

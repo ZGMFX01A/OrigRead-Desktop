@@ -40,7 +40,10 @@ export class SnapshotDeletions {
     const mapping = this.deps.identities.findBySyncId(syncSpaceId, entityType, entitySyncId)
     if (!mapping || generation < mapping.generation) return
     if (entityType === 'article') {
-      this.deps.blobs.removeOwnerReferences(syncSpaceId, 'ARTICLE_STATE', 'article', entitySyncId, generation)
+      this.deps.blobs.removeOwnerReferences(syncSpaceId, {
+        replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: entitySyncId,
+        ownerEntityGeneration: generation
+      })
       this.deps.database.prepare('DELETE FROM articles WHERE id=? AND account_id=?').run(mapping.localId, localAccountId)
     }
     if (entityType === 'feed') {

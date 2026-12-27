@@ -17,8 +17,10 @@ export function registerGenesisBlob(input: GenesisRows, owner: Omit<GenesisEntit
   const lane = owner.entityType === 'article' ? 'ARTICLE_STATE' : 'AI_HISTORY'
   blobState.registerManifest(ref.manifest, 'READY', cut.capturedAt)
   blobState.markReadyVerified(ref.manifest.hash, ref.manifest.totalBytes, cut.capturedAt)
-  blobState.replaceOwnerReference(cut.syncSpaceId, lane, owner.entityType, owner.entitySyncId, owner.generation,
-    ref.referenceKind, ref.manifest.hash, cut.capturedAt)
+  blobState.replaceOwnerReference(cut.syncSpaceId, {
+    replicationLaneId: lane, ownerEntityType: owner.entityType, ownerEntitySyncId: owner.entitySyncId,
+    ownerEntityGeneration: owner.generation, referenceKind: ref.referenceKind, hash: ref.manifest.hash
+  }, cut.capturedAt)
 }
 
 /** LEFT JOIN 保留缺映射的真实业务行，不能因内连接静默丢失。 */

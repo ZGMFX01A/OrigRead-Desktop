@@ -66,19 +66,25 @@ export class BlobDownload {
   /** 恢复只读取已提交前缀一次，篡改、截断或身份变化不会拼成成功对象。 */
   private restore(checkpoint: Checkpoint | null): number {
     if (!checkpoint) return 0
-    if (checkpoint.space !== this.input.space || checkpoint.hash !== this.input.manifest.hash ||
-      checkpoint.totalBytes !== this.input.manifest.totalBytes || !Number.isSafeInteger(checkpoint.prefix) ||
-      checkpoint.prefix < 0 || checkpoint.prefix > checkpoint.totalBytes || statSync(this.path).size < checkpoint.prefix) {
-      throw new Error('BLOB_PARTIAL_CORRUPTED: invalid download checkpoint')
-    }
+    this.validateCheckpoint(checkpoint)
     const buffer = Buffer.allocUnsafe(PREFIX_BUFFER_BYTES)
     let offset = 0
     while (offset < checkpoint.prefix) {
       const count = readSync(this.descriptor, buffer, 0, Math.min(buffer.length, checkpoint.prefix - offset), offset)
       if (count === 0) throw new Error('BLOB_PARTIAL_CORRUPTED: prefix truncated')
-      this.digest.update(buffer.subarray(0, count)); offset += count
+      this.digest.update(buffer.subarray(0, count))
+      offset += count
     }
     if (this.digest.copy().digest('hex') !== checkpoint.prefixHash) throw new Error('BLOB_PARTIAL_CORRUPTED: prefix checksum mismatch')
     return offset
+  }
+
+  /** 校验空间、目标摘要和持久化边界后，才能复用本地已写入前缀。 */
+  private validateCheckpoint(checkpoint: Checkpoint): void {
+    if (checkpoint.space !== this.input.space || checkpoint.hash !== this.input.manifest.hash ||
+      checkpoint.totalBytes !== this.input.manifest.totalBytes || !Number.isSafeInteger(checkpoint.prefix) ||
+      checkpoint.prefix < 0 || checkpoint.prefix > checkpoint.totalBytes || statSync(this.path).size < checkpoint.prefix) {
+      throw new Error('BLOB_PARTIAL_CORRUPTED: invalid download checkpoint')
+    }
   }
 }

@@ -115,10 +115,15 @@ function signedTail(local: Local) {
 function promote(local: Local) {
   const operation = signedTail(local)
   const { runtime, state, signer, genesis, blobState, blobs } = local
-  const ref = utf8TextBlobRef('textSnapshot', 'evidence_text', '证据正文', 'SYNC_DURABLE')
+  const ref = utf8TextBlobRef('证据正文', {
+    field: 'textSnapshot', referenceKind: 'evidence_text', durability: 'SYNC_DURABLE'
+  })
   blobs.putUtf8Text(ref, '证据正文')
   blobState.registerManifest(ref.manifest, 'READY')
-  blobState.addReference('space', 'AI_HISTORY', 'evidence_block', 'evidence', 0, ref.referenceKind, ref.manifest.hash)
+  blobState.addReference('space', {
+    replicationLaneId: 'AI_HISTORY', ownerEntityType: 'evidence_block', ownerEntitySyncId: 'evidence',
+    ownerEntityGeneration: 0, referenceKind: ref.referenceKind, hash: ref.manifest.hash
+  })
   const checkpoint = new DesktopAuthLedgerService(runtime, state).issueStabilityCheckpoint('space', signer, { now: 6 })!
   const cut = genesis.run({ localAccountId: 1, syncSpaceId: 'space', genesisSessionId: 'second', now: 7 })
   const bundle = genesis.promoteLegacy({ snapshotBundleId: cut.snapshotBundleId, checkpointId: checkpoint.authObjectId,
@@ -167,7 +172,10 @@ async function articles(local: Local) {
       VALUES(?,1,'feed',?, 'intro',?,1,0,1,1)`).run(id, id, id === 'a' ? '旧正文' : null)
     identity.insertMapping({ syncSpaceId: 'space', entityType: 'article', localId: id, syncId: id, canonicalKey: null,
       generation: id === 'old' ? 1 : 0, createdAt: 1, updatedAt: 1 })
-    blobState.addReference('space', 'ARTICLE_STATE', 'article', id, 0, ref.referenceKind, ref.manifest.hash)
+    blobState.addReference('space', {
+      replicationLaneId: 'ARTICLE_STATE', ownerEntityType: 'article', ownerEntitySyncId: id,
+      ownerEntityGeneration: 0, referenceKind: ref.referenceKind, hash: ref.manifest.hash
+    })
   }
   new DesktopSyncLocalEvictionService(sql).markEvicted('space', 'article', 'evicted', 0, ref.referenceKind)
   const { session, blobs } = await exchange(local)
@@ -201,7 +209,9 @@ function authorizeMember(local: Local, server: SyncServerHttp) {
 async function memberBody(local: Local, server: SyncServerHttp) {
   const { runtime, control, keys, witness, blobs, blobState } = local
   const { deviceId } = authorizeMember(local, server)
-  const ref = utf8TextBlobRef('contentSnapshot', 'context_snapshot', '原始正文', 'SYNC_DURABLE')
+  const ref = utf8TextBlobRef('原始正文', {
+    field: 'contentSnapshot', referenceKind: 'context_snapshot', durability: 'SYNC_DURABLE'
+  })
   blobs.putUtf8Text(ref, '原始正文')
   blobState.registerManifest(ref.manifest, 'READY')
   const actor = control.currentWritableContext(1)!
@@ -221,7 +231,9 @@ function missingContexts(local: Local) {
   control.prepareSpace(1, 'space')
   control.markActive(1)
   const text = '共用正文'
-  const ref = utf8TextBlobRef('contentSnapshot', 'context_snapshot', text, 'SYNC_DURABLE')
+  const ref = utf8TextBlobRef(text, {
+    field: 'contentSnapshot', referenceKind: 'context_snapshot', durability: 'SYNC_DURABLE'
+  })
   const { hash, totalBytes } = ref.manifest
   blobState.registerManifest(ref.manifest, 'BLOB_MISSING')
   sql.exec(`INSERT INTO llm_conversations(id,title,created_at,updated_at) VALUES('chat','Chat',1,1);
@@ -232,7 +244,10 @@ function missingContexts(local: Local) {
       VALUES(?,'chat','reply',?,'MANUAL','',?,0,1,0,1)`).run(id, id, hash)
     identity.insertMapping({ syncSpaceId: 'space', entityType: 'context_ref', localId: id, syncId: id,
       canonicalKey: null, generation: id === 'old' ? 1 : 0, createdAt: 1, updatedAt: 1 })
-    blobState.addReference('space', 'AI_HISTORY', 'context_ref', id, 0, ref.referenceKind, hash)
+    blobState.addReference('space', {
+      replicationLaneId: 'AI_HISTORY', ownerEntityType: 'context_ref', ownerEntitySyncId: id,
+      ownerEntityGeneration: 0, referenceKind: ref.referenceKind, hash
+    })
   }
   const chunk = { hash, totalBytes, bytes: Buffer.from(text), offset: 0, isFinal: true }
   return { text, ref, chunk }
@@ -293,7 +308,7 @@ function oldHistory(local: Local) {
     ['originalContent', 'conversation_article_original'], ['resultContent', 'tool_result']
   ].map(([field, kind]) => {
     const text = '正文😀:' + kind
-    return { text, ref: utf8TextBlobRef(field!, kind!, text, 'SYNC_DURABLE') }
+    return { text, ref: utf8TextBlobRef(text, { field: field!, referenceKind: kind!, durability: 'SYNC_DURABLE' }) }
   })
   const [content, prompt, evidence, quote, article, tool] = bodies.map(body => body.ref)
   const parent = { conversationSyncId: 'conversation', assistantMessageSyncId: 'message' }
@@ -319,8 +334,12 @@ describe('旧入组附件', () => {
     try {
       authorizeMember(local, server)
       const source = { lane: 'AI_HISTORY', sequence: 1, entity: 'tool_call' } as const
-      const ref = utf8TextBlobRef('resultContent', 'tool_result', '原文', 'SYNC_DURABLE')
-      const other = utf8TextBlobRef('resultContent', 'tool_result', '另一个版本', 'SYNC_DURABLE')
+      const ref = utf8TextBlobRef('原文', {
+        field: 'resultContent', referenceKind: 'tool_result', durability: 'SYNC_DURABLE'
+      })
+      const other = utf8TextBlobRef('另一个版本', {
+        field: 'resultContent', referenceKind: 'tool_result', durability: 'SYNC_DURABLE'
+      })
       const fields = { blobRefs: [ref] }
       const valid = ownerRecord(local, source, { fields, blobRefs: [ref] })
       expect(operationBlobRefs(valid)).toEqual([ref])
@@ -546,7 +565,10 @@ describe('会话的持久边界', () => {
   it('下载期间暂停正文域时不回填，即使同一 hash 仍有其他域的引用', async () => {
     const local = profile()()
     const { bodies, receive, session, ref } = await articles(local)
-    local.blobState.addReference('space', 'AI_HISTORY', 'context_ref', 'ctx', 0, 'context_snapshot', ref.manifest.hash)
+    local.blobState.addReference('space', {
+      replicationLaneId: 'AI_HISTORY', ownerEntityType: 'context_ref', ownerEntitySyncId: 'ctx',
+      ownerEntityGeneration: 0, referenceKind: 'context_snapshot', hash: ref.manifest.hash
+    })
     const fetch = session.fetchBlob.bind(session)
     vi.spyOn(session, 'fetchBlob').mockImplementation(async (hash, range) => {
       const response = await fetch(hash, range)

@@ -868,10 +868,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       const staged = articleUpload('仅暂存，尚未进入业务')
       const active = articleUpload('仍在上传')
       state.registerManifest({ ...referenced.manifest, durability: 'CACHE' })
-      state.addReference('space-local', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', referenced.hash)
+      state.addReference('space-local', referenced.reservation.references[0]!)
       state.registerManifest(held.manifest)
       state.registerManifest(active.manifest)
-      state.addReference('space-local', 'ARTICLE_STATE', 'article', 'article-b', 0, 'full_content', active.hash)
+      state.addReference('space-local', { ...active.reservation.references[0]!, ownerEntitySyncId: 'article-b' })
       const expired = [referenced, held, staged]
       for (const value of expired) {
         store.putVerified(value.hash, value.bytes)
@@ -896,10 +896,10 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
 
   it('正式引用丢失旧分块元数据时按授权清单报告 4/10，拒绝更改总长后仍可继续写入', () =>
     withDevices(pair => withRelay(pair, async ({ sender }) => {
-      const { hash, manifest, bytes } = articleUpload('0123456789')
+      const { hash, manifest, bytes, reservation } = articleUpload('0123456789')
       const state = new DesktopSyncBlobStateService(pair.initiator.database.connection)
       state.registerManifest(manifest)
-      state.addReference('space-target', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', hash)
+      state.addReference('space-target', reservation.references[0]!)
       const offset = 4
       const chunk = { hash, totalBytes: bytes.length, offset: 0, bytes: bytes.subarray(0, offset), isFinal: false }
       await sender.pushBlob(chunk)
@@ -943,7 +943,7 @@ describe('Desktop R11 LAN Sync & Pairing', () => {
       await expect(reader.fetchBlob(hash)).rejects.toThrow('AUTH_FORBIDDEN')
       const state = new DesktopSyncBlobStateService(pair.initiator.database.connection)
       state.registerManifest(manifest)
-      state.addReference('space-target', 'ARTICLE_STATE', 'article', 'article-a', 0, 'full_content', hash)
+      state.addReference('space-target', reservation.references[0]!)
       const range = await reader.fetchBlob(hash, { offset })
       expect(Buffer.from(range.bytes)).toEqual(last.bytes)
       new SyncLocalLanePolicy(pair.initiator.database.connection).set('space-target', 'ARTICLE_STATE', 'PAUSED')

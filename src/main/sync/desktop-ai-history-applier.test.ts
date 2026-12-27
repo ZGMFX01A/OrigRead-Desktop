@@ -214,7 +214,9 @@ describe('Desktop AI history projection', () => {
     onTestFinished(() => rmSync(root, { recursive: true, force: true }))
     const { database, runtime, identities, repository, applier } = projectionFixture(new DesktopSyncLocalBlobStore(root))
     prepareCitationContext(repository, identities)
-    const quote = utf8TextBlobRef('quoteSnapshot', 'citation_quote', 'Saved context', 'SYNC_DURABLE')
+    const quote = utf8TextBlobRef('Saved context', {
+      field: 'quoteSnapshot', referenceKind: 'citation_quote', durability: 'SYNC_DURABLE'
+    })
     const citation = operation({
       entityType: 'citation_ref', entitySyncId: 'citation-sync', operationType: 'UPSERT',
       payloadJson: JSON.stringify({
@@ -259,8 +261,12 @@ describe('Desktop AI history projection', () => {
     const { database, runtime, identities, repository, applier } = projectionFixture()
     try {
       prepareCitationContext(repository, identities)
-      const evidence = utf8TextBlobRef('textSnapshot', 'evidence_text', 'source', 'SYNC_DURABLE')
-      const quote = utf8TextBlobRef('quoteSnapshot', 'citation_quote', 'quote', 'SYNC_DURABLE')
+      const evidence = utf8TextBlobRef('source', {
+        field: 'textSnapshot', referenceKind: 'evidence_text', durability: 'SYNC_DURABLE'
+      })
+      const quote = utf8TextBlobRef('quote', {
+        field: 'quoteSnapshot', referenceKind: 'citation_quote', durability: 'SYNC_DURABLE'
+      })
       runtime.transaction(() => applier.apply(operation({
         entityType: 'evidence_block', entitySyncId: 'evidence',
         payloadJson: JSON.stringify({ contextRefSyncId: 'citation-context-sync', blobRefs: [evidence] })
@@ -287,7 +293,9 @@ describe('Desktop AI history projection', () => {
     try {
       prepareCitationContext(repository, identities)
       const owner = { entityType: 'evidence_block', entitySyncId: 'evidence' }
-      const evidence = utf8TextBlobRef('textSnapshot', 'evidence_text', 'source', 'SYNC_DURABLE')
+      const evidence = utf8TextBlobRef('source', {
+        field: 'textSnapshot', referenceKind: 'evidence_text', durability: 'SYNC_DURABLE'
+      })
       runtime.transaction(() => applier.apply(operation({
         ...owner, entityGeneration, payloadJson: JSON.stringify({ contextRefSyncId: 'citation-context-sync', blobRefs: [evidence] })
       })))
@@ -339,8 +347,12 @@ describe('Desktop AI history projection', () => {
     const { database, runtime, identities, repository, applier } = projectionFixture(files)
     try {
       prepareCitationContext(repository, identities)
-      const content = utf8TextBlobRef('contentSnapshot', 'context_snapshot', 'original', 'SYNC_DURABLE')
-      const prompt = utf8TextBlobRef('promptContentSnapshot', 'context_prompt_snapshot', 'shortened', 'SYNC_DURABLE')
+      const content = utf8TextBlobRef('original', {
+        field: 'contentSnapshot', referenceKind: 'context_snapshot', durability: 'SYNC_DURABLE'
+      })
+      const prompt = utf8TextBlobRef('shortened', {
+        field: 'promptContentSnapshot', referenceKind: 'context_prompt_snapshot', durability: 'SYNC_DURABLE'
+      })
       files.putUtf8Text(content, 'original')
       files.putUtf8Text(prompt, 'shortened')
       const owner = { entityType: 'context_ref', entitySyncId: 'citation-context-sync' }
@@ -614,7 +626,9 @@ describe('Desktop AI history projection', () => {
     identities.insertMapping(mapping('conversation', conversation.id, 'conversation-sync'))
     identities.insertMapping(mapping('article', 'article', 'article-sync'))
     const relation = { entityType: 'conversation_article', entitySyncId: 'relation' }
-    const body = utf8TextBlobRef('originalContent', 'conversation_article_original', 'missing', 'SYNC_DURABLE')
+    const body = utf8TextBlobRef('missing', {
+      field: 'originalContent', referenceKind: 'conversation_article_original', durability: 'SYNC_DURABLE'
+    })
     const payload = { conversationSyncId: 'conversation-sync', articleSyncId: 'article-sync', title: 'Recreated' }
     const recreated = operation({ ...relation, actorIncarnationId: 'new', entityGeneration: 1,
       operationType: 'RELATION_SET', payloadJson: JSON.stringify(payload) })
@@ -634,8 +648,10 @@ describe('Desktop AI history projection', () => {
       deliver(recreated)
       const blobs = new DesktopSyncBlobStateService(database.connection)
       blobs.registerManifest(body.manifest, 'BLOB_MISSING')
-      for (const generation of [0, 1]) blobs.addReference('space', 'AI_HISTORY', relation.entityType,
-        relation.entitySyncId, generation, body.referenceKind, body.manifest.hash)
+      for (const generation of [0, 1]) blobs.addReference('space', {
+        replicationLaneId: 'AI_HISTORY', ownerEntityType: relation.entityType, ownerEntitySyncId: relation.entitySyncId,
+        ownerEntityGeneration: generation, referenceKind: body.referenceKind, hash: body.manifest.hash
+      })
       if (!deleteFirst) deliver(obsolete)
       deliver(remove)
       expect(database.connection.prepare('SELECT generation,source_operation_id FROM sync_entity_tombstone').all())

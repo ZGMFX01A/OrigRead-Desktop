@@ -186,7 +186,10 @@ export class DesktopSyncAliasResolver {
       })
       if (type === 'article') {
         this.state.fields.forgetArticleParent(space, member, generation)
-        this.blobs.removeOwnerReferences(space, 'ARTICLE_STATE', type, member, generation)
+        this.blobs.removeOwnerReferences(space, {
+          replicationLaneId: 'ARTICLE_STATE', ownerEntityType: type, ownerEntitySyncId: member,
+          ownerEntityGeneration: generation
+        })
       }
       const mapping = this.identities.findBySyncId(space, type, member)
       if (!binding || mapping?.generation !== generation) continue
