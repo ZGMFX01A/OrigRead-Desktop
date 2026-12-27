@@ -35,7 +35,7 @@ function retainReferences(input: RecoveryIndex, buffered: SyncBufferedSnapshotCa
   if ([...owner.hashes].some(hash => !found.has(hash))) throw new Error('SNAPSHOT_CORRUPTED: recovery winner has no matching Blob reference')
 }
 
-/** manifest 的不变属性必须一致，引用数量按合并后实际当前拥有者重新计算。 */
+/** 按合并后实际拥有者分批统计引用数，记录入队后才推进当前域的游标。 */
 function appendManifests(input: RecoveryIndex, buffered: SyncBufferedSnapshotCapture, lane: string): void {
   let after = ''
   for (;;) {
@@ -44,21 +44,30 @@ function appendManifests(input: RecoveryIndex, buffered: SyncBufferedSnapshotCap
       GROUP BY blob_hash ORDER BY blob_hash LIMIT ${MANIFEST_ROWS}`).all(input.workId, lane, after)
     if (!hashes.length) return
     for (const row of hashes) {
-    let selected: Record<string, unknown> | undefined
-    for (const id of [input.localId, input.targetId]) {
-      const record = input.store.records({ snapshotBundleId: id, lane, kind: 'BLOB_MANIFEST', blobHash: String(row.blob_hash) }).next().value
-      if (!record) continue
-      const value = { ...record.value, referenceCount: Number(row.references_count) }
-      if (selected && canonicalJson(JSON.stringify(selected)) !== canonicalJson(JSON.stringify(value))) throw new Error('SNAPSHOT_CORRUPTED: recovery Blob manifest collision')
-      selected = value
+      const hash = String(row.blob_hash)
+      const value = mergedManifest(input, lane, { hash, referenceCount: Number(row.references_count) })
+      buffered.writeRecord({ snapshotBundleId: input.workId, lane,
+        record: { kind: 'BLOB_MANIFEST', key: snapshotRecordKey('BLOB_MANIFEST', value), value } })
+      after = hash
     }
-    if (!selected) throw new Error('SNAPSHOT_CORRUPTED: recovery Blob reference has no manifest')
-    buffered.writeRecord({ snapshotBundleId: input.workId, lane,
-      record: { kind: 'BLOB_MANIFEST', key: snapshotRecordKey('BLOB_MANIFEST', selected), value: selected } })
-    after = String(row.blob_hash)
   }
 }
+
+/** 同一 hash 至少一侧要有清单；两侧都有时，除引用数外必须完全一致。 */
+function mergedManifest(input: RecoveryIndex, lane: string, blob: { hash: string; referenceCount: number }): Record<string, unknown> {
+  let selected: Record<string, unknown> | undefined
+  for (const id of [input.localId, input.targetId]) {
+    const record = input.store.records({ snapshotBundleId: id, lane, kind: 'BLOB_MANIFEST', blobHash: blob.hash }).next().value
+    if (!record) continue
+    const value = { ...record.value, referenceCount: blob.referenceCount }
+    if (selected && canonicalJson(JSON.stringify(selected)) !== canonicalJson(JSON.stringify(value))) {
+      throw new Error('SNAPSHOT_CORRUPTED: recovery Blob manifest collision')
+    }
+    selected = value
   }
+  if (!selected) throw new Error('SNAPSHOT_CORRUPTED: recovery Blob reference has no manifest')
+  return selected
+}
 
 /** 只预取当前正文 hash 的轻量身份。 */
 const MANIFEST_ROWS = 256

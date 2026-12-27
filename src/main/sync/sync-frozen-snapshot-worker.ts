@@ -74,20 +74,24 @@ function verifyRequiredBlobs(): void {
     const hash = String(record.value.hash)
     const descriptor = openSync(join(input.blobRoot, hash), 'r')
     try {
-      const digest = createHash('sha256')
-      for (;;) {
-        checkpoint()
-        const count = readSync(descriptor, blobHashBuffer, 0, blobHashBuffer.length, null)
-        if (!count) break
-        digest.update(blobHashBuffer.subarray(0, count))
-      }
-      if (digest.digest('hex') !== hash || fstatSync(descriptor).size !== Number(record.value.totalBytes)) {
+      if (requiredBlobHash(descriptor) !== hash || fstatSync(descriptor).size !== Number(record.value.totalBytes)) {
         throw new Error(`Genesis AI_HISTORY Blob is invalid: ${hash}`)
       }
     } finally {
       // 缺失、损坏或读取异常直接使 Worker 失败，未发布固定视图留待真实恢复。
       closeSync(descriptor)
     }
+  }
+}
+
+/** 每次读块前检查取消令牌，复用固定缓冲且只计入本次实际读到的字节。 */
+function requiredBlobHash(descriptor: number): string {
+  const digest = createHash('sha256')
+  for (;;) {
+    checkpoint()
+    const count = readSync(descriptor, blobHashBuffer, 0, blobHashBuffer.length, null)
+    if (!count) return digest.digest('hex')
+    digest.update(blobHashBuffer.subarray(0, count))
   }
 }
 

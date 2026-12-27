@@ -88,12 +88,7 @@ function prepareField(context: { deps: Dependencies; input: CapturedSourceInput;
   validateSnapshotRecordLane(key.lane, record)
   if (record.key !== key.key || record.value.versionToken !== key.token) throw new Error('SNAPSHOT_CORRUPTED: field index differs from captured fact')
   const inline = deps.sources.prepare({ bundle: input.bundle, lane: key.lane, record })
-  if (key.sourceKey && inline.key && key.sourceKey !== inline.key) throw new Error('SNAPSHOT_CORRUPTED: retained field sources differ')
-  const retained = key.sourceKey ?? inline.key
-  const material = grouping.material(key, retained ? () => inline.key === retained && inline.encoded
-    ? { key: retained, encoded: inline.encoded } : deps.sources.readCanonical(retained) : undefined)
-  if (retained && material?.key !== retained) throw new Error('DOT_COLLISION: fixed source differs from retained field source')
-  const source = deps.sources.prepareCanonical({ bundle: input.bundle, lane: key.lane, record }, material)
+  const source = grouping.resolveField(key, inline, deps.sources)
   const encoding = { record: source.compact, source: source.encoded }
   // 轻事实已在原始捕获批次提交；只有旧内嵌来源需要改文本并同步重建派生列。
   const encoded: { hash: string; stored?: string } = record.value.sourceOperation == null ? { hash: snapshotRecordHash(encoding) }
@@ -109,6 +104,17 @@ class CapturedSourceGrouping {
   private identity = ''
   private source?: CanonicalSnapshotSource
   constructor(private readonly input: CapturedSourceInput) {}
+
+  /** 内嵌和已关联的来源必须相同；仅当原操作不可用时才按需读取保留的签名材料。 */
+  resolveField(key: Key, inline: PreparedSnapshotSource, sources: SyncSnapshotSourcePool): PreparedSnapshotSource {
+    if (key.sourceKey && inline.key && key.sourceKey !== inline.key) throw new Error('SNAPSHOT_CORRUPTED: retained field sources differ')
+    const retained = key.sourceKey ?? inline.key
+    if (!retained) return sources.prepareCanonical(inline.input, this.material(key))
+    const material = this.material(key, () => inline.key === retained && inline.encoded
+      ? { key: retained, encoded: inline.encoded } : sources.readCanonical(retained))
+    if (material?.key !== retained) throw new Error('DOT_COLLISION: fixed source differs from retained field source')
+    return sources.prepareCanonical(inline.input, material)
+  }
 
   /** 重入从逻辑键重新读取当前原来源，旧池材料也必须与同一个 Dot/空间绑定。 */
   material(key: Key, retained?: () => CanonicalSnapshotSource): CanonicalSnapshotSource | undefined {

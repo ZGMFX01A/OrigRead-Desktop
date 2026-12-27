@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import type { SnapshotRecordFilter } from './sync-paged-record-read'
 import { snapshotCheckpoint } from './sync-snapshot-execution'
 import type { PreparedSnapshotFacts, SnapshotEntityMetadata, SnapshotFieldMetadata } from './sync-snapshot-derived-facts'
@@ -67,7 +67,7 @@ export class SyncSnapshotDerivedIndex {
 
   /** 第一遍裁决只取摘要、布尔偏好和因果上下文；原始值在确定胜者后精确读取。 */
   *fields(filter: SnapshotRecordFilter): Generator<SnapshotFieldMetadata> {
-    for (const row of this.keys({ ...filter, kind: 'FIELD_VERSION' }, true)) {
+    for (const row of this.keys({ ...filter, kind: 'FIELD_VERSION' })) {
       const field = projectedSnapshotField({ database: this.database, bundle: filter.snapshotBundleId,
         lane: String(row.replication_lane_id), row })
       yield { ...field, causalFacts: this.causalFacts.read(field.causalContextJson) }
@@ -90,26 +90,13 @@ export class SyncSnapshotDerivedIndex {
   }
 
   /** 只按固定业务键预取身份，all 在下游处理和写事务开始前已关闭游标。 */
-  private *keys(filter: SnapshotRecordFilter, fields = false): Generator<Record<string, import('node:sqlite').SQLOutputValue>> {
-    const values = { replication_lane_id: filter.lane, kind: filter.kind, entity_type: filter.entityType,
-      entity_sync_id: filter.entitySyncId, generation: filter.generation, field_id: filter.fieldId }
-    const selected = Object.entries(values).filter(([, value]) => value !== undefined)
-    const where = ['r.snapshot_bundle_id=?', ...selected.map(([column]) => `r.${column}=?`)].join(' AND ')
-    const order = filter.stableKeyOrder ? ['replication_lane_id', 'kind', 'record_key'] : ORDER
-    const fixed = new Set(selected.map(([column]) => column))
-    const seekColumns = order.filter(column => !fixed.has(column))
-    const index = filter.entityType !== undefined && filter.entitySyncId !== undefined ? ' INDEXED BY index_sync_paged_record_business' : ''
-    const projection = fields ? `r.replication_lane_id,r.kind,r.record_key,${SNAPSHOT_FIELD_PROJECTION}`
-      : `${ORDER.map(column => `r.${column}`).join(',')},r.field_id`
-    const join = fields ? ` LEFT JOIN sync_snapshot_field_index f ON f.snapshot_bundle_id=r.snapshot_bundle_id
-      AND f.replication_lane_id=r.replication_lane_id AND f.record_key=r.record_key` : ''
-    let after: import('node:sqlite').SQLInputValue[] | undefined
+  private *keys(filter: SnapshotRecordFilter): Generator<Record<string, SQLOutputValue>> {
+    const { select, args, seekColumns, orderBy } = keyQueryPlan(filter)
+    let after: SQLInputValue[] | undefined
     for (;;) {
       snapshotCheckpoint()
       const seek = after ? ` AND (${seekColumns.map(column => `r.${column}`).join(',')})>(${seekColumns.map(() => '?').join(',')})` : ''
-      const rows = this.query(`SELECT ${projection} FROM sync_paged_snapshot_record r${index}${join}
-        WHERE ${where}${seek} ORDER BY ${order.map(column => `r.${column}`).join(',')} LIMIT ${INDEX_ROWS}`)
-        .all(filter.snapshotBundleId, ...selected.map(([, value]) => value!), ...(after ?? []))
+      const rows = this.query(select + seek + orderBy).all(...args, ...(after ?? []))
       if (!rows.length) return
       after = seekColumns.map(column => rows.at(-1)![column]!)
       for (const row of rows) { snapshotCheckpoint(); yield row }
@@ -123,6 +110,31 @@ export class SyncSnapshotDerivedIndex {
     let statement = this.queries.get(sql)
     if (!statement) { statement = this.database.prepare(sql); this.queries.set(sql, statement) }
     return statement
+  }
+}
+
+/** 排序列和续读键必须同源；精确实体查询固定走业务索引，不扫描整个快照。 */
+function keyQueryPlan(filter: SnapshotRecordFilter) {
+  const values = { replication_lane_id: filter.lane, kind: filter.kind, entity_type: filter.entityType,
+    entity_sync_id: filter.entitySyncId, generation: filter.generation, field_id: filter.fieldId }
+  const selected = Object.entries(values).filter(([, value]) => value !== undefined)
+  const where = ['r.snapshot_bundle_id=?', ...selected.map(([column]) => `r.${column}=?`)].join(' AND ')
+  const args = [filter.snapshotBundleId, ...selected.map(([, value]) => value!)]
+  const order = filter.stableKeyOrder ? ['replication_lane_id', 'kind', 'record_key'] : ORDER
+  const fixed = new Set(selected.map(([column]) => column))
+  const seekColumns = order.filter(column => !fixed.has(column))
+  const index = filter.entityType !== undefined && filter.entitySyncId !== undefined ? ' INDEXED BY index_sync_paged_record_business' : ''
+  const fields = filter.kind === 'FIELD_VERSION'
+  const projection = fields ? `r.replication_lane_id,r.kind,r.record_key,${SNAPSHOT_FIELD_PROJECTION}`
+    : `${ORDER.map(column => `r.${column}`).join(',')},r.field_id`
+  const join = fields ? ` LEFT JOIN sync_snapshot_field_index f ON f.snapshot_bundle_id=r.snapshot_bundle_id
+      AND f.replication_lane_id=r.replication_lane_id AND f.record_key=r.record_key` : ''
+  return {
+    select: `SELECT ${projection} FROM sync_paged_snapshot_record r${index}${join}
+        WHERE ${where}`,
+    args,
+    seekColumns,
+    orderBy: ` ORDER BY ${order.map(column => `r.${column}`).join(',')} LIMIT ${INDEX_ROWS}`
   }
 }
 

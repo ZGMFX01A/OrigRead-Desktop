@@ -7,11 +7,7 @@ export function validateSnapshotRecord(record: SyncSnapshotRecord): void {
     case 'ENTITY':
       entityIdentity(value); object(value.fields); break
     case 'FIELD_VERSION':
-      entityIdentity(value, 'entityGeneration'); text(value.fieldId); text(value.versionToken); text(value.valueJson)
-      JSON.parse(value.valueJson as string)
-      if (value.causalContextJson != null) { text(value.causalContextJson); JSON.parse(value.causalContextJson as string) }
-      if (value.logicalClock != null) integer(value.logicalClock)
-      break
+      validateFieldVersion(value); break
     case 'TOMBSTONE':
       entityIdentity(value); text(value.versionToken); integer(value.deletedAt); break
     case 'ALIAS_EDGE':
@@ -25,12 +21,28 @@ export function validateSnapshotRecord(record: SyncSnapshotRecord): void {
       if (!['SYNC_DURABLE', 'CACHE', 'REHYDRATABLE'].includes(String(value.durability))) fail()
       break
     case 'AUTH_OBJECT':
-      text(value.authObjectId); text(value.syncSpaceId); text(value.objectType); integer(value.authEpoch)
-      if (value.authSequence != null) integer(value.authSequence)
-      text(value.payloadJson); JSON.parse(value.payloadJson as string)
-      text(value.authorDeviceId); text(value.authorSignature); break
+      validateAuthObject(value); break
     case 'GENESIS': text(value.genesisBaselineId); break
   }
+}
+
+/** 字段代次、值和因果上下文必须分别有效，旧记录可缺省逻辑时钟。 */
+function validateFieldVersion(value: Record<string, unknown>): void {
+  entityIdentity(value, 'entityGeneration'); text(value.fieldId); text(value.versionToken); text(value.valueJson)
+  JSON.parse(value.valueJson as string)
+  if (value.causalContextJson != null) {
+    text(value.causalContextJson)
+    JSON.parse(value.causalContextJson as string)
+  }
+  if (value.logicalClock != null) integer(value.logicalClock)
+}
+
+/** 授权对象先核对身份与序号，再校验载荷和签名字段。 */
+function validateAuthObject(value: Record<string, unknown>): void {
+  text(value.authObjectId); text(value.syncSpaceId); text(value.objectType); integer(value.authEpoch)
+  if (value.authSequence != null) integer(value.authSequence)
+  text(value.payloadJson); JSON.parse(value.payloadJson as string)
+  text(value.authorDeviceId); text(value.authorSignature)
 }
 
 /** 实体身份必须与索引代次严格一致，字符串数字不能通过网络类型校验。 */

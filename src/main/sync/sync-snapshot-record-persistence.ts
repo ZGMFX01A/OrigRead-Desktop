@@ -39,11 +39,7 @@ export class SyncSnapshotRecordPersistence {
     // 同一次紧凑编码用于落盘和完整承诺；来源片段只进入摘要，不复制到字段全文。
     const { hash, stored } = frozen ? { hash: '', stored: JSON.stringify(source.compact) }
       : prepareSnapshotRecordEncoding({ record: source.compact, source: source.encoded })
-    const value = input.record.value
-    const columns = [input.snapshotBundleId, input.lane, input.record.kind, input.record.key, hash,
-      String(value.entityType ?? value.ownerEntityType ?? ''), String(value.entitySyncId ?? value.ownerEntitySyncId ?? ''),
-      Number(value.entityGeneration ?? value.generation ?? value.ownerEntityGeneration ?? 0),
-      String(value.fieldId ?? ''), String(value.hash ?? ''), stored]
+    const columns = recordColumns(input, hash, stored)
     return { input, hash, stored, source, columns, facts: prepareSnapshotFacts({ bundle: input.snapshotBundleId, lane: input.lane, record: input.record }) }
   }
 
@@ -75,6 +71,15 @@ export class SyncSnapshotRecordPersistence {
     this.derived.write(prepared.facts)
     return true
   }
+}
+
+/** 按表列顺序映射业务索引；Blob 引用使用拥有者身份，字段版本优先使用实体代次。 */
+function recordColumns(input: RecordInput, hash: string, stored: string): readonly SQLInputValue[] {
+  const value = input.record.value
+  return [input.snapshotBundleId, input.lane, input.record.kind, input.record.key, hash,
+    String(value.entityType ?? value.ownerEntityType ?? ''), String(value.entitySyncId ?? value.ownerEntitySyncId ?? ''),
+    Number(value.entityGeneration ?? value.generation ?? value.ownerEntityGeneration ?? 0),
+    String(value.fieldId ?? ''), String(value.hash ?? ''), stored]
 }
 
 /** 私有空摘要不能作为去重承诺；只在文本不同的重复键上比较完整规范内容。 */

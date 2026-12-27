@@ -27,24 +27,30 @@ export class SyncBufferedSnapshotCapture implements SnapshotWriterStorage {
     return this.enqueue(input, true)
   }
 
-  /** 私有行只准备紧凑事实；重复身份核对完整内容，正式输出仍比较完整承诺。 */
+  /** 按紧凑记录和来源的实际字节控制队列，超大单条独占一批。 */
   private enqueue(input: Entry, frozen = false): boolean {
     snapshotCheckpoint()
     const prepared = this.store.prepareRecord(input, frozen)
     const identity = JSON.stringify([input.lane, input.record.kind, input.record.key])
-    const queued = this.pendingRecords.get(identity)
-    const old = queued ? { content_hash: queued.hash, record_json: queued.stored, source_key: queued.source.key } : this.existing
-      .get(input.snapshotBundleId, input.lane, input.record.kind, input.record.key)
-    if (old !== undefined) {
-      const equal = frozen ? sameCapturedRecord(String(old.record_json), prepared.stored) : old.content_hash === prepared.hash
-      if (!equal || (frozen && prepared.source.key && old.source_key !== prepared.source.key))
-        throw new Error('SNAPSHOT_CORRUPTED: conflicting buffered record')
-      return false
-    }
+    if (this.isDuplicate(identity, prepared, frozen)) return false
     const size = Buffer.byteLength(prepared.stored) + Buffer.byteLength(prepared.source.encoded ?? '')
     if (this.pending.length && (this.pending.length === BATCH_ROWS || this.bytes + size > BATCH_BYTES)) this.flushCapture()
     this.pending.push(prepared); this.pendingRecords.set(identity, prepared); this.bytes += size
     if (this.bytes >= BATCH_BYTES) this.flushCapture()
+    return true
+  }
+
+  /** 先查尚未提交的行；私有行无摘要，必须核对规范内容和已有来源。 */
+  private isDuplicate(identity: string, prepared: PreparedSnapshotRecord, frozen: boolean): boolean {
+    const { input } = prepared
+    const queued = this.pendingRecords.get(identity)
+    const old = queued ? { content_hash: queued.hash, record_json: queued.stored, source_key: queued.source.key } : this.existing
+      .get(input.snapshotBundleId, input.lane, input.record.kind, input.record.key)
+    if (old === undefined) return false
+    const equal = frozen ? sameCapturedRecord(String(old.record_json), prepared.stored) : old.content_hash === prepared.hash
+    if (!equal || (frozen && prepared.source.key && old.source_key !== prepared.source.key)) {
+      throw new Error('SNAPSHOT_CORRUPTED: conflicting buffered record')
+    }
     return true
   }
 

@@ -2,12 +2,15 @@ import { createPublicKey, createVerify, verify as cryptoVerify } from 'node:cryp
 import type {
   SyncCoverage,
   SyncSnapshotBundleWire,
+  SyncSnapshotShardDescriptorWire,
   SyncSnapshotShardWire,
   SyncSnapshotStreamManifestWire
 } from '../../shared/sync-protocol'
 import { canonicalJson, sha256Hex } from './sync-operation-canonicalizer'
 
+/** v2 根摘要同时绑定快照切点、策略和分片描述。 */
 export const SNAPSHOT_HASH_SCHEMA_VERSION = 2
+/** 整包与流式输出共用签名域，保持两种传输的签名字节一致。 */
 const SIGNING_DOMAIN = 'ORIGREAD_SNAPSHOT_V1'
 
 export interface SnapshotShardDescriptor {
@@ -80,6 +83,13 @@ export function snapshotBundleFromStreamManifest(
   }
 }
 
+/** 验签和完整性检查都要核对同步域、分片摘要和原始前缀文本。 */
+function matchesDescriptor(shard: SyncSnapshotShardWire, descriptor: SyncSnapshotShardDescriptorWire): boolean {
+  return shard.replicationLaneId === descriptor.replicationLaneId &&
+    shard.contentHash === descriptor.contentHash && shard.frontierJson === descriptor.frontierJson
+}
+
+/** 按规范键序输出整包签名材料；分片按清单原序逐个加载，不聚合大载荷。 */
 export function *snapshotSigningChunks(
   manifest: SyncSnapshotStreamManifestWire,
   shardLoader: (lane: string) => SyncSnapshotShardWire
@@ -93,26 +103,22 @@ export function *snapshotSigningChunks(
     if (index > 0) yield ','
     yield JSON.stringify(key)
     yield ':'
-    if (key === 'shards') {
-      yield '['
-      for (let shardIndex = 0; shardIndex < manifest.shardDescriptors.length; shardIndex++) {
-        if (shardIndex > 0) yield ','
-        const descriptor = manifest.shardDescriptors[shardIndex]!
-        const shard = shardLoader(descriptor.replicationLaneId)
-        if (
-          shard.replicationLaneId !== descriptor.replicationLaneId ||
-          shard.contentHash !== descriptor.contentHash ||
-          shard.frontierJson !== descriptor.frontierJson
-        ) {
-          throw new Error('SNAPSHOT_CORRUPTED: streamed shard does not match its signed descriptor')
-        }
-        yield canonicalJson(JSON.stringify(shard))
-      }
-      yield ']'
-    } else {
+    if (key !== 'shards') {
       const value = (unsigned as unknown as Record<string, unknown>)[key]
       yield canonicalJson(JSON.stringify(value))
+      continue
     }
+    yield '['
+    for (let shardIndex = 0; shardIndex < manifest.shardDescriptors.length; shardIndex++) {
+      if (shardIndex > 0) yield ','
+      const descriptor = manifest.shardDescriptors[shardIndex]!
+      const shard = shardLoader(descriptor.replicationLaneId)
+      if (!matchesDescriptor(shard, descriptor)) {
+        throw new Error('SNAPSHOT_CORRUPTED: streamed shard does not match its signed descriptor')
+      }
+      yield canonicalJson(JSON.stringify(shard))
+    }
+    yield ']'
   }
   yield '}'
 }
@@ -213,34 +219,26 @@ export function snapshotRootHash(snapshot: SyncSnapshotBundleWire): string {
   return sha256Hex(canonicalJson(JSON.stringify(material)))
 }
 
+/** 旧整包直接携带前缀表；行格式只认首个同域条目，不合并重复行。 */
+function shardActorFrontiers(shard: SyncSnapshotShardWire): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(shard.frontierJson)
+  const actors: unknown = Array.isArray(parsed)
+    ? parsed.find(row => row && typeof row === 'object' && !Array.isArray(row) &&
+      row.replicationLaneId === shard.replicationLaneId)?.actorFrontiers
+    : parsed
+  return actors && typeof actors === 'object' && !Array.isArray(actors) ? actors as Record<string, unknown> : {}
+}
+
+/** 按整包历史规则转换数值，只让正的安全整数进入排序后的覆盖向量。 */
 export function snapshotCoverageFromShards(shards: SyncSnapshotShardWire[]): SyncCoverage {
   const result: SyncCoverage = {}
   for (const shard of shards) {
-    const parsed = JSON.parse(shard.frontierJson) as unknown
-    let actors: Record<string, number> = {}
-    if (Array.isArray(parsed)) {
-      const lane = parsed.find((row) => {
-        if (!row || typeof row !== 'object' || Array.isArray(row)) return false
-        return (row as Record<string, unknown>).replicationLaneId === shard.replicationLaneId
-      }) as Record<string, unknown> | undefined
-      if (lane?.actorFrontiers && typeof lane.actorFrontiers === 'object' && !Array.isArray(lane.actorFrontiers)) {
-        const entries: Array<[string, number]> = []
-        for (const [actor, value] of Object.entries(lane.actorFrontiers as Record<string, unknown>)) {
-          const prefix = Number(value)
-          if (actor.length > 0 && Number.isSafeInteger(prefix) && prefix > 0) entries.push([actor, prefix])
-        }
-        actors = Object.fromEntries(entries)
-      }
-    } else if (parsed && typeof parsed === 'object') {
-      const entries: Array<[string, number]> = []
-      for (const [actor, value] of Object.entries(parsed as Record<string, unknown>)) {
-        const prefix = Number(value)
-        if (actor.length > 0 && Number.isSafeInteger(prefix) && prefix > 0) entries.push([actor, prefix])
-      }
-      actors = Object.fromEntries(entries)
+    const entries: Array<[string, number]> = []
+    for (const [actor, value] of Object.entries(shardActorFrontiers(shard))) {
+      const prefix = Number(value)
+      if (actor.length > 0 && Number.isSafeInteger(prefix) && prefix > 0) entries.push([actor, prefix])
     }
-    const normalizedActors = Object.fromEntries(Object.entries(actors).sort(([a], [b]) => a.localeCompare(b)))
-    if (Object.keys(normalizedActors).length > 0) result[shard.replicationLaneId] = normalizedActors
+    if (entries.length > 0) result[shard.replicationLaneId] = Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b)))
   }
   return Object.fromEntries(Object.entries(result).sort(([a], [b]) => a.localeCompare(b)))
 }
@@ -271,6 +269,7 @@ export function assertSnapshotIntegrity(snapshot: SyncSnapshotBundleWire): void 
   }
 }
 
+/** 先逐片核对清单身份和内容，再仅用轻量描述检查整包根与覆盖度。 */
 export function assertSnapshotStreamIntegrity(
   manifest: SyncSnapshotStreamManifestWire,
   shardLoader: (lane: string) => SyncSnapshotShardWire
@@ -286,11 +285,7 @@ export function assertSnapshotStreamIntegrity(
     }
     seen.add(descriptor.replicationLaneId)
     const shard = shardLoader(descriptor.replicationLaneId)
-    if (
-      shard.replicationLaneId !== descriptor.replicationLaneId ||
-      shard.contentHash !== descriptor.contentHash ||
-      shard.frontierJson !== descriptor.frontierJson
-    ) {
+    if (!matchesDescriptor(shard, descriptor)) {
       throw new Error('SNAPSHOT_CORRUPTED: streamed shard does not match its descriptor')
     }
     const expected = snapshotShardContentHash(shard, manifest.hashSchemaVersion)
